@@ -1,0 +1,9 @@
+# Repo aplikasi independen
+/kezoven-api/
+/kezoven-app/
+/kezoven-web/
+
+# Direktori runtime lokal
+/.agents/
+/.aws/
+/.codex/

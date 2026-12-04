@@ -1,0 +1,14 @@
+schema: spec-driven
+
+context: |
+  Kezoven Desk adalah satu-satunya root OpenSpec untuk kezoven-api, kezoven-app, dan kezoven-web, termasuk pekerjaan satu repo.
+  Gunakan docs/SYSTEM_ARCHITECTURE.md untuk lokasi checkout dan baca panduan repo yang terlibat.
+  Rujuk docs/PRODUCT_VISION.md saat menilai tujuan atau cakupan fitur.
+  Rujuk docs/API_CONTRACTS.md, docs/EVAL_&_QA_GATES.md, docs/DECISIONS.md, atau docs/RUNBOOK.md sesuai perubahan.
+  Implementasikan dan uji kode di repo anak. Spesifikasi app-design-system dan web-design-system punya cakupan masing-masing.
+
+rules:
+  proposal:
+    - Ringkas perubahan dan sebutkan repo yang terdampak.
+  tasks:
+    - Catat verifikasi dan tautan PR atau commit. Sertakan urutan rilis dan uji lintas repo jika relevan.
