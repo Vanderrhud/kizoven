@@ -1,0 +1,612 @@
+"""Unit tests for Live Block 3 (`curator`): Provider-Neutral Gemini, Dynamic Ranges, Time-Windows, & Jump-Cut `spans`."""
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.blocks.base import BlockContext
+from app.blocks.curator import (
+    LiveCuratorAdapter,
+    build_system_prompt,
+    compute_dynamic_clip_ranges,
+    format_compact_transcript,
+    resolve_clips_from_llm_json,
+)
+from app.config import Settings
+from app.contracts.schemas import (
+    CaptionCue,
+    ClipsPlanArtifact,
+    CoarseCaptionArtifact,
+    HeatmapPeak,
+    JobConfig,
+    MetaArtifact,
+    TranscriptArtifact,
+    TranscriptSegment,
+    VideoChapter,
+    WordTimestamp,
+)
+from app.contracts.workspace import JobWorkspace
+
+
+def _sample_transcript() -> TranscriptArtifact:
+    return TranscriptArtifact(
+        provider="deepgram",
+        language="ja",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=10.0,
+                end=22.5,
+                speaker="speaker_0",
+                text="Opening statement with strong setup.",
+                words=[WordTimestamp(word="Opening", start=10.0, end=10.5, speaker="speaker_0")],
+            ),
+            TranscriptSegment(
+                id="S002",
+                start=23.0,
+                end=38.4,
+                speaker="speaker_1",
+                text="Core turning point that hooks viewers immediately.",
+                words=[WordTimestamp(word="Core", start=23.0, end=23.6, speaker="speaker_1")],
+            ),
+            TranscriptSegment(
+                id="S003",
+                start=38.6,
+                end=54.2,
+                speaker="speaker_1",
+                text="Filler tangent that can be skipped with jump-cut.",
+                words=[WordTimestamp(word="Filler", start=38.6, end=39.2, speaker="speaker_1")],
+            ),
+            TranscriptSegment(
+                id="S004",
+                start=55.0,
+                end=91.0,
+                speaker="speaker_0",
+                text="Climactic payoff finishing the full story arc.",
+                words=[WordTimestamp(word="Climactic", start=55.0, end=55.5, speaker="speaker_0")],
+            ),
+        ],
+    )
+
+
+def _setup_curator_job(
+    tmp_path: Path,
+    job_id: str,
+    job_config: JobConfig | None = None,
+    *,
+    duration_sec: float = 180.0,
+) -> tuple[JobWorkspace, BlockContext]:
+    ws = JobWorkspace(tmp_path, job_id)
+    ws.ensure_dirs()
+    ws.write_json_artifact("02_transcript.json", _sample_transcript())
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id=job_id,
+            source_type="external_url",
+            source_uri="https://example.com/watch/demo",
+            title="Live Keynote Demo",
+            duration_sec=duration_sec,
+            ingest_mode="audio_first",
+            audio_path="01_audio.mp3",
+            caption_path="01_captions.json",
+            channel="Demo Channel",
+            description_summary="Explaining modern architecture",
+            chapters=[VideoChapter(start_time=0.0, end_time=120.0, title="Architecture Overview")],
+            heatmap_peaks=[HeatmapPeak(start_time=20.0, end_time=40.0, value=0.94)],
+        ),
+    )
+    ws.write_json_artifact(
+        "01_captions.json",
+        CoarseCaptionArtifact(
+            language="ja",
+            segments=[CaptionCue(id="S001", start=10.0, end=22.0, text="Reference caption context")],
+        ),
+    )
+    ctx = BlockContext(
+        job_id=job_id,
+        source_type="external_url",
+        source_uri="https://example.com/watch/demo",
+        title="Live Keynote Demo",
+        workspace=ws,
+        job_config=job_config or JobConfig(),
+    )
+    return ws, ctx
+
+
+def _make_client_factory(handler):
+    transport = httpx.MockTransport(handler)
+    return lambda timeout: httpx.Client(transport=transport, timeout=timeout)
+
+
+def test_dynamic_clip_ranges_proportional_without_artificial_15_cap() -> None:
+    short_opts = compute_dynamic_clip_ranges(180.0, 30.0, 75.0)
+    assert short_opts
+    assert short_opts[0]["min_clips"] >= 1
+    assert short_opts[-1]["max_clips"] <= 5
+
+    # 2-hour video should scale proportionally well beyond old static 15-clip ceiling
+    long_opts = compute_dynamic_clip_ranges(7200.0, 30.0, 75.0)
+    assert any(o["max_clips"] > 20 for o in long_opts)
+    assert all(1 <= o["min_clips"] <= o["max_clips"] <= 100 for o in long_opts)
+
+
+def test_guiding_prompt_is_language_and_content_agnostic() -> None:
+    prompt = build_system_prompt(
+        transcript_language="ja",
+        angle_preset="education",
+        custom_brief="Focus on architecture tradeoffs",
+        min_clips=2,
+        max_clips=6,
+    )
+    assert "podcast" not in prompt.lower()
+    assert "Cultural context (Indonesian)" not in prompt
+    assert "Cultural context (English)" not in prompt
+    assert "2 and 6" in prompt
+    assert "Focus on architecture tradeoffs" in prompt
+    assert "suggested_framing" in prompt
+    assert "spans" in prompt
+
+
+def test_structured_time_windows_for_long_videos_over_40_min() -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=10.0, end=20.0, speaker="speaker_0", text="Start of show"),
+        TranscriptSegment(id="S002", start=1500.0, end=1515.0, speaker="speaker_1", text="Middle climax"),
+        TranscriptSegment(id="S003", start=3100.0, end=3120.0, speaker="speaker_0", text="Closing lesson"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    meta = MetaArtifact(
+        job_id="job_long",
+        source_type="external_url",
+        source_uri="https://example.com/long",
+        title="Long Conference",
+        duration_sec=3600.0,
+        ingest_mode="audio_first",
+        chapters=[VideoChapter(start_time=1200.0, end_time=2400.0, title="Q&A Session")],
+        heatmap_peaks=[HeatmapPeak(start_time=1490.0, end_time=1520.0, value=0.95)],
+    )
+    formatted = format_compact_transcript(tx, meta=meta)
+    assert "=== TIME WINDOW 1" in formatted
+    assert "=== TIME WINDOW 2" in formatted
+    assert "=== TIME WINDOW 3" in formatted
+    assert "Q&A Session" in formatted
+    assert "0.95" in formatted
+
+
+def test_resolve_multi_span_jump_cut_and_anti_overlap() -> None:
+    tx = _sample_transcript()
+    raw = {
+        "clips": [
+            {
+                "title": "Jump Cut Highlight",
+                "hook": "Core turning point...",
+                "virality_score": 94,
+                "spans": [
+                    {"start_segment_id": "S002", "end_segment_id": "S002"},
+                    {"start_segment_id": "S004", "end_segment_id": "S004"},
+                ],
+                "suggested_framing": "fit_blur",
+                "reason": "Skips filler tangent S003",
+                "social_caption": "Clean jump-cut!",
+                "hashtags": ["#tech", "#clips"],
+            },
+            {
+                "title": "Overlapping Lower Score",
+                "hook": "Overlap",
+                "virality_score": 80,
+                "start_segment_id": "S002",
+                "end_segment_id": "S004",
+            },
+            {
+                "title": "Distinct Opening",
+                "hook": "Opening",
+                "virality_score": 82,
+                "start_segment_id": "S001",
+                "end_segment_id": "S001",
+                "suggested_framing": "single_smart",
+            },
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw, tx, provider="gemini", model="gemini-flash-latest", max_clips=5
+    )
+    assert len(plan.clips) == 2
+    top = plan.clips[0]
+    assert top.title == "Jump Cut Highlight"
+    assert len(top.spans) == 2
+    assert top.spans[0].start == 23.0 and top.spans[0].end == 38.4
+    assert top.spans[1].start == 55.0 and top.spans[1].end == 91.0
+    assert top.segment_ids == ["S002", "S004"]
+    assert top.suggested_framing == "fit_blur"
+    assert plan.clips[1].title == "Distinct Opening"
+
+
+def test_gemini_primary_enriches_prompt_with_meta_and_captions(tmp_path: Path) -> None:
+    jcfg = JobConfig(
+        angle_preset="controversy",
+        custom_brief="Highlight bold engineering bets",
+        min_clips=1,
+        max_clips=3,
+    )
+    ws, ctx = _setup_curator_job(tmp_path, "job_cur_gemini", job_config=jcfg)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert "gemini-flash-latest:generateContent" in str(request.url)
+        assert request.headers["x-goog-api-key"] == "gem_key_456"
+        payload = json.loads(request.content)
+        user_text = payload["contents"][0]["parts"][0]["text"]
+        assert "Live Keynote Demo" in user_text
+        assert "Architecture Overview" in user_text
+        assert "0.94" in user_text
+        assert "Reference caption context" in user_text
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": "Architecture Bet",
+                                                    "hook": "Core turning point",
+                                                    "virality_score": 89,
+                                                    "spans": [
+                                                        {"start_segment_id": "S002", "end_segment_id": "S004"}
+                                                    ],
+                                                    "suggested_framing": "single_smart",
+                                                    "reason": "High retention peak",
+                                                    "social_caption": "Thoughts?",
+                                                    "hashtags": ["#engineering"],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+    )
+    out = adapter.run(ctx)
+
+    assert isinstance(out, ClipsPlanArtifact)
+    assert out.provider == "gemini"
+    assert out.model == "gemini-flash-latest"
+    assert out.clips[0].suggested_framing == "single_smart"
+    assert len(out.clips[0].spans) == 1
+    assert ws.has_artifact("03_clips_plan.json")
+
+
+def test_curator_without_gemini_api_key_raises_actionable_error(tmp_path: Path) -> None:
+    ws, ctx = _setup_curator_job(tmp_path, "job_cur_nokey")
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(gemini_api_key="")
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        adapter.run(ctx)
+    assert "GEMINI_API_KEY" in str(exc_info.value)
+
+
+def test_gemini_transient_503_retries_and_falls_back_to_flash_lite(tmp_path: Path) -> None:
+    ws, ctx = _setup_curator_job(tmp_path, "job_cur_503")
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gemini-flash-latest:generateContent" in url:
+            seen_models.append("gemini-flash-latest")
+            return httpx.Response(503, json={"error": {"code": 503, "message": "High demand"}})
+        seen_models.append("gemini-flash-lite-latest")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": "Resilient Highlight",
+                                                    "hook": "Hook",
+                                                    "virality_score": 88,
+                                                    "spans": [
+                                                        {"start_segment_id": "S002", "end_segment_id": "S004"}
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+        sleep_fn=lambda _sec: None,
+    )
+    out = adapter.run(ctx)
+    assert seen_models == [
+        "gemini-flash-latest",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    ]
+    assert out.provider == "gemini"
+    assert out.model == "gemini-flash-lite-latest"
+    assert len(out.clips) == 1
+
+
+def test_resolve_clips_filters_accidental_micro_clips_under_5s() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram_whisper",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=10.0, end=11.6, text="Short micro word"),
+            TranscriptSegment(id="S002", start=30.0, end=58.0, text="Full engaging chorus highlight"),
+        ],
+    )
+    raw = {
+        "clips": [
+            {"title": "Micro Clip", "hook": "Short", "virality_score": 95, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+            {"title": "Real Clip", "hook": "Chorus", "virality_score": 88, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw, tx, provider="gemini", model="gemini-flash-latest", max_clips=3, min_clip_sec=20.0
+    )
+    assert [c.title for c in plan.clips] == ["Real Clip"]
+
+
+def test_curator_reserve_pool_and_1span_prompt(tmp_path: Path) -> None:
+    segs = [
+        TranscriptSegment(id=f"S{i:03d}", start=float((i - 1) * 40), end=float(i * 40 - 2), text=f"Story {i}")
+        for i in range(1, 7)
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    ws = JobWorkspace(tmp_path, "job_cur_reserve")
+    ws.ensure_dirs()
+    ws.write_json_artifact("02_transcript.json", tx)
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_cur_reserve",
+            source_type="external_url",
+            source_uri="https://example.com/watch/res",
+            title="Reserve Demo",
+            duration_sec=400.0,
+            ingest_mode="audio_first",
+        ),
+    )
+    ctx = BlockContext(
+        job_id="job_cur_reserve",
+        source_type="external_url",
+        source_uri="https://example.com/watch/res",
+        title="Reserve Demo",
+        workspace=ws,
+        job_config=JobConfig(min_clips=1, max_clips=2),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sys_txt = payload["systemInstruction"]["parts"][0]["text"]
+        assert "1` span per clip" in sys_txt
+        assert "4 total" in sys_txt
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": f"Clip {i}",
+                                                    "hook": f"Hook {i}",
+                                                    "virality_score": 95 - i * 3,
+                                                    "spans": [{"start_segment_id": f"S{i:03d}", "end_segment_id": f"S{i:03d}"}],
+                                                }
+                                                for i in range(1, 6)
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+    )
+    out = adapter.run(ctx)
+    assert out.target_max_clips == 2
+    assert len(out.clips) == 4  # 2 primary + 2 reserve
+
+
+def test_resolve_clips_hard_ceiling_and_segment_boundary_trim() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            # 81.0s complete arc -> preserved within 90.0s hard_ceiling
+            TranscriptSegment(id="S001", start=0.0, end=40.0, text="Arc part 1"),
+            TranscriptSegment(id="S002", start=40.0, end=81.0, text="Arc part 2"),
+            # 145.0s oversized arc -> trimmed cleanly backward to S003..S004 (85.0s)
+            TranscriptSegment(id="S003", start=100.0, end=140.0, text="Long 1"),
+            TranscriptSegment(id="S004", start=140.0, end=185.0, text="Long 2"),
+            TranscriptSegment(id="S005", start=185.0, end=245.0, text="Long 3 tail"),
+            # S006 (15s) + S007 (95s) -> trimmed to S006 (15s < 24s min_acceptable) -> rejected
+            TranscriptSegment(id="S006", start=300.0, end=315.0, text="Too short start"),
+            TranscriptSegment(id="S007", start=315.0, end=410.0, text="Huge tail"),
+        ],
+    )
+    raw = {
+        "clips": [
+            {
+                "title": "Story 81s",
+                "hook": "H1",
+                "virality_score": 92,
+                "spans": [{"start_segment_id": "S001", "end_segment_id": "S002"}],
+            },
+            {
+                "title": "Oversized 145s",
+                "hook": "H2",
+                "virality_score": 88,
+                "spans": [{"start_segment_id": "S003", "end_segment_id": "S005"}],
+            },
+            {
+                "title": "Rejected After Trim",
+                "hook": "H3",
+                "virality_score": 85,
+                "spans": [{"start_segment_id": "S006", "end_segment_id": "S007"}],
+            },
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw,
+        tx,
+        provider="gemini",
+        model="gemini-flash-lite-latest",
+        max_clips=5,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        target_max_clips=3,
+    )
+    assert plan.target_max_clips == 3
+    assert [c.title for c in plan.clips] == ["Story 81s", "Oversized 145s"]
+    assert plan.clips[0].end - plan.clips[0].start == 81.0
+    assert plan.clips[1].segment_ids == ["S003", "S004"]
+    assert plan.clips[1].end - plan.clips[1].start == 85.0
+
+
+def test_resolve_clips_all_rejected_safe_clamp_fallback() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=10.0,
+                end=130.0,
+                text="Single long monologue segment",
+                words=[
+                    WordTimestamp(word="Inside", start=10.0, end=79.5),
+                    WordTimestamp(word="Beyond", start=80.0, end=85.0),
+                ],
+            )
+        ],
+    )
+    raw = {
+        "clips": [
+            {
+                "title": "Single Huge Segment",
+                "hook": "Monologue",
+                "virality_score": 90,
+                "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}],
+            }
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw,
+        tx,
+        provider="gemini",
+        model="gemini-flash-lite-latest",
+        max_clips=3,
+        min_clip_sec=30.0,
+        max_clip_sec=60.0,  # hard_ceiling = 72.0 -> 10.0 + 72.0 = 82.0
+    )
+    assert len(plan.clips) == 1
+    assert plan.clips[0].start == 10.0
+    assert plan.clips[0].end == 79.5
+    assert plan.clips[0].end - plan.clips[0].start <= 72.0
+
+
+def test_resolve_clips_multi_span_normalization_and_short_1span_exemption() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=0.0, end=42.0, text="Strong core"),
+            TranscriptSegment(id="S002", start=60.0, end=64.0, text="Tiny 4s tag"),
+            TranscriptSegment(id="S003", start=100.0, end=120.0, text="Span A 20s"),
+            TranscriptSegment(id="S004", start=130.0, end=150.0, text="Span B 20s"),
+            TranscriptSegment(id="S005", start=160.0, end=180.0, text="Span C 20s"),
+            TranscriptSegment(id="S006", start=200.0, end=207.5, text="Short 7.5s punch"),
+        ],
+    )
+    raw = {
+        "clips": [
+            {
+                "title": "Micro Span Dropped",
+                "hook": "H1",
+                "virality_score": 93,
+                "spans": [
+                    {"start_segment_id": "S001", "end_segment_id": "S001"},
+                    {"start_segment_id": "S002", "end_segment_id": "S002"},
+                ],
+            },
+            {
+                "title": "Three Spans Capped",
+                "hook": "H2",
+                "virality_score": 90,
+                "spans": [
+                    {"start_segment_id": "S003", "end_segment_id": "S003"},
+                    {"start_segment_id": "S004", "end_segment_id": "S004"},
+                    {"start_segment_id": "S005", "end_segment_id": "S005"},
+                ],
+            },
+            {
+                "title": "Short 1-Span Valid",
+                "hook": "H3",
+                "virality_score": 85,
+                "spans": [{"start_segment_id": "S006", "end_segment_id": "S006"}],
+            },
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw,
+        tx,
+        provider="gemini",
+        model="gemini-flash-latest",
+        max_clips=5,
+        min_clip_sec=5.0,
+        max_clip_sec=75.0,
+    )
+    assert len(plan.clips) == 3
+    assert len(plan.clips[0].spans) == 1
+    assert plan.clips[0].segment_ids == ["S001"]
+    assert len(plan.clips[1].spans) == 2
+    assert plan.clips[1].segment_ids == ["S003", "S004"]
+    assert len(plan.clips[2].spans) == 1
+    assert plan.clips[2].end - plan.clips[2].start == 7.5

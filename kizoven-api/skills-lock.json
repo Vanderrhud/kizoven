@@ -1,0 +1,103 @@
+{
+  "version": 2,
+  "skills": {
+    "api": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/api/SKILL.md",
+      "computedHash": "703d47e78a0217954d4376d3fc475a5640b947c1a28a2c5127a92455f5ecdf9c"
+    },
+    "audio-intelligence": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/audio-intelligence/SKILL.md",
+      "computedHash": "abe51a031fe8ffe107b688cd6ea7ab21bed3be3b6280b3f2a14e635eb164c751"
+    },
+    "browser-agent": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/browser-agent/SKILL.md",
+      "computedHash": "93905dddfcf10e38c4fe42355b948c655498eb8949b1543f3cc034bb86433076"
+    },
+    "cli": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/cli/SKILL.md",
+      "computedHash": "5e2824181eeb660ec7e3d0b3bafb8028eb61911df610694f6bab4e003d7dc873"
+    },
+    "docs": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/docs/SKILL.md",
+      "computedHash": "ff8b2a01709bce4b80bbf92e9fab78d9094898e36b9cb2438d43521da4abae67"
+    },
+    "examples": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/examples/SKILL.md",
+      "computedHash": "8428c550e498513570007c8c63d37acd2be4685c7905fb618ca48b2a794aeb28"
+    },
+    "recipes": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/recipes/SKILL.md",
+      "computedHash": "edf6f6d8743861ea6fd3251e378beca5a9e753f03d9369c412cc2b080be21aaa"
+    },
+    "self-hosted": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/self-hosted/SKILL.md",
+      "computedHash": "83c90155f5211cdb194f76efe1c0217965a56da024a3b554ab169ed5e9241526"
+    },
+    "setup-mcp": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/setup-mcp/SKILL.md",
+      "computedHash": "baf708e70c1db2f56ec412234c2dc3bb98be8043e6e310906e7cd204b9b3da80"
+    },
+    "speech-to-text": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/speech-to-text/SKILL.md",
+      "computedHash": "4335b19344bb6b016b37cbba6dd4297b2818345406b9525ecaf161175eaeacc0"
+    },
+    "starters": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/starters/SKILL.md",
+      "computedHash": "22188b246d7b56a241673eca73e1d90bdd8cb98164e962b4cfd6797a1750f469"
+    },
+    "text-intelligence": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/text-intelligence/SKILL.md",
+      "computedHash": "876e9a82472f760656290b06f5ff1c66a07a9b2614b70482be529fec64c8b8f0"
+    },
+    "text-to-speech": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/text-to-speech/SKILL.md",
+      "computedHash": "d9ff58977be2df8f92b34f57d74c1b3f075f23f89b784de4e4e6a15f3d4d24cb"
+    },
+    "voice-agent": {
+      "source": "deepgram/skills",
+      "commit": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+      "sourceType": "github",
+      "skillPath": "skills/voice-agent/SKILL.md",
+      "computedHash": "6d8a731573f37224cfd77897a90b6d73d7740f42c77808b380db62636fec7c12"
+    }
+  }
+}

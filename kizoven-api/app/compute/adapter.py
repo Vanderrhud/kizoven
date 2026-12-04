@@ -1,0 +1,622 @@
+"""Pluggable ComputeAdapter (`local` and `e2b` Sandbox with `1 Job = 1 VM Sandbox` for all 6 blocks)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import shutil
+import tarfile
+import tempfile
+import threading
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
+from app.compute.sandbox_worker import RESULT_MARKER
+from app.config import Settings, get_settings
+from app.contracts.schemas import ClipsPlanArtifact
+from app.contracts.workspace import JobWorkspace
+from app.storage.adapter import R2StorageAdapter, StorageAdapter
+
+# Blocks that process downstream media batches on resume
+SANDBOX_MEDIA_BATCH_BLOCKS: tuple[str, ...] = ("clip_fetcher", "reframer", "renderer")
+APP_ROOT_DIR = Path(__file__).resolve().parent.parent
+SANDBOX_APP_DIR = "/tmp/autoclipper"
+SANDBOX_BUNDLE_PATH = "/tmp/autoclipper_app.tar.gz"
+SANDBOX_COOKIES_PATH = "/tmp/autoclipper/cookies.txt"
+
+
+class ComputeConfigurationError(RuntimeError):
+    """Raised when `e2b` compute mode is enabled without required E2B_API_KEY."""
+
+
+def build_app_code_bundle(app_dir: Path | None = None) -> bytes:
+    """Create a compact (< 50 KB) in-memory gzipped tarball of `app/` excluding caches and ONNX models."""
+    root = (app_dir or APP_ROOT_DIR).resolve()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(root).parts
+            if "__pycache__" in rel_parts:
+                continue
+            if path.suffix in (".pyc", ".pyo", ".onnx"):
+                continue
+            tar.add(path, arcname=str(Path("app") / path.relative_to(root)))
+    return buf.getvalue()
+
+
+def _is_external_url_source(source_type: str) -> bool:
+    return source_type in ("youtube_url", "external_url")
+
+
+def _is_ytdlp_bot_block(err_msg: str) -> bool:
+    low = (err_msg or "").replace("\u2019", "'").replace("\u2018", "'").lower()
+    return any(
+        needle in low
+        for needle in (
+            "sign in to confirm you're not a bot",
+            "confirm you're not a bot",
+            "http error 403",
+            "403: forbidden",
+            "cookies-from-browser",
+            "requested format is not available",
+        )
+    )
+
+
+def _parse_worker_result(stdout: str) -> dict[str, Any] | None:
+    for line in reversed((stdout or "").splitlines()):
+        if line.startswith(RESULT_MARKER):
+            try:
+                parsed = json.loads(line[len(RESULT_MARKER) :])
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+def _sync_workspace_artifacts_to_storage(
+    ctx: BlockContext, storage: StorageAdapter
+) -> list[str]:
+    """Ensure newly written workspace artifacts are synced to StorageAdapter."""
+    synced: list[str] = []
+    for rel in ctx.workspace.list_artifacts():
+        if rel.startswith("_raw_audio."):
+            continue
+        local_file = ctx.workspace.resolve_artifact_path(rel)
+        if local_file.is_file():
+            storage.save_file(ctx.job_id, rel, local_file)
+            synced.append(rel)
+    return synced
+
+
+def _check_storage_prerequisites(
+    job_id: str,
+    required_artifacts: tuple[str, ...],
+    storage: StorageAdapter,
+    workspace: JobWorkspace | None = None,
+) -> None:
+    missing: list[str] = []
+    for name in required_artifacts:
+        has_in_storage = storage.exists(job_id, name)
+        has_in_ws = workspace.has_artifact(name) if workspace is not None and storage.backend_name == "local" else False
+        if not (has_in_storage or has_in_ws):
+            missing.append(name)
+    if missing:
+        raise MissingPrerequisiteError(
+            f"Missing required upstream artifact(s): {', '.join(missing)}"
+        )
+
+
+class ComputeAdapter(ABC):
+    """Abstract execution engine for single blocks and multi-block pipeline batches."""
+
+    backend_name: str
+
+    @property
+    @abstractmethod
+    def active_sandboxes(self) -> int:
+        """Return the number of currently active cloud sandboxes."""
+
+    @property
+    @abstractmethod
+    def max_sandboxes(self) -> int:
+        """Return the configured maximum concurrent sandboxes."""
+
+    @abstractmethod
+    async def execute_block(
+        self,
+        block_name: str,
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+    ) -> None:
+        """Execute a single Lego block either on the VPS or inside an E2B sandbox."""
+
+    @abstractmethod
+    async def execute_media_batch(
+        self,
+        block_names: tuple[str, ...],
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
+        """Execute a sequence of blocks inside one unified compute session."""
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Immediately terminate any active compute sandbox for `job_id` if supported."""
+        del job_id
+        return False
+
+
+class LocalComputeAdapter(ComputeAdapter):
+    """Runs all blocks locally in threads on the host machine."""
+
+    backend_name = "local"
+
+    def __init__(self, max_concurrent: int = 1) -> None:
+        self._max = max(1, max_concurrent)
+        self._sem = asyncio.Semaphore(self._max)
+        self._active = 0
+
+    @property
+    def active_sandboxes(self) -> int:
+        return self._active
+
+    @property
+    def max_sandboxes(self) -> int:
+        return self._max
+
+    async def execute_block(
+        self,
+        block_name: str,
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+    ) -> None:
+        adapter = registry.get_active(block_name)
+        _check_storage_prerequisites(
+            ctx.job_id, adapter.required_artifacts, storage, ctx.workspace
+        )
+        if on_block_start:
+            on_block_start(block_name)
+        async with self._sem:
+            self._active += 1
+            try:
+                await asyncio.to_thread(adapter.run, ctx)
+                _sync_workspace_artifacts_to_storage(ctx, storage)
+            finally:
+                self._active -= 1
+        if on_block_complete:
+            on_block_complete(block_name)
+
+    async def execute_media_batch(
+        self,
+        block_names: tuple[str, ...],
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
+        async with self._sem:
+            self._active += 1
+            try:
+                for block_name in block_names:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError(f"Job {ctx.job_id} was cancelled")
+                    adapter = registry.get_active(block_name)
+                    _check_storage_prerequisites(
+                        ctx.job_id, adapter.required_artifacts, storage, ctx.workspace
+                    )
+                    if on_block_start:
+                        on_block_start(block_name)
+                    await asyncio.to_thread(adapter.run, ctx)
+                    _sync_workspace_artifacts_to_storage(ctx, storage)
+                    if on_block_complete:
+                        on_block_complete(block_name)
+            finally:
+                self._active -= 1
+
+
+class E2BSandboxComputeAdapter(ComputeAdapter):
+    """Real E2B Cloud Sandbox compute adapter (`1 Job = 1 VM Sandbox` for all 6 blocks).
+
+    - Injects the latest `app/` Python bundle (< 50 KB) into `/tmp/autoclipper` on sandbox start.
+    - Runs all requested blocks sequentially inside `/tmp/workspace/<job_id>/` via `sbx.commands.run(...)`.
+    - Supports `FETCHER_EXECUTION_MODE` (`auto` | `sandbox` | `vps`) ephemeral `/tmp` VPS fallback
+      when external URL `yt-dlp` acquisition hits a datacenter bot block without a paid proxy.
+    """
+
+    backend_name = "e2b"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        template_id: str = "auto-clipper-worker",
+        timeout_sec: int = 900,
+        max_active_sandboxes: int = 18,
+        fetcher_execution_mode: Literal["auto", "sandbox", "vps"] = "auto",
+        settings: Settings | None = None,
+        sandbox_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        if not str(api_key or "").strip() and sandbox_factory is None:
+            raise ComputeConfigurationError(
+                "E2BSandboxComputeAdapter requires a non-empty E2B_API_KEY"
+            )
+        self.api_key = api_key.strip()
+        self.template_id = (template_id or "auto-clipper-worker").strip()
+        self.timeout_sec = max(60, int(timeout_sec))
+        self._max = max(1, int(max_active_sandboxes))
+        self.fetcher_execution_mode = fetcher_execution_mode
+        self._settings = settings
+        self._sem = asyncio.Semaphore(self._max)
+        self._active = 0
+        self._sandbox_lock = threading.Lock()
+        self._vps_fetch_lock = threading.Lock()
+        self._running_sandboxes: dict[str, Any] = {}
+        self._sandbox_factory = sandbox_factory or self._default_sandbox_factory
+
+    def _get_cfg(self) -> Settings:
+        return self._settings or get_settings()
+
+    def _default_sandbox_factory(self) -> Any:
+        from e2b import Sandbox
+
+        if hasattr(Sandbox, "create"):
+            return Sandbox.create(
+                template=self.template_id,
+                api_key=self.api_key,
+                timeout=self.timeout_sec,
+            )
+        return Sandbox(
+            template=self.template_id,
+            api_key=self.api_key,
+            timeout=self.timeout_sec,
+        )
+
+    @property
+    def active_sandboxes(self) -> int:
+        return self._active
+
+    @property
+    def max_sandboxes(self) -> int:
+        return self._max
+
+    @staticmethod
+    def _terminate_sandbox(sbx: Any) -> None:
+        for method_name in ("kill", "close"):
+            fn = getattr(sbx, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                return
+
+    def _prepare_sandbox_code(self, sbx: Any, cfg: Settings) -> None:
+        bundle = build_app_code_bundle()
+        sbx.files.write(SANDBOX_BUNDLE_PATH, bundle)
+        res = sbx.commands.run(
+            f"mkdir -p {SANDBOX_APP_DIR} && tar -xzf {SANDBOX_BUNDLE_PATH} -C {SANDBOX_APP_DIR}",
+            timeout=60,
+        )
+        if getattr(res, "exit_code", 0) != 0:
+            raise RuntimeError(
+                f"Failed to extract app bundle inside E2B sandbox: {getattr(res, 'stderr', '')}"
+            )
+        if cfg.ytdlp_cookies_path and Path(cfg.ytdlp_cookies_path).is_file():
+            sbx.files.write(
+                SANDBOX_COOKIES_PATH, Path(cfg.ytdlp_cookies_path).read_bytes()
+            )
+
+    def _build_sandbox_envs(
+        self, ctx: BlockContext, cfg: Settings, storage: StorageAdapter
+    ) -> dict[str, str]:
+        envs: dict[str, str] = {
+            "PYTHONPATH": SANDBOX_APP_DIR,
+            "STORAGE_BACKEND": storage.backend_name,
+            "R2_ACCOUNT_ID": cfg.r2_account_id,
+            "R2_ACCESS_KEY_ID": cfg.r2_access_key_id,
+            "R2_SECRET_ACCESS_KEY": cfg.r2_secret_access_key,
+            "R2_BUCKET_NAME": cfg.r2_bucket_name,
+            "R2_ENDPOINT_URL": cfg.r2_endpoint_url,
+            "DEEPGRAM_API_KEY": cfg.deepgram_api_key,
+            "GEMINI_API_KEY": cfg.gemini_api_key,
+            "GEMINI_LLM_MODEL": cfg.gemini_llm_model,
+            "YTDLP_PROXY": cfg.ytdlp_proxy,
+            "RENDERER_THREADS": "4",
+            "RENDERER_OUTPUT_WIDTH": str(cfg.renderer_output_width),
+            "RENDERER_OUTPUT_HEIGHT": str(cfg.renderer_output_height),
+            "RENDERER_CRF": str(cfg.renderer_crf),
+            "RENDERER_PRESET": cfg.renderer_preset,
+            "RENDERER_WORDS_PER_CAPTION": str(cfg.renderer_words_per_caption),
+            "CLIP_BUFFER_SEC": str(cfg.clip_buffer_sec),
+            "CLIP_MAX_HEIGHT": str(cfg.clip_max_height),
+            "MAX_SOURCE_DURATION_SEC": str(cfg.max_source_duration_sec),
+            "AUTOCLIPPER_SOURCE_TYPE": ctx.source_type,
+            "AUTOCLIPPER_SOURCE_URI": ctx.source_uri,
+            "AUTOCLIPPER_TITLE": ctx.title or "",
+            "AUTOCLIPPER_MIN_CLIP_SEC": str(ctx.min_clip_sec),
+            "AUTOCLIPPER_MAX_CLIP_SEC": str(ctx.max_clip_sec),
+            "AUTOCLIPPER_JOB_CONFIG_JSON": ctx.job_config.model_dump_json(),
+            "AUTOCLIPPER_ALLOW_SOURCE_CACHE": "1",
+        }
+        if ctx.target_clip_id:
+            envs["AUTOCLIPPER_TARGET_CLIP_ID"] = ctx.target_clip_id
+        if ctx.clip_overrides is not None:
+            envs["AUTOCLIPPER_CLIP_OVERRIDES_JSON"] = ctx.clip_overrides.model_dump_json()
+        if cfg.ytdlp_cookies_path and Path(cfg.ytdlp_cookies_path).is_file():
+            envs["YTDLP_COOKIES_PATH"] = SANDBOX_COOKIES_PATH
+        return {k: v for k, v in envs.items() if v is not None}
+
+    def _extend_sandbox_timeout(self, sbx: Any, num_clips: int) -> int:
+        if num_clips <= 0:
+            return self.timeout_sec
+        desired = max(self.timeout_sec, 300 + int(num_clips) * 45)
+        if not hasattr(sbx, "set_timeout"):
+            return desired
+        try:
+            sbx.set_timeout(desired)
+            return desired
+        except Exception:
+            capped = min(desired, 3600)
+            try:
+                sbx.set_timeout(capped)
+                return max(self.timeout_sec, capped)
+            except Exception:
+                return self.timeout_sec
+
+    def _run_ephemeral_vps_fetch(
+        self,
+        block_name: str,
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+    ) -> list[str]:
+        """Borrow clean VPS IP via an ephemeral `/tmp` dir (max 1 concurrent, no full-source cache)."""
+        adapter = registry.get_active(block_name)
+        with self._vps_fetch_lock:
+            tmp_root = Path(tempfile.mkdtemp(prefix=f"autoclipper_fetch_{ctx.job_id}_"))
+            try:
+                tmp_ws = JobWorkspace(tmp_root, ctx.job_id)
+                tmp_ws.ensure_dirs()
+                for req in adapter.required_artifacts:
+                    if storage.exists(ctx.job_id, req):
+                        storage.fetch_file(ctx.job_id, req, tmp_ws.resolve_artifact_path(req))
+
+                tmp_ctx = BlockContext(
+                    job_id=ctx.job_id,
+                    source_type=ctx.source_type,
+                    source_uri=ctx.source_uri,
+                    title=ctx.title,
+                    workspace=tmp_ws,
+                    min_clip_sec=ctx.min_clip_sec,
+                    max_clip_sec=ctx.max_clip_sec,
+                    job_config=ctx.job_config,
+                    target_clip_id=ctx.target_clip_id,
+                    clip_overrides=ctx.clip_overrides,
+                    allow_source_cache=False,
+                    cancel_check=ctx.cancel_check,
+                )
+                adapter.run(tmp_ctx)
+                synced = _sync_workspace_artifacts_to_storage(tmp_ctx, storage)
+                if isinstance(storage, R2StorageAdapter):
+                    storage.update_artifact_cache(ctx.job_id, synced)
+                return synced
+            finally:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def _run_block_inside_sandbox(
+        self,
+        sbx: Any,
+        block_name: str,
+        ctx: BlockContext,
+        cfg: Settings,
+        storage: StorageAdapter,
+        *,
+        command_timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        envs = self._build_sandbox_envs(ctx, cfg, storage)
+        block_timeout = float(max(self.timeout_sec, int(command_timeout_sec or self.timeout_sec), 600))
+        cmd = (
+            f"python3 -m app.compute.sandbox_worker "
+            f"--job-id {ctx.job_id} --block {block_name}"
+        )
+        res = sbx.commands.run(
+            cmd,
+            cwd=SANDBOX_APP_DIR,
+            envs=envs,
+            timeout=block_timeout,
+        )
+        stdout = getattr(res, "stdout", "") or ""
+        stderr = getattr(res, "stderr", "") or ""
+        exit_code = int(getattr(res, "exit_code", 0))
+        if exit_code != 0:
+            err_detail = (stderr or stdout).strip()
+            raise RuntimeError(
+                f"E2B sandbox block '{block_name}' failed (exit {exit_code}): {err_detail[-600:]}"
+            )
+        parsed = _parse_worker_result(stdout) or {}
+        artifacts = parsed.get("artifacts")
+        if isinstance(artifacts, list) and isinstance(storage, R2StorageAdapter):
+            storage.update_artifact_cache(ctx.job_id, [str(a) for a in artifacts])
+        return parsed
+
+    async def execute_block(
+        self,
+        block_name: str,
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+    ) -> None:
+        await self.execute_media_batch(
+            (block_name,),
+            ctx=ctx,
+            registry=registry,
+            storage=storage,
+            on_block_start=on_block_start,
+            on_block_complete=on_block_complete,
+        )
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Immediately terminate an active E2B sandbox belonging to `job_id`."""
+        with self._sandbox_lock:
+            sbx = self._running_sandboxes.pop(job_id, None)
+        if sbx is None:
+            return False
+        self._terminate_sandbox(sbx)
+        return True
+
+    async def execute_media_batch(
+        self,
+        block_names: tuple[str, ...],
+        ctx: BlockContext,
+        registry: BlockRegistry,
+        storage: StorageAdapter,
+        on_block_start: Callable[[str], None] | None = None,
+        on_block_complete: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
+        cfg = self._get_cfg()
+        async with self._sem:
+            self._active += 1
+            sbx: Any | None = None
+            try:
+                # Only spawn E2B VM if at least one block will execute inside E2B
+                needs_sandbox = any(
+                    not (
+                        self.fetcher_execution_mode == "vps"
+                        and b in ("ingestor", "clip_fetcher")
+                        and _is_external_url_source(ctx.source_type)
+                    )
+                    for b in block_names
+                )
+                if needs_sandbox:
+                    sbx = await asyncio.to_thread(self._sandbox_factory)
+                    with self._sandbox_lock:
+                        self._running_sandboxes[ctx.job_id] = sbx
+                    await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
+
+                current_timeout_sec = self.timeout_sec
+                for block_name in block_names:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError(f"Job {ctx.job_id} was cancelled")
+
+                    adapter = registry.get_active(block_name)
+                    _check_storage_prerequisites(
+                        ctx.job_id, adapter.required_artifacts, storage, ctx.workspace
+                    )
+                    if on_block_start:
+                        on_block_start(block_name)
+
+                    is_ext_fetch = (
+                        block_name in ("ingestor", "clip_fetcher")
+                        and _is_external_url_source(ctx.source_type)
+                    )
+
+                    if is_ext_fetch and self.fetcher_execution_mode == "vps":
+                        await asyncio.to_thread(
+                            self._run_ephemeral_vps_fetch,
+                            block_name,
+                            ctx,
+                            registry,
+                            storage,
+                        )
+                    else:
+                        if sbx is None:
+                            sbx = await asyncio.to_thread(self._sandbox_factory)
+                            with self._sandbox_lock:
+                                self._running_sandboxes[ctx.job_id] = sbx
+                            await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
+                        try:
+                            parsed = await asyncio.to_thread(
+                                self._run_block_inside_sandbox,
+                                sbx,
+                                block_name,
+                                ctx,
+                                cfg,
+                                storage,
+                                command_timeout_sec=current_timeout_sec,
+                            )
+                            num_clips = int(parsed.get("num_clips") or 0)
+                            if num_clips > 0:
+                                current_timeout_sec = max(
+                                    current_timeout_sec,
+                                    await asyncio.to_thread(
+                                        self._extend_sandbox_timeout, sbx, num_clips
+                                    ),
+                                )
+                        except Exception as exc:
+                            if cancel_check and cancel_check():
+                                raise RuntimeError(f"Job {ctx.job_id} was cancelled") from exc
+                            if (
+                                is_ext_fetch
+                                and self.fetcher_execution_mode == "auto"
+                                and not cfg.ytdlp_proxy.strip()
+                                and _is_ytdlp_bot_block(str(exc))
+                            ):
+                                await asyncio.to_thread(
+                                    self._run_ephemeral_vps_fetch,
+                                    block_name,
+                                    ctx,
+                                    registry,
+                                    storage,
+                                )
+                            else:
+                                raise
+
+                    # If clip_fetcher just ran and 03_clips_plan.json exists, scale sandbox & command timeout
+                    if block_name == "clip_fetcher" and sbx is not None and storage.exists(ctx.job_id, "03_clips_plan.json"):
+                        try:
+                            plan_raw = storage.read_json(ctx.job_id, "03_clips_plan.json")
+                            plan = ClipsPlanArtifact.model_validate(plan_raw)
+                            primary_count = int(plan.target_max_clips or len(plan.clips))
+                            current_timeout_sec = max(
+                                current_timeout_sec,
+                                await asyncio.to_thread(
+                                    self._extend_sandbox_timeout, sbx, primary_count
+                                ),
+                            )
+                        except Exception:
+                            pass
+
+                    if on_block_complete:
+                        on_block_complete(block_name)
+            finally:
+                with self._sandbox_lock:
+                    self._running_sandboxes.pop(ctx.job_id, None)
+                if sbx is not None:
+                    await asyncio.to_thread(self._terminate_sandbox, sbx)
+                self._active -= 1
+
+
+def create_compute_adapter(settings: Settings | None = None) -> ComputeAdapter:
+    """Construct the active ComputeAdapter (`local` or `e2b`) from settings."""
+    cfg = settings or get_settings()
+    if cfg.compute_backend == "e2b":
+        return E2BSandboxComputeAdapter(
+            api_key=cfg.e2b_api_key,
+            template_id=cfg.e2b_template_id,
+            timeout_sec=cfg.e2b_sandbox_timeout_sec,
+            max_active_sandboxes=cfg.max_active_sandboxes,
+            fetcher_execution_mode=cfg.fetcher_execution_mode,
+            settings=cfg,
+        )
+    return LocalComputeAdapter(max_concurrent=1)

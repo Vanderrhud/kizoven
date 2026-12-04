@@ -1,0 +1,495 @@
+"""Unit and integration tests for Live Block 6 (`renderer`): `map_global_to_clip_time`, Space-Anchored `{\\k}`, Line Breakers, & `-af loudnorm -ar 44100`."""
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from app.blocks.base import BlockContext
+from app.blocks.renderer import (
+    LiveRendererAdapter,
+    build_ffmpeg_filtergraph,
+    format_ass_timestamp,
+    generate_ass_subtitles,
+    has_ass_dialogue_events,
+    sanitize_subtitle_word,
+)
+from app.config import Settings
+from app.contracts.schemas import (
+    ClipCropPlan,
+    ClipSpan,
+    CropPlanArtifact,
+    CropRegion,
+    CropShot,
+    JobConfig,
+    RawClipItem,
+    RawClipsArtifact,
+    RenderManifestArtifact,
+    TranscriptArtifact,
+    TranscriptSegment,
+    WordTimestamp,
+    map_global_to_clip_time,
+)
+from app.contracts.workspace import JobWorkspace
+
+
+def test_map_global_to_clip_time_jump_cuts_and_noise_sanitization() -> None:
+    spans = [
+        ClipSpan(start=10.0, end=20.0, segment_ids=["S001"]),
+        ClipSpan(start=35.0, end=50.0, segment_ids=["S003"]),
+    ]
+    assert map_global_to_clip_time(10.0, spans) == 0.0
+    assert map_global_to_clip_time(15.5, spans) == 5.5
+    # Skipped jump-cut gap (20.0..35.0) returns None
+    assert map_global_to_clip_time(25.0, spans) is None
+    # Second span starts at clip-local 10.0s
+    assert map_global_to_clip_time(35.0, spans) == 10.0
+    assert map_global_to_clip_time(42.5, spans) == 17.5
+
+    assert sanitize_subtitle_word("[AUDIENCE]") == ""
+    assert sanitize_subtitle_word("(Laughter)") == ""
+    assert sanitize_subtitle_word("♪") == ""
+    assert sanitize_subtitle_word("Hello♪") == "Hello"
+
+
+def test_generate_ass_subtitles_space_anchored_pauses_line_breakers_and_fit_blur_margin() -> None:
+    assert format_ass_timestamp(65.25) == "0:01:05.25"
+
+    # Multi-span jump-cut clip: [20..25] and [40..46] (skipping 25..40)
+    spans = [
+        ClipSpan(start=20.0, end=25.0, segment_ids=["S001"]),
+        ClipSpan(start=40.0, end=46.0, segment_ids=["S003"]),
+    ]
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=20.0,
+                end=25.0,
+                speaker="speaker_0",
+                text="[MUSIC] Hello world, ♪ wait",
+                words=[
+                    WordTimestamp(word="[MUSIC]", start=20.0, end=20.3, speaker="speaker_0"),
+                    WordTimestamp(word="Hello", start=20.5, end=21.0, speaker="speaker_0"),
+                    # 0.30s (30cs) intra-line pause before 'world,' -> must emit {\k30} 
+                    WordTimestamp(word="world,", start=21.3, end=21.8, speaker="speaker_0"),
+                    WordTimestamp(word="♪", start=21.85, end=21.95, speaker="speaker_0"),
+                    # Clause break after 'world,' (>= 2 words) puts 'wait' on next line!
+                    WordTimestamp(word="wait", start=22.0, end=22.5, speaker="speaker_0"),
+                    # Speaker change to speaker_1 must break to a new line immediately!
+                    WordTimestamp(word="yes!", start=22.6, end=23.0, speaker="speaker_1"),
+                ],
+            ),
+            TranscriptSegment(
+                id="S002",
+                start=28.0,
+                end=32.0,
+                speaker="speaker_0",
+                text="Skipped filler words",
+                words=[
+                    WordTimestamp(word="Skipped", start=28.0, end=29.0, speaker="speaker_0"),
+                ],
+            ),
+            TranscriptSegment(
+                id="S003",
+                start=40.0,
+                end=46.0,
+                speaker="speaker_1",
+                text="Supercalifragilistic awesome",
+                words=[
+                    WordTimestamp(word="Supercalifragilistic", start=40.5, end=41.2, speaker="speaker_1"),
+                    # Projected > 24 chars forces new line
+                    WordTimestamp(word="awesome", start=41.3, end=42.0, speaker="speaker_1"),
+                ],
+            ),
+        ],
+    )
+
+    ass = generate_ass_subtitles(
+        tx,
+        trim_start_sec=20.0,
+        trim_end_sec=46.0,
+        spans=spans,
+        layout="fit_blur",
+        play_res_x=720,
+        play_res_y=1280,
+        words_per_caption=4,
+        subtitle_preset="boxed_highlight",
+    )
+    assert "[MUSIC]" not in ass
+    assert "♪" not in ass
+    assert "Skipped" not in ass
+    # Adaptive margin_v for fit_blur (~24% of 1280 = 307)
+    assert ",307,1" in ass
+
+    dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: ")]
+    # Line 1: Hello + {\k30}  + world, (clause break)
+    assert r"{\kf50}Hello{\k30} {\kf50}world," in dialogues[0]
+    # Line 2: wait (speaker_0) separated from Line 3: yes! (speaker_1)
+    assert "wait" in dialogues[1] and "yes!" not in dialogues[1]
+    assert "yes!" in dialogues[2]
+    # Line 4 & 5: char-limit break (~24 chars) at clip-local 5.5s (40.5 -> 5.0 + 0.5)
+    assert "0:00:05.50" in dialogues[3]
+    assert "Supercalifragilistic" in dialogues[3] and "awesome" not in dialogues[3]
+    assert "awesome" in dialogues[4]
+
+    ass_none = generate_ass_subtitles(
+        tx, trim_start_sec=20.0, trim_end_sec=46.0, subtitle_preset="none"
+    )
+    assert not has_ass_dialogue_events(ass_none)
+
+
+def test_build_ffmpeg_filtergraph_clip_local_multishot_and_fit_blur() -> None:
+    multi_plan = ClipCropPlan(
+        clip_id="clip_01",
+        source_width=1920,
+        source_height=1080,
+        shots=[
+            CropShot(
+                start=0.0,
+                end=2.0,
+                layout="single_face",
+                regions=[CropRegion(x=0.1, y=0.0, width=0.3164, height=1.0)],
+            ),
+            CropShot(
+                start=2.0,
+                end=5.0,
+                layout="single_face",
+                regions=[CropRegion(x=0.5, y=0.0, width=0.3164, height=1.0)],
+            ),
+        ],
+    )
+    fg, is_complex = build_ffmpeg_filtergraph(
+        multi_plan,
+        out_w=720,
+        out_h=1280,
+        ass_rel_path="output/clip_01.ass",
+        trim_start_sec=10.0,
+        trim_end_sec=15.0,
+        clip_dur_sec=5.0,
+    )
+    assert is_complex is True
+    assert "split=2[v0][v1]" in fg
+    assert "trim=start=0.000:end=2.000" in fg
+    assert "trim=start=2.000:end=5.000" in fg
+    assert "concat=n=2:v=1:a=0,ass=output/clip_01.ass[vout]" in fg
+
+
+def test_live_renderer_renders_with_loudnorm_44100_and_silent_clip_safety(
+    tmp_path: Path,
+) -> None:
+    ws = JobWorkspace(tmp_path / "jobs", "job_ren_01")
+    ws.ensure_dirs()
+
+    raw_01 = ws.resolve_artifact_path("clips_raw/clip_01.mp4")
+    raw_02 = ws.resolve_artifact_path("clips_raw/clip_02.mp4")
+
+    # clip_01 has video + audio (48kHz sine -> should be normalized with loudnorm and -ar 44100)
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=navy:s=640x360:d=2.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+            "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(raw_01),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    # clip_02 is video-only (no audio stream) -> must render cleanly without loudnorm failure
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=maroon:s=640x360:d=2.0",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            str(raw_02),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    ws.write_json_artifact(
+        "02_transcript.json",
+        TranscriptArtifact(
+            provider="deepgram",
+            language="id",
+            stage="word_precise",
+            segments=[
+                TranscriptSegment(
+                    id="S001",
+                    start=10.5,
+                    end=12.0,
+                    text="Tes render vertikal",
+                    words=[
+                        WordTimestamp(word="Tes", start=10.5, end=11.0),
+                        WordTimestamp(word="render", start=11.0, end=11.5),
+                        WordTimestamp(word="vertikal", start=11.5, end=12.0),
+                    ],
+                )
+            ],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_clips_raw.json",
+        RawClipsArtifact(
+            fetcher_adapter="ytdlp_ffmpeg_clip_fetcher",
+            clips=[
+                RawClipItem(
+                    clip_id="clip_01",
+                    raw_path="clips_raw/clip_01.mp4",
+                    buffer_start_sec=10.0,
+                    buffer_end_sec=12.0,
+                    trim_start_sec=10.0,
+                    trim_end_sec=12.0,
+                    spans=[ClipSpan(start=10.0, end=12.0, segment_ids=["S001"])],
+                ),
+                RawClipItem(
+                    clip_id="clip_02",
+                    raw_path="clips_raw/clip_02.mp4",
+                    buffer_start_sec=10.0,
+                    buffer_end_sec=12.0,
+                    trim_start_sec=10.0,
+                    trim_end_sec=12.0,
+                    spans=[ClipSpan(start=10.0, end=12.0, segment_ids=["S001"])],
+                ),
+            ],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_crop_plan.json",
+        CropPlanArtifact(
+            reframer_adapter="scene_face_reframer",
+            plans=[
+                ClipCropPlan(
+                    clip_id="clip_01",
+                    source_width=640,
+                    source_height=360,
+                    shots=[
+                        CropShot(
+                            start=0.0,
+                            end=1.0,
+                            layout="single_face",
+                            regions=[CropRegion(x=0.1, y=0.0, width=0.3164, height=1.0)],
+                        ),
+                        CropShot(
+                            start=1.0,
+                            end=2.0,
+                            layout="single_face",
+                            regions=[CropRegion(x=0.45, y=0.0, width=0.3164, height=1.0)],
+                        ),
+                    ],
+                ),
+                ClipCropPlan(
+                    clip_id="clip_02",
+                    source_width=640,
+                    source_height=360,
+                    shots=[
+                        CropShot(
+                            start=0.0,
+                            end=2.0,
+                            layout="fit_blur",
+                            regions=[CropRegion(x=0.0, y=0.0, width=1.0, height=1.0)],
+                        )
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    adapter = LiveRendererAdapter(
+        settings_provider=lambda: Settings(
+            renderer_output_width=360,
+            renderer_output_height=640,
+            renderer_preset="ultrafast",
+            renderer_threads=2,
+        )
+    )
+    ctx = BlockContext(
+        job_id="job_ren_01",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_ren_01/input.mp4",
+        title="Render Test",
+        workspace=ws,
+        job_config=JobConfig(subtitle_preset="clean_karaoke"),
+    )
+    manifest = adapter.run(ctx)
+
+    assert isinstance(manifest, RenderManifestArtifact)
+    assert len(manifest.outputs) == 2
+    assert manifest.outputs[0].poster_path == "output/clip_01.jpg"
+    assert manifest.outputs[1].poster_path == "output/clip_02.jpg"
+
+    poster_01 = ws.resolve_artifact_path("output/clip_01.jpg")
+    poster_02 = ws.resolve_artifact_path("output/clip_02.jpg")
+    assert poster_01.is_file() and poster_01.read_bytes().startswith(b"\xff\xd8")
+    assert poster_02.is_file() and poster_02.read_bytes().startswith(b"\xff\xd8")
+    poster_probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=width,height",
+            "-of", "json",
+            str(poster_01),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    p_stream = json.loads(poster_probe.stdout)["streams"][0]
+    assert p_stream["width"] == 360 and p_stream["height"] == 640
+
+    # Verify clip_01 has 360x640 h264 video AND 44100 Hz normalized AAC audio
+    out_01 = ws.resolve_artifact_path("output/clip_01.mp4")
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,width,height,sample_rate",
+            "-of", "json",
+            str(out_01),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    streams = json.loads(probe.stdout)["streams"]
+    v_stream = next(s for s in streams if s["codec_type"] == "video")
+    a_stream = next(s for s in streams if s["codec_type"] == "audio")
+    assert v_stream["width"] == 360 and v_stream["height"] == 640
+    assert v_stream["codec_name"] == "h264"
+    assert str(a_stream["sample_rate"]) == "44100"
+
+    # Targeted single-clip re-render applies word_edits (timestamp-anchored) and merges in place
+    from app.contracts.schemas import WordEdit, ClipOverrides
+
+    t_data = ws.read_json_artifact("02_transcript.json", TranscriptArtifact)
+    w0 = t_data.segments[0].words[0]
+    w1 = t_data.segments[0].words[1]
+    ctx_polish = BlockContext(
+        job_id="job_ren_01",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_ren_01/input.mp4",
+        title="Render Test",
+        workspace=ws,
+        job_config=JobConfig(subtitle_preset="clean_karaoke"),
+        target_clip_id="clip_02",
+        clip_overrides=ClipOverrides(
+            subtitle_preset="boxed_highlight",
+            word_edits=[
+                WordEdit(
+                    start_ms=int(round(w0.start * 1000)),
+                    end_ms=int(round(w0.end * 1000)),
+                    text="Klipers",
+                ),
+                WordEdit(
+                    start_ms=int(round(w1.start * 1000)),
+                    end_ms=int(round(w1.end * 1000)),
+                    text="",
+                ),
+            ],
+        ),
+    )
+    poster_01_mtime = poster_01.stat().st_mtime_ns
+    poster_02_mtime = poster_02.stat().st_mtime_ns
+    polished = adapter.run(ctx_polish)
+    assert [o.clip_id for o in polished.outputs] == ["clip_01", "clip_02"]
+    assert polished.outputs[0].poster_path == "output/clip_01.jpg"
+    assert polished.outputs[1].poster_path == "output/clip_02.jpg"
+    assert poster_01.stat().st_mtime_ns == poster_01_mtime
+    assert poster_02.stat().st_mtime_ns > poster_02_mtime
+    ass_02 = ws.resolve_artifact_path("output/clip_02.ass").read_text(encoding="utf-8")
+    assert "Klipers" in ass_02
+    assert w1.word not in ass_02
+
+
+def test_live_renderer_poster_extraction_failure_is_non_fatal(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path / "jobs", "job_ren_poster_fail")
+    ws.ensure_dirs()
+    raw_01 = ws.resolve_artifact_path("clips_raw/clip_01.mp4")
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=navy:s=640x360:d=1.5",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            str(raw_01),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws.write_json_artifact(
+        "02_transcript.json",
+        TranscriptArtifact(
+            provider="deepgram",
+            language="en",
+            stage="word_precise",
+            segments=[TranscriptSegment(id="S001", start=0.0, end=1.5, text="Test")],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_clips_raw.json",
+        RawClipsArtifact(
+            fetcher_adapter="ytdlp_ffmpeg_clip_fetcher",
+            clips=[
+                RawClipItem(
+                    clip_id="clip_01",
+                    raw_path="clips_raw/clip_01.mp4",
+                    buffer_start_sec=0.0,
+                    buffer_end_sec=1.5,
+                    trim_start_sec=0.0,
+                    trim_end_sec=1.5,
+                    spans=[ClipSpan(start=0.0, end=1.5, segment_ids=["S001"])],
+                )
+            ],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_crop_plan.json",
+        CropPlanArtifact(
+            reframer_adapter="scene_face_reframer",
+            plans=[
+                ClipCropPlan(
+                    clip_id="clip_01",
+                    source_width=640,
+                    source_height=360,
+                    shots=[
+                        CropShot(
+                            start=0.0,
+                            end=1.5,
+                            layout="single_face",
+                            regions=[CropRegion(x=0.1, y=0.0, width=0.3164, height=1.0)],
+                        )
+                    ],
+                )
+            ],
+        ),
+    )
+
+    def failing_poster_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if any(str(arg).endswith(".jpg") for arg in cmd):
+            ws.resolve_artifact_path("output/clip_01.jpg").write_bytes(b"partial")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated poster failure")
+        return subprocess.run(cmd, **kwargs)
+
+    adapter = LiveRendererAdapter(
+        cmd_runner=failing_poster_runner,
+        settings_provider=lambda: Settings(
+            renderer_output_width=360,
+            renderer_output_height=640,
+            renderer_preset="ultrafast",
+            renderer_threads=2,
+        ),
+    )
+    ctx = BlockContext(
+        job_id="job_ren_poster_fail",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_ren_poster_fail/input.mp4",
+        title="Poster Fallback Test",
+        workspace=ws,
+        job_config=JobConfig(subtitle_preset="none"),
+    )
+    manifest = adapter.run(ctx)
+    assert len(manifest.outputs) == 1
+    assert manifest.outputs[0].poster_path is None
+    assert ws.resolve_artifact_path("output/clip_01.mp4").is_file()
+    assert not ws.resolve_artifact_path("output/clip_01.jpg").exists()

@@ -10,7 +10,7 @@ Gunakan [visi produk](docs/PRODUCT_VISION.md) saat menilai tujuan atau cakupan f
 
 - Perbaikan kecil yang tidak mengubah perilaku yang disepakati bisa langsung dikerjakan di repo pemiliknya.
 - Jika pekerjaan perlu spesifikasi, buat satu perubahan di `openspec/changes/` Kizoven Desk. Ini berlaku untuk pekerjaan satu repo dan lintas repo.
-- Kerjakan kode dan tes di repo anak yang terkait. Tautkan PR atau commit implementasi serta hasil verifikasi ke perubahan di Desk. Sertakan urutan rilis bila perubahan kontrak memerlukannya.
+- Kerjakan kode dan tes di folder aplikasi terkait (`kizoven-api/`, `kizoven-app/`, `kizoven-web/`). Tautkan commit implementasi serta hasil verifikasi ke perubahan di Desk. Sertakan urutan rilis bila perubahan kontrak memerlukannya.
 - Validasi dan arsipkan perubahan dari Kizoven Desk. Spesifikasi aktif semua komponen ada di `openspec/specs/` di sini.
 
 Di CLI, jalankan `openspec list` dari root Kizoven Desk untuk melihat pekerjaan aktif.

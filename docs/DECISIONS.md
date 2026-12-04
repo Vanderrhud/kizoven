@@ -2,9 +2,9 @@
 
 ## Struktur workspace aktif
 
-- **Satu induk di root.** `/root/kizoven` adalah checkout Kizoven Desk. API, app, dan web berada langsung di bawah root dan memiliki Git sendiri. Setiap anak memakai `AGENTS.md` sebagai panduan lokal. [Peta repo](SYSTEM_ARCHITECTURE.md#workspace-dan-pemilik-komponen)
-- **Satu OpenSpec aktif.** Pekerjaan satu repo dan lintas repo yang butuh spesifikasi dimulai dan diarsipkan di induk. Implementasi serta tes dikerjakan di repo pemiliknya. [Panduan OpenSpec](../AGENTS.md#openspec)
-- **Visi produk dan rujukan brownfield.** [Visi produk](PRODUCT_VISION.md) menjelaskan hasil yang dituju bagi kreator. Arsitektur, kontrak, keputusan, QA, dan runbook menjadi rujukan untuk memetakan dan mengerjakan sistem yang sudah ada. Catatan lama dipertahankan sebagai sumber riwayat. Nama repo Desk dipakai untuk workspace baru, dengan Git lama disimpan secara lokal.
+- **Satu monorepo di root.** `/root/kizoven` (`Vanderrhud/kizoven`) adalah monorepo tunggal yang menyatukan Kizoven Desk (`docs/`, `openspec/`) bersama `kizoven-api/`, `kizoven-app/`, dan `kizoven-web/` dalam satu riwayat Git. Setiap folder aplikasi tetap menjaga dependensi, build, test, dan `AGENTS.md` masing-masing agar isolasi runtime dan deployment tetap bersih. [Peta sistem](SYSTEM_ARCHITECTURE.md#workspace-dan-pemilik-komponen)
+- **Satu OpenSpec aktif.** Pekerjaan satu komponen maupun lintas komponen yang butuh spesifikasi dimulai dan diarsipkan di root Desk. Implementasi serta tes dikerjakan di folder aplikasi pemiliknya. [Panduan OpenSpec](../AGENTS.md#openspec)
+- **Visi produk dan rujukan brownfield.** [Visi produk](PRODUCT_VISION.md) menjelaskan hasil yang dituju bagi kreator. Arsitektur, kontrak, keputusan, QA, dan runbook menjadi rujukan untuk memetakan dan mengerjakan sistem yang sudah ada. Catatan dan `.git` anak pra-konsolidasi disimpan sebagai arsip historis lokal di [arsip riwayat anak](../../kizoven-archive/child-repos-git/).
 
 ## Keputusan produk yang masih dipakai
 

@@ -1,0 +1,488 @@
+"""Unit and integration tests for Live Block 1 (`ingestor`): Universal URL Anti-SSRF, Metadata Treasures, & Audio-Always."""
+
+import json
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.blocks.base import BlockContext
+from app.blocks.ingestor import (
+    LiveIngestorAdapter,
+    clean_description_summary,
+    extract_chapters,
+    extract_heatmap_peaks,
+    normalize_external_url,
+    parse_json3_captions,
+    select_caption_track,
+    select_original_audio_format,
+    validate_safe_external_url,
+)
+from app.contracts.schemas import CoarseCaptionArtifact, MetaArtifact
+from app.contracts.workspace import JobWorkspace
+
+
+def _fake_public_dns(host: str, port: Any = None) -> list[Any]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+
+def _generate_sample_media(target: Path, duration_sec: float = 11.0) -> Path:
+    """Create a tiny real MP4 file with sine-wave audio using system ffmpeg."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black:s=320x180:d={duration_sec}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec}",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return target
+
+
+def test_anti_ssrf_and_youtube_only_url_normalization() -> None:
+    # Reject non-HTTP schemes
+    with pytest.raises(ValueError, match="scheme"):
+        validate_safe_external_url("file:///etc/passwd")
+
+    # Reject loopback, private, and cloud metadata IPs
+    for bad_ip in ("127.0.0.1", "10.0.0.1", "192.168.1.5", "169.254.169.254", "::1"):
+        with pytest.raises(ValueError, match="SSRF"):
+            validate_safe_external_url(
+                "https://evil.example/video",
+                dns_resolver=lambda h, p=None, ip=bad_ip: [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))
+                ],
+            )
+
+    with pytest.raises(ValueError, match="SSRF"):
+        validate_safe_external_url("http://localhost:8000/api/health")
+
+    # Public IP passes
+    assert (
+        validate_safe_external_url(
+            "https://vimeo.com/123456", dns_resolver=_fake_public_dns
+        )
+        == "https://vimeo.com/123456"
+    )
+
+    # YouTube playlist params stripped ONLY on YouTube hosts
+    yt_clean = normalize_external_url(
+        "https://www.youtube.com/watch?v=abc123&list=PL999&index=2"
+    )
+    assert "v=abc123" in yt_clean and "list=" not in yt_clean
+
+    non_yt = normalize_external_url("https://example.org/watch?v=1&list=keepme")
+    assert "list=keepme" in non_yt
+
+
+def test_caption_anti_tlang_noise_stripping_and_overlap_clamping() -> None:
+    info_en_with_tlang = {
+        "language": "en",
+        "subtitles": {},
+        "automatic_captions": {
+            "id": [
+                {
+                    "ext": "json3",
+                    "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&tlang=id&fmt=json3",
+                }
+            ],
+            "en": [
+                {
+                    "ext": "json3",
+                    "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=json3",
+                }
+            ],
+        },
+    }
+    assert select_caption_track(info_en_with_tlang) == (
+        "en",
+        True,
+        "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=json3",
+    )
+
+    # Only tlang tracks -> returns None
+    info_only_tlang = {
+        "language": "ja",
+        "subtitles": {},
+        "automatic_captions": {
+            "en": [{"ext": "json3", "url": "https://yt.test/cap?tlang=en"}]
+        },
+    }
+    assert select_caption_track(info_only_tlang) is None
+
+    # Noise tag stripping + anti-overlap clamping
+    raw_json3 = {
+        "events": [
+            {"tStartMs": 500, "dDurationMs": 3000, "segs": [{"utf8": "[MUSIC] ♪"}]},
+            {"tStartMs": 1000, "dDurationMs": 4000, "segs": [{"utf8": "Hello everyone welcome"}]},
+            {"tStartMs": 3000, "dDurationMs": 2000, "segs": [{"utf8": "to the show! [AUDIENCE CHEERING]"}]},
+        ]
+    }
+    artifact = parse_json3_captions(
+        raw_json3, language="en", is_auto_generated=False, source_duration_sec=20.0
+    )
+    assert artifact is not None
+    assert len(artifact.segments) == 2
+    assert artifact.segments[0].text == "Hello everyone welcome"
+    assert artifact.segments[0].end == 3.0  # clamped to next cue's start!
+    assert artifact.segments[1].text == "to the show!"
+    assert "AUDIENCE" not in artifact.segments[1].text
+
+
+def test_metadata_treasure_extractors_and_original_audio_selector() -> None:
+    info = {
+        "language": "ja",
+        "description": "Watch now https://spam.link/promo\n\nGreat live concert performance.\nwww.affiliate.test",
+        "heatmap": [
+            {"start_time": 0.0, "end_time": 10.0, "value": 0.4},
+            {"start_time": 45.0, "end_time": 60.0, "value": 0.91},
+            {"start_time": 120.0, "end_time": 135.0, "value": 0.78},
+        ],
+        "chapters": [
+            {"start_time": 0.0, "end_time": 60.0, "title": "Opening"},
+            {"start_time": 60.0, "end_time": 180.0, "title": "Main Set"},
+        ],
+        "formats": [
+            {"format_id": "251-dub", "vcodec": "none", "acodec": "opus", "language": "en", "format_note": "English dubbed", "abr": 160},
+            {"format_id": "251-orig", "vcodec": "none", "acodec": "opus", "language": "ja", "format_note": "Japanese original", "abr": 128},
+        ],
+    }
+    peaks = extract_heatmap_peaks(info)
+    assert len(peaks) == 2
+    assert peaks[0].value == 0.91
+
+    chaps = extract_chapters(info)
+    assert [c.title for c in chaps] == ["Opening", "Main Set"]
+
+    desc = clean_description_summary(info["description"])
+    assert desc is not None
+    assert "Great live concert performance." in desc
+    assert "http" not in desc
+    assert "www.affiliate.test" not in desc
+
+    assert select_original_audio_format(info) == "251-orig/bestaudio/best"
+
+
+def test_external_url_audio_always_extracts_audio_treasures_and_context_captions(
+    tmp_path: Path,
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_ext_always")
+    ws.ensure_dirs()
+
+    fake_info = {
+        "title": "Live Stage Performance",
+        "duration": 1850,
+        "width": 1920,
+        "height": 1080,
+        "language": "en",
+        "thumbnail": "https://img.example/thumb.jpg",
+        "channel": "Stage TV",
+        "description": "Live concert recording https://promo.example/buy",
+        "heatmap": [{"start_time": 100.0, "end_time": 130.0, "value": 0.89}],
+        "chapters": [{"start_time": 0.0, "end_time": 300.0, "title": "Intro Song"}],
+        "automatic_captions": {
+            "en": [{"ext": "json3", "url": "https://captions.example/en.json3"}]
+        },
+    }
+    fake_json3 = {
+        "events": [
+            {"tStartMs": 1000, "dDurationMs": 2500, "segs": [{"utf8": "Welcome everybody to the live stage tonight!"}]},
+            {"tStartMs": 4000, "dDurationMs": 2500, "segs": [{"utf8": "Are you ready for the next song?"}]},
+        ]
+    }
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--dump-single-json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_info), stderr="")
+        if "-f" in cmd:
+            raw_wav = ws.job_dir / "_raw_audio.wav"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0", str(raw_wav)],
+                check=True,
+                capture_output=True,
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, **kwargs)
+
+    adapter = LiveIngestorAdapter(
+        cmd_runner=fake_cmd,
+        http_get=lambda url, timeout: json.dumps(fake_json3),
+        dns_resolver=_fake_public_dns,
+    )
+    ctx = BlockContext(
+        job_id="job_ext_always",
+        source_type="external_url",
+        source_uri="https://www.youtube.com/watch?v=demo123&list=PL000",
+        title=None,
+        workspace=ws,
+    )
+    meta = adapter.run(ctx)
+
+    # Audio-Always: ALWAYS audio_first + 01_audio.mp3 AND optional 01_captions.json
+    assert meta.ingest_mode == "audio_first"
+    assert meta.audio_path == "01_audio.mp3"
+    assert meta.caption_path == "01_captions.json"
+    assert meta.source_width == 1920
+    assert meta.source_height == 1080
+    assert len(meta.heatmap_peaks) == 1
+    assert len(meta.chapters) == 1
+    assert meta.description_summary == "Live concert recording"
+    assert "list=" not in meta.source_uri
+    assert ws.has_artifact("01_audio.mp3")
+    assert ws.has_artifact("01_captions.json")
+    captions = ws.read_json_artifact("01_captions.json", CoarseCaptionArtifact)
+    assert len(captions.segments) == 2
+
+
+def test_external_url_rejects_livestream_too_short_and_too_long(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path, "job_guards")
+    ws.ensure_dirs()
+    ctx = BlockContext(
+        job_id="job_guards",
+        source_type="external_url",
+        source_uri="https://example.com/watch/live",
+        title=None,
+        workspace=ws,
+    )
+
+    for info, expected_match in (
+        ({"title": "Live", "duration": 60, "is_live": True}, "livestream"),
+        ({"title": "Too Short", "duration": 4.0, "is_live": False}, "10s..10800s"),
+        ({"title": "Too Long", "duration": 15000.0, "is_live": False}, "10s..10800s"),
+    ):
+        adapter = LiveIngestorAdapter(
+            cmd_runner=lambda cmd, payload=info, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(payload), stderr=""
+            ),
+            dns_resolver=_fake_public_dns,
+        )
+        with pytest.raises(RuntimeError, match=expected_match):
+            adapter.run(ctx)
+
+
+def test_uploaded_media_real_ffmpeg_and_missing_file(tmp_path: Path) -> None:
+    sample_mp4 = _generate_sample_media(tmp_path / "sample_talk.mp4", duration_sec=11.0)
+    ws_up = JobWorkspace(tmp_path / "jobs", "job_upload_01")
+    ws_up.ensure_dirs()
+    shutil.copy2(sample_mp4, ws_up.resolve_artifact_path("input.mp4"))
+
+    adapter = LiveIngestorAdapter()
+    ctx_up = BlockContext(
+        job_id="job_upload_01",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_upload_01/input.mp4",
+        title="Uploaded Media",
+        workspace=ws_up,
+    )
+    meta_up = adapter.run(ctx_up)
+    assert isinstance(meta_up, MetaArtifact)
+    assert meta_up.source_type == "uploaded_media"
+    assert meta_up.ingest_mode == "audio_first"
+    assert meta_up.source_width == 320
+    assert meta_up.source_height == 180
+    assert 10.0 <= meta_up.duration_sec <= 12.0
+    assert ws_up.has_artifact("01_audio.mp3")
+
+    ctx_missing = BlockContext(
+        job_id="job_upload_01",
+        source_type="uploaded_media",
+        source_uri=str(tmp_path / "missing.mp4"),
+        title="Missing",
+        workspace=ws_up,
+    )
+    with pytest.raises(FileNotFoundError):
+        adapter.run(ctx_missing)
+
+
+def test_uploaded_mute_video_without_audio_stream_ingests_cleanly(tmp_path: Path) -> None:
+    mute_mp4 = tmp_path / "mute_20s.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:d=15.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            str(mute_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws_mute = JobWorkspace(tmp_path / "jobs", "job_upload_mute")
+    ws_mute.ensure_dirs()
+    shutil.copy2(mute_mp4, ws_mute.resolve_artifact_path("input.mp4"))
+
+    adapter = LiveIngestorAdapter()
+    ctx = BlockContext(
+        job_id="job_upload_mute",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_upload_mute/input.mp4",
+        title="Silent 15s Clip",
+        workspace=ws_mute,
+    )
+    meta = adapter.run(ctx)
+    assert meta.audio_path is None
+    assert meta.source_width == 320
+    assert meta.source_height == 180
+    assert 14.5 <= meta.duration_sec <= 15.5
+    assert not ws_mute.has_artifact("01_audio.mp3")
+
+
+def test_uploaded_audio_only_file_rejected_early(tmp_path: Path) -> None:
+    audio_mp3 = tmp_path / "podcast_only.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=12.0",
+            "-c:a", "libmp3lame", "-b:a", "32k",
+            str(audio_mp3),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws_aud = JobWorkspace(tmp_path / "jobs", "job_audio_only")
+    ws_aud.ensure_dirs()
+    shutil.copy2(audio_mp3, ws_aud.resolve_artifact_path("input.mp3"))
+
+    adapter = LiveIngestorAdapter()
+    ctx = BlockContext(
+        job_id="job_audio_only",
+        source_type="uploaded_media",
+        source_uri="temp/jobs/job_audio_only/input.mp3",
+        title="Audio Only",
+        workspace=ws_aud,
+    )
+    with pytest.raises(RuntimeError, match="AUDIO_ONLY_NOT_SUPPORTED"):
+        adapter.run(ctx)
+
+
+def test_probe_external_url_honors_bounded_probe_timeout_sec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import time
+    from app.config import Settings
+
+    assert Settings().probe_timeout_sec == 25
+    monkeypatch.setenv("PROBE_TIMEOUT_SEC", "12")
+    assert Settings().probe_timeout_sec == 12
+
+    # 1. Verify probe uses probe_timeout_sec rather than full ingestor timeout_sec
+    seen_timeouts: list[int | None] = []
+    seen_cmds: list[list[str]] = []
+
+    def fake_cmd(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(kwargs.get("timeout"))  # type: ignore[arg-type]
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"title": "Quick", "duration": 60.0}), stderr=""
+        )
+
+    adapter_mock = LiveIngestorAdapter(
+        timeout_sec=180,
+        probe_timeout_sec=15,
+        cmd_runner=fake_cmd,
+        dns_resolver=_fake_public_dns,
+    )
+    info = adapter_mock.probe_external_url("https://example.com/watch?v=abc")
+    assert info["title"] == "Quick"
+    assert seen_timeouts == [15]
+    assert "--force-ipv4" in seen_cmds[0]
+
+    # 2. Verify a real hung subprocess fails within probe_timeout_sec budget
+    hung_script = tmp_path / "hung_ytdlp.sh"
+    hung_script.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'import time; time.sleep(30)'\n")
+    hung_script.chmod(0o755)
+
+    adapter_hung = LiveIngestorAdapter(
+        timeout_sec=180,
+        probe_timeout_sec=1,
+        ytdlp_bin=str(hung_script),
+        dns_resolver=_fake_public_dns,
+    )
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out after 1s"):
+        adapter_hung.probe_external_url("https://example.com/watch?v=hung")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 4.0
+
+
+def test_cancellable_ingestor_terminates_sleeping_subprocess_within_5s(
+    tmp_path: Path,
+) -> None:
+    import os
+    import sys
+    import threading
+    import time
+    from app.blocks.ingestor import JobCancelledError
+
+    pid_file = tmp_path / "child.pid"
+    sleeper = tmp_path / "sleep_ytdlp.sh"
+    sleeper.write_text(
+        "#!/bin/sh\n"
+        f"{sys.executable} -c 'import os, time; open(\"{pid_file}\", \"w\").write(str(os.getpid())); time.sleep(60)' &\n"
+        "wait\n"
+    )
+    sleeper.chmod(0o755)
+
+    cancelled = threading.Event()
+    ws = JobWorkspace(tmp_path / "jobs", "job_cancel_sub")
+    ws.ensure_dirs()
+    ctx = BlockContext(
+        job_id="job_cancel_sub",
+        source_type="external_url",
+        source_uri="https://example.com/watch?v=cancelme",
+        title=None,
+        workspace=ws,
+        cancel_check=cancelled.is_set,
+    )
+    adapter = LiveIngestorAdapter(
+        timeout_sec=60,
+        probe_timeout_sec=60,
+        ytdlp_bin=str(sleeper),
+        dns_resolver=_fake_public_dns,
+    )
+
+    def _trigger_cancel() -> None:
+        time.sleep(0.5)
+        cancelled.set()
+
+    t = threading.Thread(target=_trigger_cancel, daemon=True)
+    t.start()
+
+    t0 = time.monotonic()
+    with pytest.raises(JobCancelledError, match="cancelled"):
+        adapter.run(ctx)
+    elapsed = time.monotonic() - t0
+    t.join(timeout=2.0)
+
+    assert elapsed < 5.0
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text().strip())
+        # Verify the child process in the process group was also terminated
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)

@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+
+# Runtime data & generated job artifacts
+data/
+jobs/
+
+# Browser/Playwright debug artifacts
+.playwright-mcp/

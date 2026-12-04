@@ -1,0 +1,12 @@
+extends: substitution
+message: "Use clearer, more professional UI copy instead of '%s' (try '%s')."
+level: error
+ignorecase: true
+swap:
+  click here: select the link
+  oops: something went wrong
+  whoops: something went wrong
+  please wait: loading or processing
+  invalid input: check this field
+  an error occurred: explain what happened and how to fix it
+  submit: specific action verb (e.g. Save or Create)

@@ -1,0 +1,135 @@
+"""Safe per-job filesystem workspace and atomic JSON artifact I/O."""
+
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import TypeVar
+
+from pydantic import BaseModel
+
+JOB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+T = TypeVar("T", bound=BaseModel)
+
+
+class InvalidJobIdError(ValueError):
+    """Raised when a job_id violates safe filename characters."""
+
+
+class InvalidArtifactPathError(ValueError):
+    """Raised when an artifact path attempts traversal or escapes the job directory."""
+
+
+def validate_job_id(job_id: str) -> str:
+    """Ensure job_id contains only safe alphanumeric, underscore, or hyphen characters."""
+    if not job_id or not JOB_ID_PATTERN.match(job_id):
+        raise InvalidJobIdError(
+            f"Invalid job_id '{job_id}': must match ^[a-zA-Z0-9_-]+$"
+        )
+    return job_id
+
+
+def validate_artifact_rel_path(relative_name: str) -> str:
+    """Validate and normalize a relative artifact path without touching the local filesystem."""
+    if not relative_name or relative_name.strip() == "":
+        raise InvalidArtifactPathError("Artifact path must not be empty")
+    normalized = relative_name.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        raise InvalidArtifactPathError("Absolute artifact paths are forbidden")
+    parts = [p for p in normalized.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise InvalidArtifactPathError("Path traversal ('..') is forbidden")
+    return "/".join(parts)
+
+
+class JobWorkspace:
+    """Manages `jobs/<job_id>/` directories and strictly contained artifact I/O."""
+
+    def __init__(self, jobs_root: Path, job_id: str) -> None:
+        validate_job_id(job_id)
+        self.jobs_root = Path(jobs_root).resolve()
+        self.job_id = job_id
+        self.job_dir = (self.jobs_root / job_id).resolve()
+        if not self.job_dir.is_relative_to(self.jobs_root):
+            raise InvalidJobIdError(f"Job directory escapes jobs_root: {job_id}")
+
+    @property
+    def clips_raw_dir(self) -> Path:
+        return self.job_dir / "clips_raw"
+
+    @property
+    def output_dir(self) -> Path:
+        return self.job_dir / "output"
+
+    def ensure_dirs(self) -> None:
+        """Create the canonical per-job directory structure."""
+        self.job_dir.mkdir(parents=True, exist_ok=True)
+        self.clips_raw_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def resolve_artifact_path(self, relative_name: str) -> Path:
+        """Resolve a relative artifact path strictly within `jobs/<job_id>/`."""
+        if not relative_name or relative_name.strip() == "":
+            raise InvalidArtifactPathError("Artifact path must not be empty")
+        if relative_name.startswith("/") or relative_name.startswith("\\"):
+            raise InvalidArtifactPathError("Absolute artifact paths are forbidden")
+        if ".." in Path(relative_name).parts:
+            raise InvalidArtifactPathError("Path traversal ('..') is forbidden")
+
+        candidate = (self.job_dir / relative_name).resolve()
+        if not candidate.is_relative_to(self.job_dir):
+            raise InvalidArtifactPathError(
+                f"Artifact path escapes job workspace: {relative_name}"
+            )
+        return candidate
+
+    def write_json_artifact(self, relative_name: str, model: BaseModel) -> Path:
+        """Atomically persist a validated Pydantic model as formatted JSON."""
+        target = self.resolve_artifact_path(relative_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = model.model_dump_json(indent=2) + "\n"
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent), prefix=".tmp_", suffix=".json"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return target
+
+    def read_json_artifact(self, relative_name: str, model_cls: type[T]) -> T:
+        """Read and validate a JSON artifact into its typed Pydantic model."""
+        target = self.resolve_artifact_path(relative_name)
+        if not target.is_file():
+            raise FileNotFoundError(f"Artifact not found: {relative_name}")
+        return model_cls.model_validate_json(target.read_text(encoding="utf-8"))
+
+    def has_artifact(self, relative_name: str) -> bool:
+        """Return True if the artifact file exists inside the job workspace."""
+        try:
+            return self.resolve_artifact_path(relative_name).is_file()
+        except InvalidArtifactPathError:
+            return False
+
+    def list_artifacts(self) -> list[str]:
+        """List all artifact files inside the job workspace as POSIX relative paths."""
+        if not self.job_dir.exists():
+            return []
+        files: list[str] = []
+        for path in sorted(self.job_dir.rglob("*")):
+            if path.is_file() and not path.name.startswith(".tmp_"):
+                files.append(path.relative_to(self.job_dir).as_posix())
+        return files
+
+    def cleanup(self) -> None:
+        """Remove the entire job workspace directory from disk."""
+        if self.job_dir.exists():
+            shutil.rmtree(self.job_dir)

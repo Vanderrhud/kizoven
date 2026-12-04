@@ -1,0 +1,1110 @@
+"""Pure PostgreSQL persistence layer with connection pooling, `job_clips` fast history, and `FOR UPDATE SKIP LOCKED` queue."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterator
+
+import psycopg
+from psycopg.rows import dict_row
+
+from app.config import DEFAULT_POSTGRES_URL
+from app.contracts.schemas import BLOCK_ORDER, BlockRunStatus, JobConfig, SourceType
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_after_hours(hours: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=max(1, int(hours)))).isoformat()
+
+
+def _parse_job_config(
+    raw: Any, min_sec: float = 30.0, max_sec: float = 75.0
+) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        data = dict(raw)
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {}
+    else:
+        data = {}
+    data.setdefault("min_clip_sec", float(min_sec))
+    data.setdefault("max_clip_sec", float(max_sec))
+    cfg = JobConfig.model_validate(data)
+    return cfg.model_dump()
+
+
+def _parse_json_obj(raw: Any, default: Any) -> Any:
+    if isinstance(raw, type(default)):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, type(default)):
+                return parsed
+        except Exception:
+            pass
+    return default
+
+
+class _PostgresConnectionPool:
+    """Thread-safe PostgreSQL connection pool bounded by `[min_size, max_size]`."""
+
+    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10) -> None:
+        self.dsn = dsn
+        self.min_size = max(1, int(min_size))
+        self.max_size = max(self.min_size, int(max_size))
+        self._idle: queue.LifoQueue[psycopg.Connection[dict[str, Any]]] = queue.LifoQueue()
+        self._slots = threading.BoundedSemaphore(self.max_size)
+        self._closed = False
+        self._lock = threading.Lock()
+        self._native_pool: Any | None = None
+
+        try:
+            from psycopg_pool import ConnectionPool  # type: ignore
+
+            self._native_pool = ConnectionPool(
+                conninfo=self.dsn,
+                min_size=self.min_size,
+                max_size=self.max_size,
+                kwargs={"row_factory": dict_row},
+            )
+        except ImportError:
+            self._native_pool = None
+
+    def _open_conn(self) -> psycopg.Connection[dict[str, Any]]:
+        return psycopg.connect(self.dsn, row_factory=dict_row)
+
+    @staticmethod
+    def _is_usable(conn: psycopg.Connection[dict[str, Any]]) -> bool:
+        return not (getattr(conn, "closed", False) or getattr(conn, "broken", False))
+
+    @contextmanager
+    def connection(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+        if self._native_pool is not None:
+            with self._native_pool.connection() as conn:
+                with conn:
+                    yield conn
+            return
+
+        self._slots.acquire()
+        conn: psycopg.Connection[dict[str, Any]] | None = None
+        try:
+            while not self._idle.empty():
+                candidate = self._idle.get_nowait()
+                if self._is_usable(candidate):
+                    conn = candidate
+                    break
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+
+            if conn is None:
+                conn = self._open_conn()
+
+            with conn:
+                yield conn
+
+            if not self._closed and self._is_usable(conn):
+                self._idle.put(conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._slots.release()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._native_pool is not None:
+                self._native_pool.close()
+                return
+            while not self._idle.empty():
+                try:
+                    conn = self._idle.get_nowait()
+                    conn.close()
+                except Exception:
+                    pass
+
+
+class JobRepository:
+    """Pure PostgreSQL repository for Auto-Clipper jobs, block states, clip summaries, and transactional queue."""
+
+    backend_name = "postgres"
+
+    def __init__(
+        self,
+        database_url: str = DEFAULT_POSTGRES_URL,
+        *,
+        pool_min: int = 1,
+        pool_max: int = 10,
+    ) -> None:
+        resolved = str(database_url or "").strip() or DEFAULT_POSTGRES_URL
+        if not resolved.startswith(("postgresql://", "postgres://")):
+            raise ValueError(
+                f"JobRepository requires a PostgreSQL connection URL (got '{resolved}')"
+            )
+        self.database_url = resolved
+        self.pool_min = max(1, int(pool_min))
+        self.pool_max = max(self.pool_min, int(pool_max))
+        self._pool = _PostgresConnectionPool(
+            self.database_url, min_size=self.pool_min, max_size=self.pool_max
+        )
+        self.init_db()
+
+    def close(self) -> None:
+        """Close all pooled PostgreSQL connections."""
+        self._pool.close()
+
+    @contextmanager
+    def _connect(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+        with self._pool.connection() as conn:
+            yield conn
+
+    def init_db(self) -> None:
+        """Create `jobs`, `job_blocks`, `job_queue`, `job_clips` tables and indexes if they do not exist."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    user_id TEXT,
+                    source_type TEXT NOT NULL,
+                    source_uri TEXT NOT NULL,
+                    title TEXT,
+                    min_clip_sec DOUBLE PRECISION NOT NULL DEFAULT 30.0,
+                    max_clip_sec DOUBLE PRECISION NOT NULL DEFAULT 75.0,
+                    job_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    telemetry JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    status TEXT NOT NULL,
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS telemetry JSONB NOT NULL DEFAULT '{}'::jsonb;"
+            )
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS expires_at TEXT;"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_blocks (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    block_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    adapter_name TEXT,
+                    mode TEXT,
+                    output_artifact TEXT,
+                    duration_ms INTEGER,
+                    error_message TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (job_id, block_name)
+                );
+                """
+            )
+            conn.execute(
+                "ALTER TABLE job_blocks ADD COLUMN IF NOT EXISTS duration_ms INTEGER;"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_queue (
+                    queue_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    action TEXT NOT NULL DEFAULT 'run_all',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    worker_id TEXT,
+                    error_message TEXT,
+                    heartbeat_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_clips (
+                    clip_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    user_id TEXT,
+                    title TEXT NOT NULL,
+                    hook TEXT NOT NULL,
+                    virality_score INTEGER NOT NULL DEFAULT 0,
+                    duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    video_key TEXT NOT NULL,
+                    subtitle_key TEXT NOT NULL,
+                    poster_key TEXT,
+                    social_caption TEXT,
+                    hashtags JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    file_size_bytes BIGINT NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (job_id, clip_id)
+                );
+                """
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS reason TEXT;"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS is_heatmap_peak BOOLEAN NOT NULL DEFAULT FALSE;"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS overrides JSONB NOT NULL DEFAULT '{}'::jsonb;"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS render_status TEXT NOT NULL DEFAULT 'ready';"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS render_error TEXT;"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS updated_at TEXT;"
+            )
+            conn.execute(
+                "ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS poster_key TEXT;"
+            )
+            # 5 Required PostgreSQL indexes for fast SaaS history & queue polling
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs (user_id, created_at DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_queue_status_created ON job_queue (status, created_at ASC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_clips_job_id ON job_clips (job_id);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_clips_user_created ON job_clips (user_id, created_at DESC);"
+            )
+
+    def clear_all(self) -> None:
+        """Remove all rows from `jobs` (cascading to `job_blocks`, `job_queue`, and `job_clips`)."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM jobs")
+
+    def create_job(
+        self,
+        *,
+        job_id: str,
+        source_type: SourceType,
+        source_uri: str,
+        title: str | None,
+        block_defaults: list[dict[str, Any]],
+        min_clip_sec: float = 30.0,
+        max_clip_sec: float = 75.0,
+        user_id: str | None = None,
+        job_config: JobConfig | dict[str, Any] | None = None,
+        retention_hours: int = 72,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new job with `job_config` JSONB, `expires_at`, and 6 pending block rows."""
+        now = _utc_now()
+        resolved_expires_at = expires_at or _utc_after_hours(retention_hours)
+        if isinstance(job_config, JobConfig):
+            cfg_dict = job_config.model_dump()
+        elif isinstance(job_config, dict):
+            merged = dict(job_config)
+            merged.setdefault("min_clip_sec", min_clip_sec)
+            merged.setdefault("max_clip_sec", max_clip_sec)
+            cfg_dict = JobConfig.model_validate(merged).model_dump()
+        else:
+            cfg_dict = JobConfig(
+                min_clip_sec=min_clip_sec, max_clip_sec=max_clip_sec
+            ).model_dump()
+
+        eff_min = float(cfg_dict["min_clip_sec"])
+        eff_max = float(cfg_dict["max_clip_sec"])
+        cfg_json = json.dumps(cfg_dict)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, user_id, source_type, source_uri, title,
+                    min_clip_sec, max_clip_sec, job_config, telemetry, status,
+                    expires_at, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, '{}'::jsonb, 'created', %s, %s, %s)
+                """,
+                (
+                    job_id,
+                    user_id,
+                    source_type,
+                    source_uri,
+                    title,
+                    eff_min,
+                    eff_max,
+                    cfg_json,
+                    resolved_expires_at,
+                    now,
+                    now,
+                ),
+            )
+            for meta in block_defaults:
+                conn.execute(
+                    """
+                    INSERT INTO job_blocks (
+                        job_id, block_name, status, adapter_name, mode,
+                        output_artifact, duration_ms, error_message, updated_at
+                    )
+                    VALUES (%s, %s, 'pending', %s, %s, %s, NULL, NULL, %s)
+                    """,
+                    (
+                        job_id,
+                        meta["block_name"],
+                        meta["active_adapter"],
+                        meta["mode"],
+                        meta["output_artifact"],
+                        now,
+                    ),
+                )
+        job = self.get_job(job_id)
+        assert job is not None
+        return job
+
+    def list_jobs(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        """Return jobs ordered newest first, optionally filtered strictly by `user_id`."""
+        with self._connect() as conn:
+            if user_id is not None and user_id.strip():
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE user_id = %s ORDER BY created_at DESC",
+                    (user_id.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._hydrate_job(conn, row) for row in rows]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """Fetch a single job, its 6 ordered block states, and any persisted `job_clips`."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = %s", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._hydrate_job(conn, row)
+
+    def has_active_job_for_user(
+        self, user_id: str, *, exclude_job_id: str | None = None
+    ) -> bool:
+        """Return True if `user_id` already has another job in `queued` or `running` status."""
+        clean_uid = (user_id or "").strip()
+        if not clean_uid:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE user_id = %s
+                  AND status IN ('queued', 'running')
+                  AND (%s::text IS NULL OR job_id != %s)
+                LIMIT 1
+                """,
+                (clean_uid, exclude_job_id, exclude_job_id),
+            ).fetchone()
+            return row is not None
+
+    def has_active_duplicate_submission(
+        self, user_id: str, source_uri: str, *, window_sec: int = 15
+    ) -> bool:
+        """Return True if `user_id` already has an active or very recent duplicate submission for `source_uri`."""
+        clean_uid = (user_id or "").strip()
+        clean_uri = (source_uri or "").strip()
+        if not clean_uid or not clean_uri:
+            return False
+        recent_cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(1, window_sec))
+        ).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE user_id = %s
+                  AND source_uri = %s
+                  AND (
+                    status IN ('queued', 'running', 'awaiting_selection')
+                    OR (status = 'created' AND created_at >= %s)
+                  )
+                LIMIT 1
+                """,
+                (clean_uid, clean_uri, recent_cutoff),
+            ).fetchone()
+            return row is not None
+
+    def find_active_job_by_source(
+        self,
+        source_uri: str,
+        *,
+        user_id: str | None = None,
+        created_window_sec: int = 600,
+        normalizer: Callable[[str], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the newest active job matching `source_uri` (scoped to `user_id` or anonymous)."""
+        clean_uri = (source_uri or "").strip()
+        if not clean_uri:
+            return None
+        target = normalizer(clean_uri) if normalizer else clean_uri
+        clean_uid = (user_id or "").strip() or None
+        recent_cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(1, created_window_sec))
+        ).isoformat()
+        with self._connect() as conn:
+            if clean_uid is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE user_id IS NULL
+                      AND (
+                        status IN ('queued', 'running', 'awaiting_selection')
+                        OR (status = 'created' AND created_at >= %s)
+                      )
+                    ORDER BY created_at DESC
+                    """,
+                    (recent_cutoff,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE user_id = %s
+                      AND (
+                        status IN ('queued', 'running', 'awaiting_selection')
+                        OR (status = 'created' AND created_at >= %s)
+                      )
+                    ORDER BY created_at DESC
+                    """,
+                    (clean_uid, recent_cutoff),
+                ).fetchall()
+            for row in rows:
+                row_uri = str(row.get("source_uri") or "").strip()
+                row_norm = normalizer(row_uri) if normalizer else row_uri
+                if row_norm == target:
+                    return self._hydrate_job(conn, row)
+            return None
+
+    def update_job_config(
+        self, job_id: str, job_config: JobConfig | dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Update `job_config` JSONB on an existing job."""
+        now = _utc_now()
+        cfg_obj = (
+            job_config
+            if isinstance(job_config, JobConfig)
+            else JobConfig.model_validate(job_config)
+        )
+        cfg_dict = cfg_obj.model_dump()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET job_config = %s::jsonb, min_clip_sec = %s, max_clip_sec = %s, updated_at = %s
+                WHERE job_id = %s
+                """,
+                (
+                    json.dumps(cfg_dict),
+                    float(cfg_dict["min_clip_sec"]),
+                    float(cfg_dict["max_clip_sec"]),
+                    now,
+                    job_id,
+                ),
+            )
+        return self.get_job(job_id)
+
+    def update_job_telemetry(self, job_id: str, patch: dict[str, Any]) -> None:
+        """Merge provider-neutral telemetry fields into `jobs.telemetry`."""
+        if not patch:
+            return
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET telemetry = COALESCE(telemetry, '{}'::jsonb) || %s::jsonb,
+                    updated_at = %s
+                WHERE job_id = %s
+                """,
+                (json.dumps(patch), now, job_id),
+            )
+
+    def update_block_state(
+        self,
+        *,
+        job_id: str,
+        block_name: str,
+        status: BlockRunStatus,
+        adapter_name: str | None = None,
+        mode: str | None = None,
+        output_artifact: str | None = None,
+        duration_ms: int | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Update one block's status and refresh the parent job timestamp."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE job_blocks
+                SET status = %s,
+                    adapter_name = COALESCE(%s, adapter_name),
+                    mode = COALESCE(%s, mode),
+                    output_artifact = COALESCE(%s, output_artifact),
+                    duration_ms = COALESCE(%s, duration_ms),
+                    error_message = %s,
+                    updated_at = %s
+                WHERE job_id = %s AND block_name = %s
+                """,
+                (
+                    status,
+                    adapter_name,
+                    mode,
+                    output_artifact,
+                    duration_ms,
+                    error_message,
+                    now,
+                    job_id,
+                    block_name,
+                ),
+            )
+            conn.execute(
+                "UPDATE jobs SET updated_at = %s WHERE job_id = %s",
+                (now, job_id),
+            )
+
+    def update_job_status(self, job_id: str, status: str) -> None:
+        """Update the aggregate job status."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = %s, updated_at = %s WHERE job_id = %s",
+                (status, now, job_id),
+            )
+
+    def update_job_title(self, job_id: str, title: str) -> None:
+        """Update the job title (e.g., backfilled from Block 1 metadata)."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET title = %s, updated_at = %s WHERE job_id = %s",
+                (title, now, job_id),
+            )
+
+    @staticmethod
+    def _normalize_clip_row(row: dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        d["hashtags"] = _parse_json_obj(d.get("hashtags"), [])
+        d["overrides"] = _parse_json_obj(d.get("overrides"), {})
+        d["is_heatmap_peak"] = bool(d.get("is_heatmap_peak", False))
+        d["render_status"] = str(d.get("render_status") or "ready")
+        d.setdefault("poster_key", None)
+        return d
+
+    def save_job_clips(
+        self,
+        job_id: str,
+        user_id: str | None,
+        clips: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist fast-history summary rows in `job_clips` for `job_id`."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM job_clips WHERE job_id = %s", (job_id,))
+            for clip in clips:
+                hashtags = clip.get("hashtags") or []
+                overrides = clip.get("overrides") or {}
+                created_at = str(clip.get("created_at") or now)
+                updated_at = str(clip.get("updated_at") or now)
+                conn.execute(
+                    """
+                    INSERT INTO job_clips (
+                        clip_id, job_id, user_id, title, hook, reason, virality_score,
+                        is_heatmap_peak, duration_sec, video_key, subtitle_key, poster_key,
+                        social_caption, hashtags, file_size_bytes, overrides,
+                        render_status, render_error, created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s, %s, %s)
+                    """,
+                    (
+                        str(clip["clip_id"]),
+                        job_id,
+                        user_id,
+                        str(clip.get("title") or clip["clip_id"]),
+                        str(clip.get("hook") or ""),
+                        clip.get("reason"),
+                        int(clip.get("virality_score") or 0),
+                        bool(clip.get("is_heatmap_peak", False)),
+                        float(clip.get("duration_sec") or 0.0),
+                        str(clip["video_key"]),
+                        str(clip["subtitle_key"]),
+                        clip.get("poster_key"),
+                        clip.get("social_caption"),
+                        json.dumps(list(hashtags)),
+                        int(clip.get("file_size_bytes") or 0),
+                        json.dumps(dict(overrides)),
+                        str(clip.get("render_status") or "ready"),
+                        clip.get("render_error"),
+                        created_at,
+                        updated_at,
+                    ),
+                )
+        return self.list_job_clips(job_id=job_id)
+
+    def get_job_clip(self, job_id: str, clip_id: str) -> dict[str, Any] | None:
+        """Fetch a single clip summary row from `job_clips`."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s",
+                (job_id, clip_id),
+            ).fetchone()
+            return self._normalize_clip_row(dict(row)) if row is not None else None
+
+    def upsert_job_clip(
+        self,
+        job_id: str,
+        user_id: str | None,
+        clip: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Insert or update a single clip row in `job_clips` without deleting sibling clips."""
+        now = _utc_now()
+        clip_id = str(clip["clip_id"])
+        hashtags = clip.get("hashtags") or []
+        overrides = clip.get("overrides") or {}
+        created_at = str(clip.get("created_at") or now)
+        updated_at = str(clip.get("updated_at") or now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO job_clips (
+                    clip_id, job_id, user_id, title, hook, reason, virality_score,
+                    is_heatmap_peak, duration_sec, video_key, subtitle_key, poster_key,
+                    social_caption, hashtags, file_size_bytes, overrides,
+                    render_status, render_error, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s, %s, %s)
+                ON CONFLICT (job_id, clip_id) DO UPDATE SET
+                    user_id = COALESCE(EXCLUDED.user_id, job_clips.user_id),
+                    title = EXCLUDED.title,
+                    hook = EXCLUDED.hook,
+                    reason = COALESCE(EXCLUDED.reason, job_clips.reason),
+                    virality_score = EXCLUDED.virality_score,
+                    is_heatmap_peak = EXCLUDED.is_heatmap_peak,
+                    duration_sec = EXCLUDED.duration_sec,
+                    video_key = EXCLUDED.video_key,
+                    subtitle_key = EXCLUDED.subtitle_key,
+                    poster_key = EXCLUDED.poster_key,
+                    social_caption = COALESCE(EXCLUDED.social_caption, job_clips.social_caption),
+                    hashtags = EXCLUDED.hashtags,
+                    file_size_bytes = EXCLUDED.file_size_bytes,
+                    overrides = COALESCE(EXCLUDED.overrides, job_clips.overrides),
+                    render_status = EXCLUDED.render_status,
+                    render_error = EXCLUDED.render_error,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    clip_id,
+                    job_id,
+                    user_id,
+                    str(clip.get("title") or clip_id),
+                    str(clip.get("hook") or ""),
+                    clip.get("reason"),
+                    int(clip.get("virality_score") or 0),
+                    bool(clip.get("is_heatmap_peak", False)),
+                    float(clip.get("duration_sec") or 0.0),
+                    str(clip["video_key"]),
+                    str(clip["subtitle_key"]),
+                    clip.get("poster_key"),
+                    clip.get("social_caption"),
+                    json.dumps(list(hashtags)),
+                    int(clip.get("file_size_bytes") or 0),
+                    json.dumps(dict(overrides)),
+                    str(clip.get("render_status") or "ready"),
+                    clip.get("render_error"),
+                    created_at,
+                    updated_at,
+                ),
+            )
+        row = self.get_job_clip(job_id, clip_id)
+        assert row is not None
+        return row
+
+    def update_job_clip_render_state(
+        self,
+        job_id: str,
+        clip_id: str,
+        *,
+        render_status: str,
+        render_error: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update `render_status`, `render_error`, and optionally `overrides` on a single clip."""
+        now = _utc_now()
+        with self._connect() as conn:
+            if overrides is not None:
+                conn.execute(
+                    """
+                    UPDATE job_clips
+                    SET render_status = %s,
+                        render_error = %s,
+                        overrides = %s::jsonb,
+                        updated_at = %s
+                    WHERE job_id = %s AND clip_id = %s
+                    """,
+                    (render_status, render_error, json.dumps(overrides), now, job_id, clip_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE job_clips
+                    SET render_status = %s,
+                        render_error = %s,
+                        updated_at = %s
+                    WHERE job_id = %s AND clip_id = %s
+                    """,
+                    (render_status, render_error, now, job_id, clip_id),
+                )
+        return self.get_job_clip(job_id, clip_id)
+
+    def list_job_clips(
+        self, *, job_id: str | None = None, user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Query `job_clips` fast-history rows directly from PostgreSQL."""
+        with self._connect() as conn:
+            if job_id:
+                rows = conn.execute(
+                    "SELECT * FROM job_clips WHERE job_id = %s ORDER BY clip_id ASC",
+                    (job_id,),
+                ).fetchall()
+            elif user_id:
+                rows = conn.execute(
+                    "SELECT * FROM job_clips WHERE user_id = %s ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM job_clips ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._normalize_clip_row(dict(r)) for r in rows]
+
+    def delete_job(self, job_id: str) -> bool:
+        """Delete a job and cascade its block, queue, and clip rows. Returns True if deleted."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE job_id = %s", (job_id,)
+            )
+            return (cur.rowcount or 0) > 0
+
+    def recover_orphaned_jobs(
+        self, reason: str = "Interrupted by server restart"
+    ) -> int:
+        """Reset any orphaned `running` jobs, blocks, and claimed queue items on startup."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE job_blocks
+                SET status = 'failed',
+                    error_message = COALESCE(error_message, %s),
+                    updated_at = %s
+                WHERE status = 'running'
+                """,
+                (reason, now),
+            )
+            conn.execute(
+                """
+                UPDATE job_queue
+                SET status = 'failed',
+                    error_message = COALESCE(error_message, %s),
+                    updated_at = %s
+                WHERE status = 'claimed'
+                """,
+                (reason, now),
+            )
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    updated_at = %s
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
+
+    def reconcile_stale_jobs(
+        self,
+        *,
+        stale_after_sec: int,
+        exclude_job_ids: set[str] | frozenset[str] = frozenset(),
+        reason: str = "Interrupted: stale running job reconciled",
+    ) -> list[str]:
+        """Fail orphaned `running` jobs/blocks and `claimed` queue items older than `stale_after_sec`."""
+        now = _utc_now()
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(1, int(stale_after_sec)))
+        ).isoformat()
+        excluded = set(exclude_job_ids)
+        reconciled: list[str] = []
+        with self._connect() as conn:
+            stale_job_rows = conn.execute(
+                """
+                SELECT job_id FROM jobs
+                WHERE status = 'running' AND updated_at < %s
+                """,
+                (cutoff,),
+            ).fetchall()
+            stale_queue_rows = conn.execute(
+                """
+                SELECT DISTINCT job_id FROM job_queue
+                WHERE status = 'claimed' AND updated_at < %s
+                """,
+                (cutoff,),
+            ).fetchall()
+
+            candidate_ids = {str(r["job_id"]) for r in stale_job_rows} | {
+                str(r["job_id"]) for r in stale_queue_rows
+            }
+            for jid in sorted(candidate_ids):
+                if jid in excluded:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE job_blocks
+                    SET status = 'failed',
+                        error_message = COALESCE(error_message, %s),
+                        updated_at = %s
+                    WHERE job_id = %s AND status = 'running'
+                    """,
+                    (reason, now, jid),
+                )
+                conn.execute(
+                    """
+                    UPDATE job_queue
+                    SET status = 'failed',
+                        error_message = COALESCE(error_message, %s),
+                        updated_at = %s
+                    WHERE job_id = %s AND status = 'claimed'
+                    """,
+                    (reason, now, jid),
+                )
+                cur = conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed',
+                        updated_at = %s
+                    WHERE job_id = %s AND status = 'running'
+                    """,
+                    (now, jid),
+                )
+                if (cur.rowcount or 0) > 0:
+                    reconciled.append(jid)
+        return reconciled
+
+    def enqueue_job(
+        self,
+        job_id: str,
+        action: str = "run_all",
+        *,
+        preserve_job_status: bool = False,
+    ) -> dict[str, Any]:
+        """Enqueue a job action into `job_queue`, marking `jobs.status='queued'` unless preserved."""
+        now = _utc_now()
+        queue_id = f"q_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        is_clip_rerender = action.startswith("rerender_clip:")
+        should_preserve = preserve_job_status or is_clip_rerender
+        with self._connect() as conn:
+            if is_clip_rerender:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM job_queue
+                    WHERE job_id = %s AND action = %s AND status IN ('queued', 'claimed')
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (job_id, action),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM job_queue
+                    WHERE job_id = %s AND status IN ('queued', 'claimed')
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (job_id,),
+                ).fetchone()
+            if existing is not None:
+                return dict(existing)
+
+            conn.execute(
+                """
+                INSERT INTO job_queue (
+                    queue_id, job_id, action, status, worker_id,
+                    error_message, heartbeat_at, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, 'queued', NULL, NULL, %s, %s, %s)
+                """,
+                (queue_id, job_id, action, now, now, now),
+            )
+            if not should_preserve:
+                conn.execute(
+                    "UPDATE jobs SET status = 'queued', updated_at = %s WHERE job_id = %s AND status != 'running'",
+                    (now, job_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM job_queue WHERE queue_id = %s",
+                (queue_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def claim_next_queue_item(
+        self, worker_id: str = "worker-main"
+    ) -> dict[str, Any] | None:
+        """Atomically claim the oldest `queued` item using PostgreSQL `FOR UPDATE SKIP LOCKED`."""
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE job_queue
+                SET status = 'claimed',
+                    worker_id = %s,
+                    heartbeat_at = %s,
+                    updated_at = %s
+                WHERE queue_id = (
+                    SELECT queue_id
+                    FROM job_queue
+                    WHERE status = 'queued'
+                    ORDER BY created_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                RETURNING *
+                """,
+                (worker_id, now, now),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def complete_queue_item(
+        self,
+        queue_id: str,
+        *,
+        status: str = "completed",
+        error_message: str | None = None,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE job_queue
+                SET status = %s, error_message = %s, heartbeat_at = %s, updated_at = %s
+                WHERE queue_id = %s
+                """,
+                (status, error_message, now, now, queue_id),
+            )
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        """Mark a job, its queued/claimed items, and any running block as `cancelled`."""
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = %s", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE job_queue
+                SET status = 'cancelled', updated_at = %s
+                WHERE job_id = %s AND status IN ('queued', 'claimed')
+                """,
+                (now, job_id),
+            )
+            conn.execute(
+                """
+                UPDATE job_blocks
+                SET status = 'cancelled', error_message = 'Cancelled by user', updated_at = %s
+                WHERE job_id = %s AND status = 'running'
+                """,
+                (now, job_id),
+            )
+            conn.execute(
+                "UPDATE jobs SET status = 'cancelled', updated_at = %s WHERE job_id = %s",
+                (now, job_id),
+            )
+        return self.get_job(job_id)
+
+    def count_queue_metrics(self) -> dict[str, int]:
+        """Return counts of `queued` and `claimed` (active) queue items."""
+        with self._connect() as conn:
+            queued_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM job_queue WHERE status = 'queued'"
+            ).fetchone()
+            claimed_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM job_queue WHERE status = 'claimed'"
+            ).fetchone()
+            q_cnt = int(queued_row["cnt"]) if queued_row else 0
+            c_cnt = int(claimed_row["cnt"]) if claimed_row else 0
+            return {"queued_jobs": q_cnt, "active_jobs": c_cnt}
+
+    def get_queue_position(self, job_id: str) -> int | None:
+        """Return 1-based queue position for a `queued` job, or None if not queued."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id FROM job_queue WHERE status = 'queued' ORDER BY created_at ASC"
+            ).fetchall()
+            for idx, r in enumerate(rows, start=1):
+                if r["job_id"] == job_id:
+                    return idx
+            return None
+
+    def _hydrate_job(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        row: dict[str, Any],
+    ) -> dict[str, Any]:
+        job_dict = dict(row)
+        job_id = job_dict["job_id"]
+        block_rows = conn.execute(
+            "SELECT * FROM job_blocks WHERE job_id = %s", (job_id,)
+        ).fetchall()
+        by_name = {b["block_name"]: dict(b) for b in block_rows}
+        ordered_blocks = [
+            by_name[name] for name in BLOCK_ORDER if name in by_name
+        ]
+        job_dict["blocks"] = ordered_blocks
+        job_dict["job_config"] = _parse_job_config(
+            job_dict.get("job_config"),
+            min_sec=float(job_dict.get("min_clip_sec") or 30.0),
+            max_sec=float(job_dict.get("max_clip_sec") or 75.0),
+        )
+        job_dict["telemetry"] = _parse_json_obj(job_dict.get("telemetry"), {})
+
+        clip_rows = conn.execute(
+            "SELECT * FROM job_clips WHERE job_id = %s ORDER BY clip_id ASC",
+            (job_id,),
+        ).fetchall()
+        job_dict["clips"] = [self._normalize_clip_row(dict(c)) for c in clip_rows]
+        return job_dict

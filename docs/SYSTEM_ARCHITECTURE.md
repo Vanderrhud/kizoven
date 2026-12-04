@@ -10,7 +10,7 @@ Dokumen ini memetakan implementasi dari kode lokal. Domain produk di bawah ini a
 | [`kizoven-app`](../kizoven-app/AGENTS.md) | Studio Next.js. Editor Video Clipper, daftar aset, Image Upscaler, serta halaman akun dan billing. Metadata studio memakai `noindex`. | `app.kizoven.com` | `3011` |
 | [`kizoven-api`](../kizoven-api/AGENTS.md) | FastAPI, antrean dan pipeline video, progres, serta artefak. Workbench internal ada di `static/`. | `api.kizoven.com` | `8000` |
 
-Kizoven Desk berada di root workspace (`/root/kizoven` pada checkout ini). Ketiga folder kode berada langsung di bawahnya dan memiliki Git sendiri. Branch lokal API adalah `master`, sedangkan app dan web memakai `main`. Remote anak belum disetel, jadi tautan kode di dokumen ini dan di [kontrak API](API_CONTRACTS.md) merujuk langsung ke checkout lokal. Semua perubahan yang membutuhkan spesifikasi dimulai di [OpenSpec induk](../openspec/specs/).
+Kizoven berada dalam satu monorepo (`/root/kizoven` → `Vanderrhud/kizoven`, branch `main`). Ketiga folder aplikasi (`kizoven-api/`, `kizoven-app/`, dan `kizoven-web/`) berada langsung di bawah root dengan dependensi, build, test, dan deployment terpisah. Semua perubahan yang membutuhkan spesifikasi dimulai di [OpenSpec induk](../openspec/specs/).
 
 ## Alur yang sudah ada di kode
 

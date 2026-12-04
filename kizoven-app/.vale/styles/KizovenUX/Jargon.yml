@@ -1,0 +1,19 @@
+extends: substitution
+message: "Avoid internal jargon '%s'; use '%s' instead."
+level: error
+ignorecase: true
+swap:
+  render: create or save clip
+  rerender: update clip
+  reframe: frame or focus speaker
+  segment: moment or clip
+  pipeline: processing
+  sandbox: cloud workspace
+  payload: data
+  webhook: notification link
+  backend: service
+  worker: processor
+  database: storage
+  endpoint: address
+  ffmpeg: video engine
+  json: data file

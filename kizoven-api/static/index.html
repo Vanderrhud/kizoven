@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto-Clipper Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23f59e0b'/><text x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='30' fill='%23111'>AC</text></svg>" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AC</div>
+      <div>
+        <h1>Auto-Clipper Workbench</h1>
+        <p class="subtitle">Modular 6-Block Lego Engine · Hybrid Control-Plane Workbench</p>
+      </div>
+    </div>
+    <div class="health-bar" id="health-bar">
+      <span class="pill pill-neutral" id="health-status">Connecting…</span>
+      <span class="pill pill-neutral" id="health-backends">DB/Store/Comp: —</span>
+      <span class="pill pill-neutral" id="health-disk">Disk: —</span>
+      <span class="pill pill-neutral" id="health-worker">Worker: —</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: New Job, Jobs List, Lego Block Catalog -->
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-header">
+          <h2>New Job</h2>
+          <span class="hint">External URL / Direct R2 Upload</span>
+        </div>
+        <form id="new-job-form" class="form-stack">
+          <label class="field">
+            <span>Source Type</span>
+            <select id="source-type" name="source_type">
+              <option value="external_url">External Video URL</option>
+              <option value="uploaded_media">Uploaded Media (Direct R2 Upload)</option>
+            </select>
+          </label>
+          <label class="field" id="source-uri-field">
+            <span>Source URI</span>
+            <div style="display:flex;gap:0.4rem;">
+              <input
+                id="source-uri"
+                name="source_uri"
+                type="text"
+                placeholder="https://www.youtube.com/watch?v=..."
+                style="flex:1;"
+                required
+              />
+              <button type="button" class="btn btn-sm" id="probe-btn">Probe</button>
+            </div>
+          </label>
+          <label class="field hidden" id="upload-file-field">
+            <span>Upload Media File (.mp4 / .mov / .mp3)</span>
+            <input
+              id="media-file-input"
+              name="media_file"
+              type="file"
+              accept="video/*,audio/*"
+            />
+          </label>
+          <label class="field">
+            <span>Process Mode</span>
+            <select id="process-mode" name="process_mode">
+              <option value="auto" selected>Auto 1-Click (Block 1 → 6)</option>
+              <option value="review">Review Mode (Pause at Block 3)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Clip Duration Target</span>
+            <select id="clip-duration" name="clip_duration">
+              <option value="30,75" selected>Auto Story-First (30s – 75s)</option>
+              <option value="15,30">Short (&lt;30s: 15s – 30s)</option>
+              <option value="30,60">Medium (30s – 60s)</option>
+              <option value="60,90">Long (60s – 90s)</option>
+              <option value="90,180">Extra Long (90s – 180s)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Clip Count Range (Dynamic)</span>
+            <select id="max-clips" name="max_clips">
+              <option value="1,3">Focused (1–3 clips)</option>
+              <option value="2,5" selected>Balanced (2–5 clips)</option>
+              <option value="3,8">Comprehensive (3–8 clips)</option>
+              <option value="5,12">Extended (5–12 clips)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Framing Mode</span>
+            <select id="framing-mode" name="framing_mode">
+              <option value="single_smart" selected>Single Smart 9:16 (Face Track)</option>
+              <option value="fit_blur">Fit Blur 9:16 (Full 16:9 + Blur BG)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Subtitle Preset</span>
+            <select id="subtitle-preset" name="subtitle_preset">
+              <option value="viral_pop" selected>Viral Pop Karaoke</option>
+              <option value="clean_karaoke">Clean Karaoke</option>
+              <option value="boxed_highlight">Boxed Highlight</option>
+              <option value="none">No Subtitle (None)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Title (Optional)</span>
+            <input
+              id="job-title"
+              name="title"
+              type="text"
+              placeholder="e.g. Podcast Episode #12"
+            />
+          </label>
+          <button type="submit" class="btn btn-primary" id="create-job-btn">
+            + Create Job
+          </button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Jobs</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="refresh-jobs-btn">Refresh</button>
+        </div>
+        <div id="jobs-list" class="jobs-list">
+          <p class="empty-state">No jobs yet. Create one above to test the Lego pipeline.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Lego Block Registry</h2>
+          <span class="hint" id="blocks-count">6 blocks</span>
+        </div>
+        <div id="blocks-catalog" class="catalog-list"></div>
+      </section>
+    </aside>
+
+    <!-- Right Column: Selected Job Pipeline & JSON Artifact Inspector -->
+    <section class="workspace">
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <section class="card" id="job-detail-card">
+        <div class="card-header detail-header">
+          <div>
+            <h2 id="detail-title">Select or Create a Job</h2>
+            <p class="mono muted" id="detail-meta">No job selected</p>
+          </div>
+          <div class="detail-actions">
+            <button type="button" class="btn btn-primary" id="run-all-btn" disabled>
+              ▶ Run All (Pipeline)
+            </button>
+            <button type="button" class="btn" id="enqueue-btn" disabled>
+              ⚡ Enqueue Async
+            </button>
+            <button type="button" class="btn btn-danger" id="cancel-job-btn" disabled>
+              ⏹ Cancel
+            </button>
+            <button type="button" class="btn btn-danger" id="delete-job-btn" disabled>
+              Delete Job
+            </button>
+          </div>
+        </div>
+
+        <div id="pipeline-grid" class="pipeline-grid">
+          <p class="empty-state">
+            Select a job on the left to run individual Lego blocks (1 → 6) and inspect their JSON contracts.
+          </p>
+        </div>
+      </section>
+
+      <section class="card hidden" id="review-selection-card">
+        <div class="card-header detail-header">
+          <div>
+            <h2>Review Mode — Select Curated Clips</h2>
+            <p class="mono muted" id="review-selection-summary">Select clips to render in Blocks 4 → 6</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="confirm-clips-btn">
+            ▶ Confirm &amp; Render Selected
+          </button>
+        </div>
+        <div id="review-clips-list" class="review-list"></div>
+      </section>
+
+      <section class="card hidden" id="rendered-clips-card">
+        <div class="card-header">
+          <div>
+            <h2>Rendered Vertical Clips (9:16)</h2>
+            <p class="mono muted" id="rendered-clips-summary">Preview &amp; download rendered .mp4 outputs</p>
+          </div>
+        </div>
+        <div id="rendered-clips-grid" class="rendered-grid"></div>
+      </section>
+
+      <section class="card inspector-card">
+        <div class="card-header">
+          <div>
+            <h2>Artifact Inspector</h2>
+            <p class="mono muted" id="inspector-filename">Click "Inspect" on any completed block</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="copy-json-btn" disabled>
+            Copy JSON
+          </button>
+        </div>
+        <pre id="inspector-content" class="code-viewer">// JSON artifact payload will appear here.</pre>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

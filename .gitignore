@@ -1,8 +1,3 @@
-# Repo aplikasi independen
-/kizoven-api/
-/kizoven-app/
-/kizoven-web/
-
 # Direktori runtime lokal
 /.agents/
 /.aws/

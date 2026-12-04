@@ -1,0 +1,887 @@
+"""FastAPI REST API routes for Auto-Clipper Hybrid Control-Plane Workbench."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.blocks.base import MissingPrerequisiteError
+from app.blocks.curator import compute_dynamic_clip_ranges
+from app.blocks.ingestor import (
+    LiveIngestorAdapter,
+    normalize_external_url,
+    validate_safe_external_url,
+)
+from app.contracts.errors import classify_probe_error
+from app.contracts.schemas import (
+    BLOCK_ORDER,
+    ClipOverrides,
+    ClipsPlanArtifact,
+    JobConfig,
+    MetaArtifact,
+    RawClipsArtifact,
+    SourceType,
+    TranscriptArtifact,
+    apply_clip_trim_overrides,
+    compute_clip_trim_bounds,
+    map_global_to_clip_time,
+    total_spans_duration,
+)
+from app.contracts.workspace import (
+    InvalidArtifactPathError,
+    InvalidJobIdError,
+    JobWorkspace,
+    validate_artifact_rel_path,
+    validate_job_id,
+)
+from app.orchestrator.runner import (
+    JobNotFoundError,
+    JobRunner,
+    UnknownBlockError,
+    UserActiveJobLimitError,
+    WorkerBusyError,
+)
+
+router = APIRouter(prefix="/api", tags=["autoclipper"])
+
+TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+
+class CreateJobRequest(BaseModel):
+    """Payload for POST /api/jobs."""
+
+    source_type: SourceType
+    source_uri: str = Field(min_length=1)
+    title: str | None = None
+    user_id: str | None = None
+    min_clip_sec: float = Field(default=30.0, ge=5.0, le=300.0)
+    max_clip_sec: float = Field(default=75.0, ge=10.0, le=600.0)
+    job_config: dict[str, Any] | JobConfig | None = None
+
+    @field_validator("source_uri")
+    @classmethod
+    def strip_source_uri(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("source_uri must not be empty")
+        return cleaned
+
+    @field_validator("title", "user_id")
+    @classmethod
+    def normalize_optional_str(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_duration_range(self) -> "CreateJobRequest":
+        if self.max_clip_sec <= self.min_clip_sec:
+            raise ValueError("max_clip_sec must be strictly greater than min_clip_sec")
+        if isinstance(self.job_config, dict):
+            merged = dict(self.job_config)
+            merged.setdefault("min_clip_sec", self.min_clip_sec)
+            merged.setdefault("max_clip_sec", self.max_clip_sec)
+            cfg = JobConfig.model_validate(merged)
+            self.min_clip_sec = cfg.min_clip_sec
+            self.max_clip_sec = cfg.max_clip_sec
+            self.job_config = cfg
+        elif isinstance(self.job_config, JobConfig):
+            if "min_clip_sec" in self.model_fields_set and "min_clip_sec" not in self.job_config.model_fields_set:
+                self.job_config.min_clip_sec = self.min_clip_sec
+            if "max_clip_sec" in self.model_fields_set and "max_clip_sec" not in self.job_config.model_fields_set:
+                self.job_config.max_clip_sec = self.max_clip_sec
+            self.min_clip_sec = self.job_config.min_clip_sec
+            self.max_clip_sec = self.job_config.max_clip_sec
+        else:
+            self.job_config = JobConfig(
+                min_clip_sec=self.min_clip_sec,
+                max_clip_sec=self.max_clip_sec,
+            )
+        return self
+
+
+class SelectClipsRequest(BaseModel):
+    """Payload for POST /api/jobs/{job_id}/select-clips (Review Mode resumption)."""
+
+    selected_clip_ids: list[str] = Field(min_length=1)
+    async_mode: bool = False
+
+
+class PresignedUploadRequest(BaseModel):
+    """Payload for POST /api/jobs/{job_id}/upload-url."""
+
+    filename: str = "input.mp4"
+    expires_sec: int = Field(default=3600, ge=60, le=86400)
+
+
+class ProbeRequest(BaseModel):
+    """Payload for POST /api/probe."""
+
+    source_url: str | None = None
+    source_uri: str | None = None
+    duration_sec: float | None = Field(default=None, ge=0.0)
+    title: str | None = None
+    min_clip_sec: float = Field(default=30.0, ge=5.0, le=300.0)
+    max_clip_sec: float = Field(default=75.0, ge=10.0, le=600.0)
+
+    @model_validator(mode="after")
+    def validate_probe_input(self) -> "ProbeRequest":
+        if self.max_clip_sec <= self.min_clip_sec:
+            raise ValueError("max_clip_sec must be strictly greater than min_clip_sec")
+        if self.duration_sec is None and not (self.source_url or self.source_uri):
+            raise ValueError("Either source_url or duration_sec must be provided")
+        return self
+
+
+def _get_runner(request: Request) -> JobRunner:
+    return request.app.state.runner
+
+
+@router.get("/health")
+def health(request: Request) -> dict[str, Any]:
+    """Return system status, backend modes, queue metrics, free VPS disk space, and busy state."""
+    runner = _get_runner(request)
+    usage = shutil.disk_usage(".")
+    q_metrics = runner.repo.count_queue_metrics()
+    return {
+        "status": "ok",
+        "db_backend": runner.repo.backend_name,
+        "storage_backend": runner.storage.backend_name,
+        "compute_backend": runner.compute.backend_name,
+        "active_sandboxes": runner.compute.active_sandboxes,
+        "max_sandboxes": runner.compute.max_sandboxes,
+        "active_jobs": q_metrics["active_jobs"],
+        "queued_jobs": q_metrics["queued_jobs"],
+        "disk_free_mb": round(usage.free / (1024 * 1024), 1),
+        "busy": runner.is_busy,
+        "blocks_registered": len(BLOCK_ORDER),
+    }
+
+
+@router.get("/blocks")
+def list_blocks(request: Request) -> dict[str, Any]:
+    """Return all 6 ordered Lego blocks and their registered adapters."""
+    runner = _get_runner(request)
+    return {"blocks": runner.registry.list_blocks()}
+
+
+@router.post("/probe")
+def probe_source(payload: ProbeRequest, request: Request) -> dict[str, Any]:
+    """Probe source video duration/metadata (with DNS Anti-SSRF) and return proportional clip range options."""
+    runner = _get_runner(request)
+    settings = getattr(request.app.state, "settings", None)
+    min_dur = float(getattr(settings, "min_source_duration_sec", 10.0))
+    max_dur = float(getattr(settings, "max_source_duration_sec", 10800.0))
+
+    if payload.duration_sec is not None:
+        dur = float(payload.duration_sec)
+        if dur < min_dur or dur > max_dur:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Source duration ({dur:.1f}s) is outside allowed {min_dur:.0f}s..{max_dur:.0f}s bounds",
+            )
+        options = compute_dynamic_clip_ranges(
+            dur, payload.min_clip_sec, payload.max_clip_sec
+        )
+        return {
+            "title": payload.title,
+            "duration_sec": dur,
+            "thumbnail_url": None,
+            "channel": None,
+            "clip_range_options": options,
+        }
+
+    raw_url = (payload.source_url or payload.source_uri or "").strip()
+    try:
+        validate_safe_external_url(raw_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    active_ingestor = runner.registry.get_active("ingestor")
+    probe_fn = getattr(active_ingestor, "probe_external_url", None)
+    if not callable(probe_fn):
+        fallback_ingestor = LiveIngestorAdapter(
+            cookies_path=getattr(settings, "ytdlp_cookies_path", None),
+            proxy=str(getattr(settings, "ytdlp_proxy", "")),
+            timeout_sec=int(getattr(settings, "ingestor_timeout_sec", 180)),
+            probe_timeout_sec=int(getattr(settings, "probe_timeout_sec", 25)),
+            min_duration_sec=min_dur,
+            max_duration_sec=max_dur,
+        )
+        probe_fn = fallback_ingestor.probe_external_url
+
+    try:
+        info = probe_fn(raw_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        error_code, user_message = classify_probe_error(str(exc))
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": error_code,
+                "user_message": user_message,
+            },
+        ) from exc
+
+    dur = max(0.0, float(info.get("duration") or 0.0))
+    options = compute_dynamic_clip_ranges(
+        dur, payload.min_clip_sec, payload.max_clip_sec
+    )
+    return {
+        "title": payload.title or info.get("title"),
+        "duration_sec": dur,
+        "thumbnail_url": info.get("thumbnail"),
+        "channel": info.get("channel") or info.get("uploader"),
+        "clip_range_options": options,
+    }
+
+
+@router.post("/jobs", status_code=status.HTTP_201_CREATED)
+def create_job(payload: CreateJobRequest, request: Request) -> Any:
+    """Create a new job in PostgreSQL (and initialize local workspace only when `local` storage is active)."""
+    runner = _get_runner(request)
+    is_url_source = payload.source_type in ("youtube_url", "external_url")
+    normalized_uri = (
+        normalize_external_url(payload.source_uri)
+        if is_url_source
+        else payload.source_uri.strip()
+    )
+
+    if payload.user_id and runner.repo.has_active_duplicate_submission(
+        payload.user_id, normalized_uri
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"User '{payload.user_id}' already has an active or duplicate submission for this source_uri",
+        )
+
+    existing = runner.repo.find_active_job_by_source(
+        normalized_uri,
+        user_id=payload.user_id,
+        created_window_sec=600,
+        normalizer=normalize_external_url if is_url_source else None,
+    )
+    if existing is not None:
+        enriched = runner.enrich_job(existing)
+        enriched["deduplicated"] = True
+        return JSONResponse(status_code=status.HTTP_200_OK, content=enriched)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    job_id = f"job_{stamp}_{uuid.uuid4().hex[:6]}"
+
+    if runner.storage.backend_name == "local":
+        ws = JobWorkspace(runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+
+    settings = getattr(request.app.state, "settings", None)
+    retention_hours = int(getattr(settings, "output_retention_hours", 72))
+
+    job = runner.repo.create_job(
+        job_id=job_id,
+        source_type=payload.source_type,
+        source_uri=normalized_uri,
+        title=payload.title,
+        user_id=payload.user_id,
+        block_defaults=runner.registry.list_blocks(),
+        min_clip_sec=payload.min_clip_sec,
+        max_clip_sec=payload.max_clip_sec,
+        job_config=payload.job_config,
+        retention_hours=retention_hours,
+    )
+    return runner.enrich_job(job)
+
+
+@router.get("/jobs")
+def list_jobs(
+    request: Request,
+    user_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List jobs ordered newest first, optionally filtered by `user_id`."""
+    runner = _get_runner(request)
+    jobs = [runner.enrich_job(j) for j in runner.repo.list_jobs(user_id=user_id)]
+    return {"jobs": jobs}
+
+
+@router.get("/clips")
+def list_clips(
+    request: Request,
+    user_id: str | None = Query(default=None),
+    job_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Fast-history endpoint querying `job_clips` directly from PostgreSQL."""
+    runner = _get_runner(request)
+    return {"clips": runner.repo.list_job_clips(job_id=job_id, user_id=user_id)}
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, request: Request) -> dict[str, Any]:
+    """Fetch a single job with its 6 block states, telemetry, clips, and cached artifacts."""
+    runner = _get_runner(request)
+    job = runner.repo.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return runner.enrich_job(job)
+
+
+@router.post("/jobs/{job_id}/enqueue", status_code=status.HTTP_202_ACCEPTED)
+async def enqueue_job(
+    job_id: str,
+    request: Request,
+    action: str = Query(default="run_all"),
+) -> dict[str, Any]:
+    """Enqueue a job for non-blocking background execution (`202 Accepted`)."""
+    runner = _get_runner(request)
+    try:
+        snapshot = runner.enqueue(job_id, action=action)
+        await runner.drain_queue_once()
+        refreshed = runner.repo.get_job(job_id)
+        return runner.enrich_job(refreshed) if refreshed else snapshot
+    except UserActiveJobLimitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, request: Request) -> dict[str, Any]:
+    """Cancel a queued, running, or awaiting_selection job."""
+    runner = _get_runner(request)
+    try:
+        return runner.cancel(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/select-clips")
+async def select_clips(
+    job_id: str, payload: SelectClipsRequest, request: Request
+) -> Any:
+    """Save `selected_clip_ids` in Review Mode and resume Blocks 4 -> 6."""
+    runner = _get_runner(request)
+    try:
+        runner.select_clips_and_prepare(job_id, payload.selected_clip_ids)
+        if payload.async_mode:
+            snapshot = runner.enqueue(job_id, action="resume_from_clip_fetcher")
+            await runner.drain_queue_once()
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED, content=snapshot
+            )
+        return await runner.run_all(job_id, start_from="clip_fetcher")
+    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/upload-url")
+def create_upload_url(
+    job_id: str, payload: PresignedUploadRequest, request: Request
+) -> dict[str, Any]:
+    """Generate a presigned upload URL for `uploaded_media` jobs."""
+    runner = _get_runner(request)
+    if runner.repo.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return runner.storage.get_presigned_upload_url(
+        job_id, filename=payload.filename, expires_sec=payload.expires_sec
+    )
+
+
+@router.put("/jobs/{job_id}/upload-local")
+async def upload_local_file(
+    job_id: str,
+    request: Request,
+    filename: str = Query(default="input.mp4"),
+) -> dict[str, Any]:
+    """Accept direct binary upload into `jobs/<job_id>/` when `STORAGE_BACKEND=local`."""
+    runner = _get_runner(request)
+    if runner.storage.backend_name != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Direct local upload is disabled when STORAGE_BACKEND=r2; use presigned R2 upload_url",
+        )
+    if runner.repo.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    safe_name = Path(filename).name or "input.mp4"
+    ws = JobWorkspace(runner.jobs_dir, job_id)
+    ws.ensure_dirs()
+    target = ws.resolve_artifact_path(safe_name)
+    body = await request.body()
+    target.write_bytes(body)
+    return {"uploaded": True, "filename": safe_name, "source_uri": str(target)}
+
+
+def _has_rendering_clips(snapshot: dict[str, Any]) -> bool:
+    return any(
+        (clip or {}).get("render_status") == "rendering"
+        for clip in (snapshot.get("clips") or [])
+    )
+
+
+@router.get("/jobs/{job_id}/events")
+async def job_events(
+    job_id: str,
+    request: Request,
+    once: bool = Query(default=False),
+) -> StreamingResponse:
+    """Stream real-time Server-Sent Events (`text/event-stream`) for `job_id`."""
+    runner = _get_runner(request)
+    job = runner.repo.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+
+    async def event_generator() -> AsyncIterator[str]:
+        q = runner.subscribe(job_id)
+        try:
+            initial = runner.enrich_job(job)
+            yield f"event: job_update\ndata: {json.dumps(initial)}\n\n"
+            if once or (
+                initial.get("status") in TERMINAL_JOB_STATUSES
+                and not _has_rendering_clips(initial)
+            ):
+                return
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    snapshot = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"event: job_update\ndata: {json.dumps(snapshot)}\n\n"
+                    if (
+                        snapshot.get("status") in TERMINAL_JOB_STATUSES
+                        or snapshot.get("status") == "awaiting_selection"
+                    ) and not _has_rendering_clips(snapshot):
+                        break
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+        finally:
+            runner.unsubscribe(job_id, q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/jobs/{job_id}/run/{block_name}")
+async def run_block(
+    job_id: str,
+    block_name: str,
+    request: Request,
+    async_mode: bool = Query(default=False),
+) -> Any:
+    """Execute one Lego block for a job (synchronously or queued with `?async_mode=true`)."""
+    runner = _get_runner(request)
+    if block_name not in BLOCK_ORDER:
+        raise HTTPException(status_code=404, detail=f"Unknown block: {block_name}")
+    try:
+        if async_mode:
+            snapshot = runner.enqueue(job_id, action=f"run_block:{block_name}")
+            await runner.drain_queue_once()
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED, content=snapshot
+            )
+        return await runner.run_block(job_id, block_name)
+    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (JobNotFoundError, UnknownBlockError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MissingPrerequisiteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/run-all")
+async def run_all(
+    job_id: str,
+    request: Request,
+    async_mode: bool = Query(default=False),
+) -> Any:
+    """Execute all 6 Lego blocks sequentially for a job (or enqueue with `?async_mode=true`)."""
+    runner = _get_runner(request)
+    try:
+        if async_mode:
+            snapshot = runner.enqueue(job_id, action="run_all")
+            await runner.drain_queue_once()
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED, content=snapshot
+            )
+        return await runner.run_all(job_id)
+    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MissingPrerequisiteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/jobs/{job_id}/artifacts/{artifact_name:path}")
+def get_artifact(job_id: str, artifact_name: str, request: Request) -> Any:
+    """Serve `.json` from RAM and `.mp4`/`.ass` via HTTP `307` presigned R2 redirect (or FileResponse in `local` mode)."""
+    runner = _get_runner(request)
+    try:
+        validate_job_id(job_id)
+        clean_rel = validate_artifact_rel_path(artifact_name)
+    except (InvalidJobIdError, InvalidArtifactPathError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if runner.repo.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+
+    if runner.storage.backend_name == "r2":
+        if not runner.storage.exists(job_id, clean_rel):
+            raise HTTPException(
+                status_code=404, detail=f"Artifact not found: {artifact_name}"
+            )
+        if clean_rel.lower().endswith(".json"):
+            data = runner.storage.read_json(job_id, clean_rel)
+            return JSONResponse(content=data)
+        presigned_url = runner.storage.get_presigned_download_url(job_id, clean_rel)
+        if not presigned_url:
+            raise HTTPException(
+                status_code=404, detail=f"Artifact not found: {artifact_name}"
+            )
+        return RedirectResponse(url=presigned_url, status_code=307)
+
+    ws = JobWorkspace(runner.jobs_dir, job_id)
+    target = ws.resolve_artifact_path(clean_rel)
+    if not target.is_file():
+        raise HTTPException(
+            status_code=404, detail=f"Artifact not found: {artifact_name}"
+        )
+
+    if target.suffix.lower() == ".json":
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return JSONResponse(content=data)
+    return FileResponse(path=target)
+
+
+def _merge_clip_overrides(
+    existing: ClipOverrides, patch: ClipOverrides | None
+) -> ClipOverrides:
+    """Merge partial PATCH/rerender `ClipOverrides` onto persisted overrides."""
+    if patch is None:
+        return existing.model_copy(deep=True)
+    merged_data = existing.model_dump()
+    for field_name in patch.model_fields_set:
+        if field_name == "word_edits":
+            merged_data["word_edits"] = [we.model_dump() for we in patch.word_edits]
+        else:
+            merged_data[field_name] = getattr(patch, field_name)
+    return ClipOverrides.model_validate(merged_data)
+
+
+def _load_clip_editor_context(
+    runner: JobRunner, job_id: str, clip_id: str
+) -> dict[str, Any]:
+    """Load job, PostgreSQL clip row, plan candidate, meta, and raw item or raise 404."""
+    job = runner.repo.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+
+    clip_row = runner.repo.get_job_clip(job_id, clip_id)
+    plan_clip = None
+    if runner.storage.exists(job_id, "03_clips_plan.json"):
+        plan = ClipsPlanArtifact.model_validate(
+            runner.storage.read_json(job_id, "03_clips_plan.json")
+        )
+        plan_clip = next((c for c in plan.clips if c.clip_id == clip_id), None)
+
+    if clip_row is None and plan_clip is None:
+        raise HTTPException(
+            status_code=404, detail=f"Clip '{clip_id}' not found on job '{job_id}'"
+        )
+
+    meta = None
+    if runner.storage.exists(job_id, "01_meta.json"):
+        meta = MetaArtifact.model_validate(runner.storage.read_json(job_id, "01_meta.json"))
+
+    raw_item = None
+    if runner.storage.exists(job_id, "04_clips_raw.json"):
+        raw_art = RawClipsArtifact.model_validate(
+            runner.storage.read_json(job_id, "04_clips_raw.json")
+        )
+        raw_item = next((r for r in raw_art.clips if r.clip_id == clip_id), None)
+
+    saved_overrides = ClipOverrides.model_validate(
+        (clip_row or {}).get("overrides") or {}
+    )
+    return {
+        "job": job,
+        "clip_row": clip_row,
+        "plan_clip": plan_clip,
+        "meta": meta,
+        "raw_item": raw_item,
+        "saved_overrides": saved_overrides,
+    }
+
+
+@router.get("/jobs/{job_id}/clips/{clip_id}/editor")
+def get_clip_editor(job_id: str, clip_id: str, request: Request) -> dict[str, Any]:
+    """Return lightweight clip polish payload (clip words, surrounding transcript, trim bounds, overrides)."""
+    runner = _get_runner(request)
+    ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
+    job = ctx_data["job"]
+    clip_row = ctx_data["clip_row"]
+    plan_clip = ctx_data["plan_clip"]
+    meta = ctx_data["meta"]
+    saved_overrides: ClipOverrides = ctx_data["saved_overrides"]
+
+    if plan_clip is None or not runner.storage.exists(job_id, "02_transcript.json"):
+        raise HTTPException(
+            status_code=400,
+            detail="Clip editor requires 02_transcript.json and 03_clips_plan.json artifacts",
+        )
+
+    transcript = TranscriptArtifact.model_validate(
+        runner.storage.read_json(job_id, "02_transcript.json")
+    )
+    source_duration_sec = float(meta.duration_sec) if meta else 0.0
+    try:
+        effective_spans = apply_clip_trim_overrides(
+            plan_clip.spans, saved_overrides, source_duration_sec=source_duration_sec
+        )
+    except ValueError:
+        effective_spans = list(plan_clip.spans)
+
+    trim_bounds = compute_clip_trim_bounds(
+        plan_clip.spans, source_duration_sec=source_duration_sec
+    )
+    edit_map = {
+        (int(we.start_ms), int(we.end_ms)): we.text
+        for we in saved_overrides.word_edits
+    }
+
+    clip_words: list[dict[str, Any]] = []
+    for seg in transcript.segments:
+        for w in seg.words:
+            clip_start = map_global_to_clip_time(w.start, effective_spans)
+            clip_end = map_global_to_clip_time(w.end, effective_spans)
+            if clip_start is None or clip_end is None:
+                continue
+            start_ms = int(round(w.start * 1000))
+            end_ms = int(round(w.end * 1000))
+            clip_words.append(
+                {
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "clip_start_sec": clip_start,
+                    "clip_end_sec": clip_end,
+                    "orig_word": w.word,
+                    "text": edit_map.get((start_ms, end_ms), w.word),
+                    "speaker": w.speaker or seg.speaker,
+                }
+            )
+
+    matched_indices = [
+        idx
+        for idx, seg in enumerate(transcript.segments)
+        if seg.id in set(plan_clip.segment_ids)
+        or (seg.end > effective_spans[0].start and seg.start < effective_spans[-1].end)
+    ]
+    if matched_indices:
+        first_idx = matched_indices[0]
+        last_idx = matched_indices[-1]
+        before_segs = transcript.segments[max(0, first_idx - 3) : first_idx]
+        after_segs = transcript.segments[last_idx + 1 : last_idx + 4]
+    else:
+        before_segs = []
+        after_segs = []
+
+    def _serialize_ctx_seg(seg: Any) -> dict[str, Any]:
+        return {
+            "id": seg.id,
+            "start": seg.start,
+            "end": seg.end,
+            "text": seg.text,
+            "speaker": seg.speaker,
+        }
+
+    cfg = JobConfig.model_validate(job.get("job_config") or {})
+    effective_framing = (
+        saved_overrides.framing_mode
+        or plan_clip.suggested_framing
+        or cfg.framing_mode
+    )
+    effective_settings = {
+        "subtitle_preset": saved_overrides.subtitle_preset or cfg.subtitle_preset,
+        "framing_mode": effective_framing,
+        "output_resolution": saved_overrides.output_resolution or cfg.output_resolution,
+    }
+    can_fast_rerender = runner.storage.exists(job_id, f"clips_raw/{clip_id}.mp4")
+
+    def _artifact_url_from_key(key: str | None, default_rel: str) -> str:
+        rel = str(key or "").strip()
+        for prefix in (f"outputs/jobs/{job_id}/", f"temp/jobs/{job_id}/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix) :]
+                break
+        if not rel:
+            rel = default_rel
+        return f"/api/jobs/{job_id}/artifacts/{rel.lstrip('/')}"
+
+    poster_key = (clip_row or {}).get("poster_key")
+    poster_url = (
+        _artifact_url_from_key(poster_key, f"output/{clip_id}.jpg")
+        if poster_key
+        else None
+    )
+
+    return {
+        "job_id": job_id,
+        "clip_id": clip_id,
+        "title": (clip_row or {}).get("title") or plan_clip.title,
+        "hook": (clip_row or {}).get("hook") or plan_clip.hook,
+        "reason": (clip_row or {}).get("reason") if clip_row else plan_clip.reason,
+        "virality_score": (clip_row or {}).get("virality_score", plan_clip.virality_score),
+        "is_heatmap_peak": bool((clip_row or {}).get("is_heatmap_peak", False)),
+        "render_status": (clip_row or {}).get("render_status", "ready"),
+        "render_error": (clip_row or {}).get("render_error"),
+        "start": effective_spans[0].start,
+        "end": effective_spans[-1].end,
+        "spans": [sp.model_dump() for sp in effective_spans],
+        "duration_sec": float((clip_row or {}).get("duration_sec") or total_spans_duration(effective_spans)),
+        "video_url": _artifact_url_from_key((clip_row or {}).get("video_key"), f"output/{clip_id}.mp4"),
+        "subtitle_url": _artifact_url_from_key((clip_row or {}).get("subtitle_key"), f"output/{clip_id}.ass"),
+        "poster_url": poster_url,
+        "updated_at": (clip_row or {}).get("updated_at"),
+        "effective_settings": effective_settings,
+        "overrides": saved_overrides.model_dump(),
+        "clip_words": clip_words,
+        "context_before": [_serialize_ctx_seg(s) for s in before_segs],
+        "context_after": [_serialize_ctx_seg(s) for s in after_segs],
+        "trim_bounds": trim_bounds,
+        **trim_bounds,
+        "can_fast_rerender": can_fast_rerender,
+    }
+
+
+@router.patch("/jobs/{job_id}/clips/{clip_id}")
+def patch_clip_overrides(
+    job_id: str,
+    clip_id: str,
+    payload: ClipOverrides,
+    request: Request,
+) -> dict[str, Any]:
+    """Validate and persist per-clip `ClipOverrides` and return `required_blocks`."""
+    runner = _get_runner(request)
+    ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
+    clip_row = ctx_data["clip_row"]
+    plan_clip = ctx_data["plan_clip"]
+    meta = ctx_data["meta"]
+    saved_overrides: ClipOverrides = ctx_data["saved_overrides"]
+
+    merged = _merge_clip_overrides(saved_overrides, payload)
+    source_duration_sec = float(meta.duration_sec) if meta else 0.0
+    if plan_clip is not None:
+        try:
+            apply_clip_trim_overrides(
+                plan_clip.spans, merged, source_duration_sec=source_duration_sec
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    required_blocks = runner.compute_clip_required_blocks(
+        job_id, clip_id, merged, prev_overrides=saved_overrides
+    )
+    if clip_row is not None:
+        runner.repo.update_job_clip_render_state(
+            job_id,
+            clip_id,
+            render_status=str(clip_row.get("render_status") or "ready"),
+            render_error=clip_row.get("render_error"),
+            overrides=merged.model_dump(),
+        )
+    return {
+        "job_id": job_id,
+        "clip_id": clip_id,
+        "overrides": merged.model_dump(),
+        "required_blocks": required_blocks,
+    }
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/rerender", status_code=status.HTTP_202_ACCEPTED)
+async def rerender_clip(
+    job_id: str,
+    clip_id: str,
+    request: Request,
+    payload: ClipOverrides | None = None,
+) -> JSONResponse:
+    """Persist optional overrides, mark only this clip `rendering`, and enqueue minimal blocks."""
+    runner = _get_runner(request)
+    ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
+    job = ctx_data["job"]
+    clip_row = ctx_data["clip_row"]
+    plan_clip = ctx_data["plan_clip"]
+    meta = ctx_data["meta"]
+    saved_overrides: ClipOverrides = ctx_data["saved_overrides"]
+
+    if job.get("status") != "completed":
+        raise HTTPException(
+            status_code=409,
+            detail="Single-clip re-render requires the parent job to be completed",
+        )
+    if clip_row is None:
+        raise HTTPException(
+            status_code=404, detail=f"Clip '{clip_id}' has no persisted clip record"
+        )
+
+    merged = _merge_clip_overrides(saved_overrides, payload)
+    source_duration_sec = float(meta.duration_sec) if meta else 0.0
+    if plan_clip is not None:
+        try:
+            apply_clip_trim_overrides(
+                plan_clip.spans, merged, source_duration_sec=source_duration_sec
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    required_blocks = runner.compute_clip_required_blocks(
+        job_id, clip_id, merged, prev_overrides=saved_overrides
+    )
+    runner.repo.update_job_clip_render_state(
+        job_id,
+        clip_id,
+        render_status="rendering",
+        render_error=None,
+        overrides=merged.model_dump(),
+    )
+    snapshot = runner.enqueue_clip_rerender(job_id, clip_id, required_blocks[0])
+    await runner.drain_queue_once()
+    refreshed = runner.repo.get_job(job_id)
+    body = runner.enrich_job(refreshed) if refreshed else snapshot
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body)
+
+
+@router.delete("/jobs/{job_id}")
+def delete_job(job_id: str, request: Request) -> dict[str, Any]:
+    """Delete a job's storage artifacts and remove its database record."""
+    runner = _get_runner(request)
+    job = runner.repo.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    if runner._lock.locked() or job.get("status") in ("queued", "running"):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete an active (queued or running) job; cancel it first.",
+        )
+
+    try:
+        runner.storage.delete_job_storage(job_id)
+    except InvalidJobIdError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    runner.repo.delete_job(job_id)
+    return {"deleted": True, "job_id": job_id}

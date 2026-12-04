@@ -1,0 +1,1511 @@
+"""API, zero-disk R2 artifact serving, `1 User = 1 Active Job`, `job_clips`, SSE, Review Mode, and workbench UI tests."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.blocks.stubs import (
+    StubClipFetcherAdapter,
+    StubCuratorAdapter,
+    StubIngestorAdapter,
+    StubReframerAdapter,
+    StubRendererAdapter,
+    StubTranscriberAdapter,
+    create_default_registry,
+)
+from app.config import Settings
+from app.main import create_app
+from app.storage.adapter import R2StorageAdapter
+from app.storage.db import JobRepository
+from tests.test_storage_adapter import FakeS3Client
+
+TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper_test"
+
+
+def _create_sample_mp4(path: Path) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def _create_sample_mp3(path: Path) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def _make_app(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        jobs_dir=tmp_path / "jobs",
+        database_url=TEST_POSTGRES_URL,
+        storage_backend="local",
+        compute_backend="local",
+        min_source_duration_sec=1.0,
+        static_dir=Path("static"),
+    )
+    app = create_app(settings)
+    app.state.repo.clear_all()
+    return app
+
+
+def test_db_repository_crud() -> None:
+    repo = JobRepository(database_url=TEST_POSTGRES_URL)
+    try:
+        repo.clear_all()
+        registry = create_default_registry()
+
+        created = repo.create_job(
+            job_id="job_db_01",
+            source_type="youtube_url",
+            source_uri="https://youtu.be/demo",
+            title="Demo Podcast",
+            block_defaults=registry.list_blocks(),
+        )
+        assert created["status"] == "created"
+        assert len(created["blocks"]) == 6
+        assert all(b["status"] == "pending" for b in created["blocks"])
+
+        repo.update_block_state(
+            job_id="job_db_01",
+            block_name="ingestor",
+            status="completed",
+        )
+        fetched = repo.get_job("job_db_01")
+        assert fetched is not None
+        assert fetched["blocks"][0]["status"] == "completed"
+
+        all_jobs = repo.list_jobs()
+        assert len(all_jobs) == 1
+
+        assert repo.delete_job("job_db_01") is True
+        assert repo.get_job("job_db_01") is None
+    finally:
+        repo.close()
+
+
+def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        hdata = health.json()
+        assert hdata["status"] == "ok"
+        assert hdata["db_backend"] == "postgres"
+        assert hdata["storage_backend"] == "local"
+        assert hdata["compute_backend"] == "local"
+        assert hdata["blocks_registered"] == 6
+        assert hdata["busy"] is False
+        assert hdata["disk_free_mb"] > 0
+
+        blocks = client.get("/api/blocks")
+        assert blocks.status_code == 200
+        blocks_list = blocks.json()["blocks"]
+        assert len(blocks_list) == 6
+        assert blocks_list[0]["active_adapter"] == "ytdlp_local_ingestor"
+
+        bad = client.post(
+            "/api/jobs", json={"source_type": "youtube_url", "source_uri": "   "}
+        )
+        assert bad.status_code == 422
+
+        sample_video = _create_sample_mp4(tmp_path / "episode_terbaru.mp4")
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": str(sample_video),
+                "user_id": "user_01",
+                "min_clip_sec": 15.0,
+                "max_clip_sec": 30.0,
+                "job_config": {
+                    "framing_mode": "fit_blur",
+                    "subtitle_preset": "clean_karaoke",
+                    "max_clips": 3,
+                },
+            },
+        )
+        assert res.status_code == 201
+        job = res.json()
+        job_id = job["job_id"]
+        assert job["status"] == "created"
+        assert job["expires_at"] is not None
+        assert job["user_id"] == "user_01"
+
+        up_res = client.post(
+            f"/api/jobs/{job_id}/upload-url", json={"filename": "upload.mp4"}
+        )
+        assert up_res.status_code == 200
+        assert up_res.json()["backend"] == "local"
+
+        assert client.get("/api/jobs/job_unknown").status_code == 404
+
+        premature = client.post(f"/api/jobs/{job_id}/run/curator")
+        assert premature.status_code == 400
+        assert "02_transcript.json" in premature.json()["detail"]
+
+        r1 = client.post(f"/api/jobs/{job_id}/run/ingestor")
+        assert r1.status_code == 200
+        r1_data = r1.json()
+        assert r1_data["title"] == "episode_terbaru"
+        assert "01_meta.json" in r1_data["artifacts"]
+
+        meta = client.get(f"/api/jobs/{job_id}/artifacts/01_meta.json")
+        assert meta.status_code == 200
+        assert meta.json()["ingest_mode"] == "audio_first"
+
+        traversal = client.get(f"/api/jobs/{job_id}/artifacts/../../etc/passwd")
+        assert traversal.status_code in (400, 404)
+
+        app.state.registry.register(StubTranscriberAdapter(), activate=True)
+        app.state.registry.register(StubCuratorAdapter(), activate=True)
+        app.state.registry.register(StubClipFetcherAdapter(), activate=True)
+        app.state.registry.register(StubReframerAdapter(), activate=True)
+        app.state.registry.register(StubRendererAdapter(), activate=True)
+
+        r_all = client.post(f"/api/jobs/{job_id}/run-all")
+        assert r_all.status_code == 200
+        final_job = r_all.json()
+        assert final_job["status"] == "completed"
+        assert all(b["status"] == "completed" for b in final_job["blocks"])
+        assert "06_render_manifest.json" in final_job["artifacts"]
+        assert len(final_job["clips"]) == 1
+        assert final_job["telemetry"]["stt_provider"] == "stub_deepgram"
+        assert final_job["telemetry"]["llm_provider"] == "stub_llm"
+
+        # Fast-history endpoint /api/clips?user_id=...
+        clips_resp = client.get("/api/clips?user_id=user_01")
+        assert clips_resp.status_code == 200
+        assert len(clips_resp.json()["clips"]) == 1
+
+        sse_res = client.get(f"/api/jobs/{job_id}/events?once=true")
+        assert sse_res.status_code == 200
+        assert "event: job_update" in sse_res.text
+
+        deleted = client.delete(f"/api/jobs/{job_id}")
+        assert deleted.status_code == 200
+        assert not (tmp_path / "jobs" / job_id).exists()
+        assert client.get(f"/api/jobs/{job_id}").status_code == 404
+    finally:
+        app.state.repo.close()
+
+
+def test_r2_zero_disk_mode_ram_json_and_307_redirect(tmp_path: Path) -> None:
+    fake_s3 = FakeS3Client()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        jobs_dir=tmp_path / "jobs",
+        database_url=TEST_POSTGRES_URL,
+        storage_backend="r2",
+        r2_account_id="acc",
+        r2_access_key_id="key",
+        r2_secret_access_key="sec",
+        r2_bucket_name="autoclipper",
+        compute_backend="local",
+        static_dir=Path("static"),
+    )
+    app = create_app(settings)
+    try:
+        app.state.repo.clear_all()
+        r2 = R2StorageAdapter(
+            account_id="acc",
+            access_key_id="key",
+            secret_access_key="sec",
+            bucket_name="autoclipper",
+            s3_client=fake_s3,
+        )
+        app.state.storage = r2
+        app.state.runner.storage = r2
+
+        client = TestClient(app)
+        assert client.get("/api/health").status_code == 200
+
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/zero_disk",
+                "user_id": "user_r2",
+            },
+        )
+        assert res.status_code == 201
+        job_id = res.json()["job_id"]
+
+        # True Zero-Disk: neither data/ nor jobs/ was created on VPS disk
+        assert not (tmp_path / "data").exists()
+        assert not (tmp_path / "jobs").exists()
+
+        # Seed JSON & MP4 directly in R2
+        r2.write_json(job_id, "01_meta.json", {"title": "In RAM"})
+        tmp_mp4 = tmp_path / "clip.mp4"
+        tmp_mp4.write_bytes(b"mp4bytes")
+        r2.save_file(job_id, "output/clip_01.mp4", tmp_mp4)
+
+        json_res = client.get(f"/api/jobs/{job_id}/artifacts/01_meta.json")
+        assert json_res.status_code == 200
+        assert json_res.json() == {"title": "In RAM"}
+        assert not (tmp_path / "jobs").exists()
+
+        mp4_res = client.get(
+            f"/api/jobs/{job_id}/artifacts/output/clip_01.mp4",
+            follow_redirects=False,
+        )
+        assert mp4_res.status_code == 307
+        assert "r2.example.com" in mp4_res.headers["location"]
+        assert not (tmp_path / "jobs").exists()
+    finally:
+        app.state.repo.close()
+
+
+def test_user_id_isolation_active_limit_and_duplicate_guard(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        r1 = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/one",
+                "user_id": "alice",
+            },
+        )
+        assert r1.status_code == 201
+        job1 = r1.json()["job_id"]
+
+        # Duplicate submit for same (user_id, source_uri) within short window -> 409
+        dup = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/one",
+                "user_id": "alice",
+            },
+        )
+        assert dup.status_code == 409
+
+        # Different user -> allowed
+        r_bob = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/one",
+                "user_id": "bob",
+            },
+        )
+        assert r_bob.status_code == 201
+
+        # Filter /api/jobs?user_id=alice
+        alice_jobs = client.get("/api/jobs?user_id=alice").json()["jobs"]
+        assert len(alice_jobs) == 1
+        assert alice_jobs[0]["user_id"] == "alice"
+
+        # Alice creates a second job with a different URL, then tries to run while job1 is running -> 409
+        r2 = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/two",
+                "user_id": "alice",
+            },
+        )
+        assert r2.status_code == 201
+        job2 = r2.json()["job_id"]
+
+        app.state.repo.update_job_status(job1, "running")
+        blocked = client.post(f"/api/jobs/{job2}/enqueue")
+        assert blocked.status_code == 409
+        assert "active job" in blocked.json()["detail"].lower()
+    finally:
+        app.state.repo.close()
+
+
+def test_review_mode_pauses_at_block_3_and_resumes_plus_cancel_and_queue(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        for adapter in (
+            StubIngestorAdapter(),
+            StubTranscriberAdapter(),
+            StubCuratorAdapter(),
+            StubClipFetcherAdapter(),
+            StubReframerAdapter(),
+            StubRendererAdapter(),
+        ):
+            app.state.registry.register(adapter, activate=True)
+        client = TestClient(app)
+
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/review_test",
+                "job_config": {"process_mode": "review"},
+            },
+        )
+        assert res.status_code == 201
+        job_id = res.json()["job_id"]
+
+        paused = client.post(f"/api/jobs/{job_id}/run-all")
+        assert paused.status_code == 200
+        pdata = paused.json()
+        assert pdata["status"] == "awaiting_selection"
+        assert pdata["blocks"][2]["status"] == "completed"
+        assert pdata["blocks"][3]["status"] == "pending"
+
+        resumed = client.post(
+            f"/api/jobs/{job_id}/select-clips",
+            json={"selected_clip_ids": ["clip_01"]},
+        )
+        assert resumed.status_code == 200
+        rdata = resumed.json()
+        assert rdata["status"] == "completed"
+        assert rdata["job_config"]["selected_clip_ids"] == ["clip_01"]
+        assert all(b["status"] == "completed" for b in rdata["blocks"])
+
+        res2 = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/cancel_test",
+            },
+        )
+        job2_id = res2.json()["job_id"]
+        cancelled = client.post(f"/api/jobs/{job2_id}/cancel")
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "cancelled"
+    finally:
+        app.state.repo.close()
+
+
+@pytest.mark.anyio
+async def test_single_concurrency_lock_returns_409_and_async_mode_returns_202(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        res = client.post(
+            "/api/jobs",
+            json={"source_type": "uploaded_media", "source_uri": "/tmp/video.mp4"},
+        )
+        job_id = res.json()["job_id"]
+
+        await app.state.runner._lock.acquire()
+        try:
+            busy = client.post(f"/api/jobs/{job_id}/run/ingestor")
+            assert busy.status_code == 409
+
+            queued = client.post(f"/api/jobs/{job_id}/run-all?async_mode=true")
+            assert queued.status_code == 202
+        finally:
+            app.state.runner._lock.release()
+    finally:
+        app.state.repo.close()
+
+
+def test_static_web_workbench_served_without_local_file(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "Auto-Clipper" in root.text
+        assert "Framing Mode" in root.text
+        assert "local_file" not in root.text
+        assert "review-selection-card" in root.text
+        assert "media-file-input" in root.text
+
+        css = client.get("/static/styles.css")
+        assert css.status_code == 200
+
+        js = client.get("/static/app.js")
+        assert js.status_code == 200
+        assert "select-clips" in js.text
+        assert "upload-url" in js.text
+        assert "/api/probe" in js.text
+    finally:
+        app.state.repo.close()
+
+
+def test_probe_endpoint_returns_proportional_ranges_and_blocks_ssrf(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        # Direct duration probe (e.g. uploaded_media browser metadata) -> 200
+        dur_res = client.post(
+            "/api/probe",
+            json={
+                "duration_sec": 3600.0,
+                "title": "One Hour Talk",
+                "min_clip_sec": 30.0,
+                "max_clip_sec": 75.0,
+            },
+        )
+        assert dur_res.status_code == 200
+        pdata = dur_res.json()
+        assert pdata["duration_sec"] == 3600.0
+        assert pdata["title"] == "One Hour Talk"
+        opts = pdata["clip_range_options"]
+        assert len(opts) >= 2
+        assert any(o["max_clips"] > 20 for o in opts)
+
+        # SSRF URL blocked immediately with 400
+        ssrf_res = client.post(
+            "/api/probe",
+            json={"source_url": "http://127.0.0.1:8000/api/health"},
+        )
+        assert ssrf_res.status_code == 400
+        assert "ssrf" in ssrf_res.json()["detail"].lower()
+    finally:
+        app.state.repo.close()
+
+
+def test_cors_preflight_allows_configured_frontend_origin(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        res = client.options(
+            "/api/probe",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert res.status_code == 200
+        assert res.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    finally:
+        app.state.repo.close()
+
+
+def test_cancel_invokes_compute_cancel_and_delete_rejects_active_async_job(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "temp/jobs/x/input.mp4",
+                "title": "Async Delete Guard",
+            },
+        )
+        job_id = res.json()["job_id"]
+
+        for active_status in ("queued", "running"):
+            app.state.repo.update_job_status(job_id, active_status)
+            blocked = client.delete(f"/api/jobs/{job_id}")
+            assert blocked.status_code == 409
+            assert "cancel" in blocked.json()["detail"].lower()
+
+        cancelled_ids: list[str] = []
+        orig_cancel = app.state.runner.compute.cancel_job
+
+        def _spy_cancel(jid: str) -> bool:
+            cancelled_ids.append(jid)
+            return orig_cancel(jid)
+
+        app.state.runner.compute.cancel_job = _spy_cancel  # type: ignore[method-assign]
+        cancel_res = client.post(f"/api/jobs/{job_id}/cancel")
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == "cancelled"
+        assert cancelled_ids == [job_id]
+
+        deleted = client.delete(f"/api/jobs/{job_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+    finally:
+        app.state.repo.close()
+
+
+def test_heatmap_peak_and_reason_persisted_in_job_clips(tmp_path: Path) -> None:
+    from app.contracts.schemas import (
+        ClipCandidate,
+        ClipSpan,
+        ClipsPlanArtifact,
+        HeatmapPeak,
+        MetaArtifact,
+        RenderedClipItem,
+        RenderManifestArtifact,
+    )
+    from app.contracts.workspace import JobWorkspace
+
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/heatmap",
+                "title": "Heatmap Job",
+            },
+        )
+        job_id = res.json()["job_id"]
+        ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        ws.write_json_artifact(
+            "01_meta.json",
+            MetaArtifact(
+                job_id=job_id,
+                source_type="youtube_url",
+                source_uri="https://youtu.be/heatmap",
+                title="Heatmap Job",
+                duration_sec=120.0,
+                ingest_mode="audio_first",
+                heatmap_peaks=[HeatmapPeak(start_time=10.0, end_time=16.0, value=0.95)],
+            ),
+        )
+        ws.write_json_artifact(
+            "03_clips_plan.json",
+            ClipsPlanArtifact(
+                provider="gemini",
+                model="gemini-flash-latest",
+                clips=[
+                    ClipCandidate(
+                        clip_id="clip_01",
+                        title="Peak Clip",
+                        hook="Watch this peak",
+                        reason="Overlaps top retention peak",
+                        virality_score=94,
+                        start=12.0,
+                        end=20.0,
+                        segment_ids=["S002"],
+                        spans=[ClipSpan(start=12.0, end=20.0, segment_ids=["S002"])],
+                    ),
+                    ClipCandidate(
+                        clip_id="clip_02",
+                        title="Normal Clip",
+                        hook="Solid point",
+                        reason="Strong counterpoint",
+                        virality_score=80,
+                        start=40.0,
+                        end=50.0,
+                        segment_ids=["S005"],
+                        spans=[ClipSpan(start=40.0, end=50.0, segment_ids=["S005"])],
+                    ),
+                ],
+            ),
+        )
+        ws.write_json_artifact(
+            "06_render_manifest.json",
+            RenderManifestArtifact(
+                renderer_adapter="ffmpeg_ass_renderer",
+                outputs=[
+                    RenderedClipItem(
+                        clip_id="clip_01",
+                        subtitle_path="clips_out/clip_01.ass",
+                        output_path="clips_out/clip_01.mp4",
+                        duration_sec=8.0,
+                        file_size_bytes=1024,
+                    ),
+                    RenderedClipItem(
+                        clip_id="clip_02",
+                        subtitle_path="clips_out/clip_02.ass",
+                        output_path="clips_out/clip_02.mp4",
+                        duration_sec=10.0,
+                        file_size_bytes=2048,
+                    ),
+                ],
+            ),
+        )
+        job = app.state.repo.get_job(job_id)
+        assert job is not None
+        app.state.runner._persist_job_clips_summary(job)
+        clips = {c["clip_id"]: c for c in app.state.repo.list_job_clips(job_id=job_id)}
+        assert clips["clip_01"]["is_heatmap_peak"] is True
+        assert clips["clip_01"]["reason"] == "Overlaps top retention peak"
+        assert clips["clip_02"]["is_heatmap_peak"] is False
+        assert clips["clip_02"]["reason"] == "Strong counterpoint"
+        assert clips["clip_01"]["render_status"] == "ready"
+        assert clips["clip_01"]["updated_at"]
+    finally:
+        app.state.repo.close()
+
+
+def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import httpx
+
+    from app.api.routes import _has_rendering_clips
+    from app.contracts.schemas import (
+        ClipCandidate,
+        ClipCropPlan,
+        ClipSpan,
+        ClipsPlanArtifact,
+        CropPlanArtifact,
+        CropRegion,
+        CropShot,
+        HeatmapPeak,
+        MetaArtifact,
+        RawClipItem,
+        RawClipsArtifact,
+        RenderedClipItem,
+        RenderManifestArtifact,
+        TranscriptArtifact,
+        TranscriptSegment,
+        WordTimestamp,
+    )
+    from app.contracts.workspace import JobWorkspace
+
+    async def _run() -> None:
+        app = _make_app(tmp_path)
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                res = await client.post(
+                    "/api/jobs",
+                    json={
+                        "source_type": "uploaded_media",
+                        "source_uri": "temp/jobs/polish/input.mp4",
+                        "title": "Polish Studio Test",
+                    },
+                )
+                job_id = res.json()["job_id"]
+                ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+                ws.ensure_dirs()
+                ws.resolve_artifact_path("clips_out/clip_01.mp4").parent.mkdir(parents=True, exist_ok=True)
+                ws.resolve_artifact_path("clips_raw/clip_01.mp4").write_bytes(b"raw-01")
+                ws.resolve_artifact_path("clips_raw/clip_02.mp4").write_bytes(b"raw-02")
+                ws.resolve_artifact_path("clips_out/clip_01.mp4").write_bytes(b"out-01-v1")
+                ws.resolve_artifact_path("clips_out/clip_02.mp4").write_bytes(b"out-02-v1")
+
+                ws.write_json_artifact(
+                    "01_meta.json",
+                    MetaArtifact(
+                        job_id=job_id,
+                        source_type="uploaded_media",
+                        source_uri="temp/jobs/polish/input.mp4",
+                        title="Polish Studio Test",
+                        duration_sec=100.0,
+                        ingest_mode="audio_first",
+                        heatmap_peaks=[HeatmapPeak(start_time=10.5, end_time=12.5, value=0.9)],
+                    ),
+                )
+                ws.write_json_artifact(
+                    "02_transcript.json",
+                    TranscriptArtifact(
+                        provider="deepgram",
+                        language="id",
+                        stage="word_precise",
+                        segments=[
+                            TranscriptSegment(id="S001", start=2.0, end=8.0, text="Intro sebelum klip"),
+                            TranscriptSegment(
+                                id="S002",
+                                start=10.0,
+                                end=14.0,
+                                text="Halo Klien",
+                                speaker="speaker_0",
+                                words=[
+                                    WordTimestamp(word="Halo", start=10.2, end=10.7, speaker="speaker_0"),
+                                    WordTimestamp(word="Klien", start=10.8, end=11.4, speaker="speaker_0"),
+                                ],
+                            ),
+                            TranscriptSegment(id="S003", start=15.0, end=19.0, text="Filler tengah"),
+                            TranscriptSegment(
+                                id="S004",
+                                start=20.0,
+                                end=26.0,
+                                text="Lanjut gas",
+                                speaker="speaker_0",
+                                words=[
+                                    WordTimestamp(word="Lanjut", start=20.2, end=20.8, speaker="speaker_0"),
+                                    WordTimestamp(word="gas", start=20.9, end=21.4, speaker="speaker_0"),
+                                ],
+                            ),
+                            TranscriptSegment(id="S005", start=28.0, end=34.0, text="Context sesudah klip"),
+                        ],
+                    ),
+                )
+                ws.write_json_artifact(
+                    "03_clips_plan.json",
+                    ClipsPlanArtifact(
+                        provider="gemini",
+                        model="gemini-flash-latest",
+                        clips=[
+                            ClipCandidate(
+                                clip_id="clip_01",
+                                title="Multi-span Hook",
+                                hook="Halo Klien",
+                                reason="Peak + strong opener",
+                                virality_score=92,
+                                start=10.0,
+                                end=26.0,
+                                segment_ids=["S002", "S004"],
+                                spans=[
+                                    ClipSpan(start=10.0, end=14.0, segment_ids=["S002"]),
+                                    ClipSpan(start=20.0, end=26.0, segment_ids=["S004"]),
+                                ],
+                            ),
+                            ClipCandidate(
+                                clip_id="clip_02",
+                                title="Second Clip",
+                                hook="Second",
+                                reason="Closing point",
+                                virality_score=81,
+                                start=40.0,
+                                end=50.0,
+                                segment_ids=["S005"],
+                                spans=[ClipSpan(start=40.0, end=50.0, segment_ids=["S005"])],
+                            ),
+                        ],
+                    ),
+                )
+                ws.write_json_artifact(
+                    "04_clips_raw.json",
+                    RawClipsArtifact(
+                        fetcher_adapter="ytdlp_ffmpeg_clip_fetcher",
+                        clips=[
+                            RawClipItem(
+                                clip_id="clip_01",
+                                raw_path="clips_raw/clip_01.mp4",
+                                buffer_start_sec=10.0,
+                                buffer_end_sec=26.0,
+                                trim_start_sec=10.0,
+                                trim_end_sec=26.0,
+                                spans=[
+                                    ClipSpan(start=10.0, end=14.0, segment_ids=["S002"]),
+                                    ClipSpan(start=20.0, end=26.0, segment_ids=["S004"]),
+                                ],
+                            ),
+                            RawClipItem(
+                                clip_id="clip_02",
+                                raw_path="clips_raw/clip_02.mp4",
+                                buffer_start_sec=40.0,
+                                buffer_end_sec=50.0,
+                                trim_start_sec=40.0,
+                                trim_end_sec=50.0,
+                                spans=[ClipSpan(start=40.0, end=50.0, segment_ids=["S005"])],
+                            ),
+                        ],
+                    ),
+                )
+                ws.write_json_artifact(
+                    "04_crop_plan.json",
+                    CropPlanArtifact(
+                        reframer_adapter="scene_face_reframer",
+                        plans=[
+                            ClipCropPlan(
+                                clip_id="clip_01",
+                                source_width=1280,
+                                source_height=720,
+                                shots=[
+                                    CropShot(
+                                        start=0.0,
+                                        end=10.0,
+                                        layout="center_crop",
+                                        regions=[CropRegion(x=0.25, y=0.0, width=0.5, height=1.0)],
+                                    )
+                                ],
+                            ),
+                            ClipCropPlan(
+                                clip_id="clip_02",
+                                source_width=1280,
+                                source_height=720,
+                                shots=[
+                                    CropShot(
+                                        start=0.0,
+                                        end=10.0,
+                                        layout="center_crop",
+                                        regions=[CropRegion(x=0.25, y=0.0, width=0.5, height=1.0)],
+                                    )
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+                ws.write_json_artifact(
+                    "06_render_manifest.json",
+                    RenderManifestArtifact(
+                        renderer_adapter="ffmpeg_ass_renderer",
+                        outputs=[
+                            RenderedClipItem(
+                                clip_id="clip_01",
+                                subtitle_path="clips_out/clip_01.ass",
+                                output_path="clips_out/clip_01.mp4",
+                                duration_sec=10.0,
+                                file_size_bytes=500,
+                            ),
+                            RenderedClipItem(
+                                clip_id="clip_02",
+                                subtitle_path="clips_out/clip_02.ass",
+                                output_path="clips_out/clip_02.mp4",
+                                duration_sec=10.0,
+                                file_size_bytes=600,
+                            ),
+                        ],
+                    ),
+                )
+                app.state.repo.update_job_status(job_id, "completed")
+                job = app.state.repo.get_job(job_id)
+                assert job is not None
+                app.state.runner._persist_job_clips_summary(job)
+
+                # 404 for unknown clip
+                assert (await client.get(f"/api/jobs/{job_id}/clips/clip_99/editor")).status_code == 404
+
+                # Editor payload check
+                ed_res = await client.get(f"/api/jobs/{job_id}/clips/clip_01/editor")
+                assert ed_res.status_code == 200
+                ed = ed_res.json()
+                assert ed["can_fast_rerender"] is True
+                assert ed["is_heatmap_peak"] is True
+                assert ed["reason"] == "Peak + strong opener"
+                assert [w["orig_word"] for w in ed["clip_words"]] == ["Halo", "Klien", "Lanjut", "gas"]
+                assert ed["clip_words"][2]["clip_start_sec"] == 4.2
+                assert [s["id"] for s in ed["context_before"]] == ["S001"]
+                assert [s["id"] for s in ed["context_after"]] == ["S005"]
+                assert ed["max_trim_start_sec"] == 13.0
+                assert ed["min_trim_end_sec"] == 21.0
+
+                # Invalid multi-span trim -> 400
+                bad_trim = await client.patch(
+                    f"/api/jobs/{job_id}/clips/clip_01",
+                    json={"trim_start_sec": 13.5},
+                )
+                assert bad_trim.status_code == 400
+
+                # Style + word_edits -> only ["renderer"]
+                p1 = await client.patch(
+                    f"/api/jobs/{job_id}/clips/clip_01",
+                    json={
+                        "subtitle_preset": "clean_karaoke",
+                        "word_edits": [{"start_ms": 10800, "end_ms": 11400, "text": "KlienPro"}],
+                    },
+                )
+                assert p1.status_code == 200
+                assert p1.json()["required_blocks"] == ["renderer"]
+
+                # Framing change -> ["reframer", "renderer"], preserving previous overrides
+                p2 = await client.patch(
+                    f"/api/jobs/{job_id}/clips/clip_01",
+                    json={"framing_mode": "fit_blur"},
+                )
+                assert p2.status_code == 200
+                assert p2.json()["required_blocks"] == ["reframer", "renderer"]
+                assert p2.json()["overrides"]["subtitle_preset"] == "clean_karaoke"
+
+                # Trim change -> ["clip_fetcher", "reframer", "renderer"]
+                p3 = await client.patch(
+                    f"/api/jobs/{job_id}/clips/clip_01",
+                    json={"trim_start_sec": 9.0},
+                )
+                assert p3.status_code == 200
+                assert p3.json()["required_blocks"] == ["clip_fetcher", "reframer", "renderer"]
+
+                # Reset overrides cleanly to renderer-only before async rerender + SSE check
+                p4 = await client.patch(
+                    f"/api/jobs/{job_id}/clips/clip_01",
+                    json={
+                        "subtitle_preset": "boxed_highlight",
+                        "framing_mode": None,
+                        "trim_start_sec": None,
+                        "trim_end_sec": None,
+                        "word_edits": [{"start_ms": 10800, "end_ms": 11400, "text": "KlienV2"}],
+                    },
+                )
+                assert p4.status_code == 200
+                assert p4.json()["required_blocks"] == ["renderer"]
+
+                gate = asyncio.Event()
+                executed_calls: list[tuple[tuple[str, ...], str | None]] = []
+
+                async def _controlled_media_batch(
+                    block_names,
+                    ctx,
+                    registry,
+                    storage,
+                    *,
+                    on_block_start=None,
+                    on_block_complete=None,
+                    cancel_check=None,
+                ):
+                    executed_calls.append((tuple(block_names), ctx.target_clip_id))
+                    await gate.wait()
+                    manifest = RenderManifestArtifact.model_validate(
+                        storage.read_json(ctx.job_id, "06_render_manifest.json")
+                    )
+                    ctx.workspace.resolve_artifact_path("clips_out/clip_01.mp4").write_bytes(b"out-01-v2")
+                    manifest.outputs = [
+                        RenderedClipItem(
+                            clip_id="clip_01",
+                            subtitle_path="clips_out/clip_01.ass",
+                            output_path="clips_out/clip_01.mp4",
+                            duration_sec=10.0,
+                            file_size_bytes=999,
+                        )
+                        if o.clip_id == "clip_01"
+                        else o
+                        for o in manifest.outputs
+                    ]
+                    storage.write_json(ctx.job_id, "06_render_manifest.json", manifest)
+
+                app.state.runner.compute.execute_media_batch = _controlled_media_batch  # type: ignore[method-assign]
+
+                sub_q = app.state.runner.subscribe(job_id)
+                try:
+                    rr = await client.post(
+                        f"/api/jobs/{job_id}/clips/clip_01/rerender",
+                        json={"subtitle_preset": "clean_karaoke"},
+                    )
+                    assert rr.status_code == 202
+                    rr_body = rr.json()
+                    assert rr_body["status"] == "completed"
+                    by_id = {c["clip_id"]: c for c in rr_body["clips"]}
+                    assert by_id["clip_01"]["render_status"] == "rendering"
+                    assert by_id["clip_02"]["render_status"] == "ready"
+                    assert _has_rendering_clips(rr_body) is True
+
+                    gate.set()
+                    settled = None
+                    for _ in range(15):
+                        item = await asyncio.wait_for(sub_q.get(), timeout=2.0)
+                        if not _has_rendering_clips(item) and any(
+                            c["clip_id"] == "clip_01" and c["file_size_bytes"] == 999
+                            for c in item["clips"]
+                        ):
+                            settled = item
+                            break
+                    assert settled is not None
+                    assert settled["status"] == "completed"
+                    settled_by_id = {c["clip_id"]: c for c in settled["clips"]}
+                    assert settled_by_id["clip_01"]["render_status"] == "ready"
+                    assert settled_by_id["clip_01"]["file_size_bytes"] == 999
+                    assert settled_by_id["clip_02"]["render_status"] == "ready"
+                    assert settled_by_id["clip_02"]["file_size_bytes"] == 600
+                    assert executed_calls == [(("renderer",), "clip_01")]
+                finally:
+                    app.state.runner.unsubscribe(job_id, sub_q)
+
+                # Verify SSE HTTP endpoint stays open when once=False & rendering, then closes on settle
+                gate2 = asyncio.Event()
+
+                async def _controlled_media_batch2(*args, **kwargs):
+                    await gate2.wait()
+                    ctx = args[1]
+                    manifest = RenderManifestArtifact.model_validate(
+                        args[3].read_json(ctx.job_id, "06_render_manifest.json")
+                    )
+                    args[3].write_json(ctx.job_id, "06_render_manifest.json", manifest)
+
+                app.state.runner.compute.execute_media_batch = _controlled_media_batch2  # type: ignore[method-assign]
+                rr2 = await client.post(f"/api/jobs/{job_id}/clips/clip_01/rerender")
+                assert rr2.status_code == 202
+
+                async def _release_soon():
+                    await asyncio.sleep(0.05)
+                    gate2.set()
+
+                releaser = asyncio.create_task(_release_soon())
+                sse_events = []
+                async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream_res:
+                    assert stream_res.status_code == 200
+                    async for line in stream_res.aiter_lines():
+                        if line.startswith("data: "):
+                            sse_events.append(line[6:])
+                await releaser
+                assert len(sse_events) >= 2
+                assert _has_rendering_clips(__import__("json").loads(sse_events[0])) is True
+                assert _has_rendering_clips(__import__("json").loads(sse_events[-1])) is False
+
+                # Verify failure isolation on single-clip re-render
+                async def _failing_media_batch(*args, **kwargs):
+                    raise RuntimeError("FFmpeg exited with code 1 during subtitle burn-in")
+
+                app.state.runner.compute.execute_media_batch = _failing_media_batch  # type: ignore[method-assign]
+                fail_res = await client.post(f"/api/jobs/{job_id}/clips/clip_01/rerender")
+                assert fail_res.status_code == 202
+                for _ in range(30):
+                    await asyncio.sleep(0.05)
+                    cur = (await client.get(f"/api/jobs/{job_id}")).json()
+                    c1 = next(c for c in cur["clips"] if c["clip_id"] == "clip_01")
+                    if c1["render_status"] == "failed":
+                        break
+                final_snap = (await client.get(f"/api/jobs/{job_id}")).json()
+                assert final_snap["status"] == "completed"
+                final_by_id = {c["clip_id"]: c for c in final_snap["clips"]}
+                assert final_by_id["clip_01"]["render_status"] == "failed"
+                assert "FFmpeg" in (final_by_id["clip_01"]["render_error"] or "")
+                assert final_by_id["clip_01"]["error_code"] == "RENDER_FAILED"
+                assert final_by_id["clip_02"]["render_status"] == "ready"
+        finally:
+            app.state.repo.close()
+
+    asyncio.run(_run())
+
+
+def test_public_job_endpoints_do_not_leak_skipped_clips_while_artifact_serves_them(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import RawClipItem, RawClipsArtifact, SkippedClipItem
+    from app.contracts.workspace import JobWorkspace
+
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/skipcheck",
+                "title": "Skip Isolation Test",
+            },
+        )
+        assert res.status_code == 201
+        job_id = res.json()["job_id"]
+
+        ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        ws.write_json_artifact(
+            "04_clips_raw.json",
+            RawClipsArtifact(
+                fetcher_adapter="ytdlp_ffmpeg_clip_fetcher",
+                clips=[
+                    RawClipItem(
+                        clip_id="clip_01",
+                        raw_path="clips_raw/clip_01.mp4",
+                        buffer_start_sec=10.0,
+                        buffer_end_sec=40.0,
+                        trim_start_sec=10.0,
+                        trim_end_sec=40.0,
+                    )
+                ],
+                skipped_clips=[
+                    SkippedClipItem(
+                        clip_id="clip_02",
+                        reason="ERROR: [youtube] Requested format is not available",
+                    )
+                ],
+            ),
+        )
+
+        job_detail = client.get(f"/api/jobs/{job_id}")
+        assert job_detail.status_code == 200
+        detail_json = job_detail.json()
+        assert "skipped_clips" not in detail_json
+        assert "Requested format is not available" not in job_detail.text
+
+        job_list = client.get("/api/jobs")
+        assert job_list.status_code == 200
+        assert "skipped_clips" not in job_list.text
+        assert "Requested format is not available" not in job_list.text
+
+        raw_art = client.get(f"/api/jobs/{job_id}/artifacts/04_clips_raw.json")
+        assert raw_art.status_code == 200
+        raw_payload = raw_art.json()
+        assert len(raw_payload["skipped_clips"]) == 1
+        assert raw_payload["skipped_clips"][0]["clip_id"] == "clip_02"
+        assert "Requested format is not available" in raw_payload["skipped_clips"][0]["reason"]
+
+        js_res = client.get("/static/app.js")
+        assert js_res.status_code == 200
+        assert "04_clips_raw.json" in js_res.text
+        assert "skipped_clips" in js_res.text
+    finally:
+        app.state.repo.close()
+
+
+def test_probe_endpoint_classifies_failures_without_infra_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from app.blocks.ingestor import LiveIngestorAdapter
+
+    app = _make_app(tmp_path)
+    try:
+        # Bypass real DNS resolution during unit test
+        monkeypatch.setattr(
+            "app.api.routes.validate_safe_external_url",
+            lambda url, **kw: url,
+        )
+        client = TestClient(app)
+        cases = [
+            (
+                RuntimeError("ERROR: [youtube] IZAgVmowDOU: Sign in to confirm you\u2019re not a bot."),
+                "source_blocked",
+            ),
+            (
+                subprocess.TimeoutExpired(["yt-dlp", "https://youtu.be/abc"], 25),
+                "probe_timeout",
+            ),
+            (
+                RuntimeError("ERROR: [youtube] Private video. Sign in if you've been granted access"),
+                "source_unavailable",
+            ),
+            (
+                RuntimeError("Active livestreams are not supported by Auto-Clipper."),
+                "unsupported_source",
+            ),
+        ]
+
+        for exc, expected_code in cases:
+            def _raising_probe(raw_url: str, err: Exception = exc) -> dict[str, object]:
+                raise err
+
+            fake_ingestor = LiveIngestorAdapter()
+            fake_ingestor.probe_external_url = _raising_probe  # type: ignore[method-assign]
+            app.state.runner.registry.register(fake_ingestor, activate=True)
+
+            res = client.post(
+                "/api/probe",
+                json={"source_url": "https://youtu.be/IZAgVmowDOU"},
+            )
+            assert res.status_code == 422
+            detail = res.json()["detail"]
+            assert isinstance(detail, dict)
+            assert detail["error_code"] == expected_code
+            msg = str(detail["user_message"])
+            assert len(msg) > 10
+            low_msg = msg.lower()
+            for forbidden in ("vps", "e2b", "yt-dlp", "sandbox"):
+                assert forbidden not in low_msg
+    finally:
+        app.state.repo.close()
+
+
+def test_create_job_deduplicates_active_source_without_user_id_and_allows_after_terminal(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+
+        first = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://www.youtube.com/watch?v=dedup123&list=PL999",
+            },
+        )
+        assert first.status_code == 201
+        first_body = first.json()
+        first_id = first_body["job_id"]
+        assert first_body["source_uri"] == "https://www.youtube.com/watch?v=dedup123"
+
+        # Second submit with same normalized URL while first is active (created < 10 min) -> 200 deduplicated
+        second = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://www.youtube.com/watch?v=dedup123",
+            },
+        )
+        assert second.status_code == 200
+        second_body = second.json()
+        assert second_body["job_id"] == first_id
+        assert second_body["deduplicated"] is True
+
+        # Still only 1 job row created
+        jobs = client.get("/api/jobs").json()["jobs"]
+        assert len(jobs) == 1
+
+        # Once first job reaches a terminal state (e.g. cancelled / failed / completed), new submit creates 201
+        app.state.repo.update_job_status(first_id, "cancelled")
+        third = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://www.youtube.com/watch?v=dedup123",
+            },
+        )
+        assert third.status_code == 201
+        assert third.json()["job_id"] != first_id
+        assert third.json().get("deduplicated") is not True
+    finally:
+        app.state.repo.close()
+
+
+def test_cancel_during_in_flight_run_all_returns_200_cancelled_and_releases_lock(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import httpx
+
+    async def _run() -> None:
+        app = _make_app(tmp_path)
+        try:
+            started = asyncio.Event()
+            aborted = asyncio.Event()
+
+            class FakeSandboxKilledError(RuntimeError):
+                pass
+
+            async def _blocking_batch(
+                block_names,
+                ctx,
+                registry,
+                storage,
+                on_block_start=None,
+                on_block_complete=None,
+                cancel_check=None,
+            ) -> None:
+                if on_block_start:
+                    on_block_start(block_names[0])
+                started.set()
+                await aborted.wait()
+                raise FakeSandboxKilledError(
+                    "The sandbox was killed or reached its end of life while the request was in flight."
+                )
+
+            def _fake_cancel_job(jid: str) -> bool:
+                aborted.set()
+                return True
+
+            app.state.runner.compute.execute_media_batch = _blocking_batch  # type: ignore[method-assign]
+            app.state.runner.compute.cancel_job = _fake_cancel_job  # type: ignore[method-assign]
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                created = await client.post(
+                    "/api/jobs",
+                    json={
+                        "source_type": "youtube_url",
+                        "source_uri": "https://youtu.be/cancel_run_all_test",
+                    },
+                )
+                assert created.status_code == 201
+                job_id = created.json()["job_id"]
+
+                run_task = asyncio.create_task(client.post(f"/api/jobs/{job_id}/run-all"))
+                await asyncio.wait_for(started.wait(), timeout=3.0)
+
+                cancel_res = await client.post(f"/api/jobs/{job_id}/cancel")
+                assert cancel_res.status_code == 200
+                assert cancel_res.json()["status"] == "cancelled"
+
+                run_res = await asyncio.wait_for(run_task, timeout=3.0)
+                assert run_res.status_code == 200
+                assert run_res.json()["status"] == "cancelled"
+
+                health = await client.get("/api/health")
+                assert health.status_code == 200
+                assert health.json()["busy"] is False
+                assert app.state.runner._lock.locked() is False
+        finally:
+            app.state.repo.close()
+
+    asyncio.run(_run())
+
+
+def test_created_job_never_enqueued_excluded_from_health_metrics_and_deletable(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        created = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "youtube_url",
+                "source_uri": "https://youtu.be/draft_only_test",
+                "title": "Draft Job",
+            },
+        )
+        assert created.status_code == 201
+        job = created.json()
+        job_id = job["job_id"]
+        assert job["status"] == "created"
+
+        health = client.get("/api/health").json()
+        assert health["busy"] is False
+        assert health["active_jobs"] == 0
+        assert health["queued_jobs"] == 0
+
+        # Eligible for deletion without cancelling first
+        deleted = client.delete(f"/api/jobs/{job_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+    finally:
+        app.state.repo.close()
+
+
+def test_clip_poster_key_and_editor_poster_url_with_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import (
+        ClipCandidate,
+        ClipSpan,
+        ClipsPlanArtifact,
+        MetaArtifact,
+        RenderedClipItem,
+        RenderManifestArtifact,
+        TranscriptArtifact,
+        TranscriptSegment,
+    )
+    from app.contracts.workspace import JobWorkspace
+
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        created = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "temp/jobs/poster/input.mp4",
+                "title": "Poster API Test",
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+        ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        ws.resolve_artifact_path("output/clip_01.mp4").write_bytes(b"mp4-01")
+        ws.resolve_artifact_path("output/clip_01.ass").write_text("ass", encoding="utf-8")
+        ws.resolve_artifact_path("output/clip_01.jpg").write_bytes(b"\xff\xd8\xff\xe0jpg-01")
+        ws.resolve_artifact_path("output/clip_02.mp4").write_bytes(b"mp4-02")
+        ws.resolve_artifact_path("output/clip_02.ass").write_text("ass", encoding="utf-8")
+
+        ws.write_json_artifact(
+            "01_meta.json",
+            MetaArtifact(
+                job_id=job_id,
+                source_type="uploaded_media",
+                source_uri="temp/jobs/poster/input.mp4",
+                title="Poster API Test",
+                duration_sec=60.0,
+                ingest_mode="audio_first",
+            ),
+        )
+        ws.write_json_artifact(
+            "02_transcript.json",
+            TranscriptArtifact(
+                provider="deepgram",
+                language="en",
+                stage="word_precise",
+                segments=[
+                    TranscriptSegment(id="S001", start=0.0, end=12.0, text="Clip one"),
+                    TranscriptSegment(id="S002", start=20.0, end=32.0, text="Clip two"),
+                ],
+            ),
+        )
+        ws.write_json_artifact(
+            "03_clips_plan.json",
+            ClipsPlanArtifact(
+                provider="gemini",
+                model="gemini-flash-latest",
+                clips=[
+                    ClipCandidate(
+                        clip_id="clip_01",
+                        title="With Poster",
+                        hook="Hook 1",
+                        virality_score=90,
+                        start=0.0,
+                        end=12.0,
+                        segment_ids=["S001"],
+                        spans=[ClipSpan(start=0.0, end=12.0, segment_ids=["S001"])],
+                    ),
+                    ClipCandidate(
+                        clip_id="clip_02",
+                        title="Legacy Without Poster",
+                        hook="Hook 2",
+                        virality_score=80,
+                        start=20.0,
+                        end=32.0,
+                        segment_ids=["S002"],
+                        spans=[ClipSpan(start=20.0, end=32.0, segment_ids=["S002"])],
+                    ),
+                ],
+            ),
+        )
+        ws.write_json_artifact(
+            "06_render_manifest.json",
+            RenderManifestArtifact(
+                renderer_adapter="ffmpeg_ass_renderer",
+                outputs=[
+                    RenderedClipItem(
+                        clip_id="clip_01",
+                        subtitle_path="output/clip_01.ass",
+                        output_path="output/clip_01.mp4",
+                        poster_path="output/clip_01.jpg",
+                        duration_sec=12.0,
+                        file_size_bytes=1234,
+                    ),
+                    RenderedClipItem(
+                        clip_id="clip_02",
+                        subtitle_path="output/clip_02.ass",
+                        output_path="output/clip_02.mp4",
+                        poster_path=None,
+                        duration_sec=12.0,
+                        file_size_bytes=1000,
+                    ),
+                ],
+            ),
+        )
+        app.state.repo.update_job_status(job_id, "completed")
+        job = app.state.repo.get_job(job_id)
+        assert job is not None
+        app.state.runner._persist_job_clips_summary(job)
+
+        job_res = client.get(f"/api/jobs/{job_id}")
+        assert job_res.status_code == 200
+        clips = job_res.json()["clips"]
+        assert clips[0]["poster_key"] == "output/clip_01.jpg"
+        assert clips[1]["poster_key"] is None
+
+        all_clips_res = client.get("/api/clips")
+        assert all_clips_res.status_code == 200
+        by_id = {c["clip_id"]: c for c in all_clips_res.json()["clips"]}
+        assert by_id["clip_01"]["poster_key"] == "output/clip_01.jpg"
+        assert by_id["clip_02"]["poster_key"] is None
+
+        ed1 = client.get(f"/api/jobs/{job_id}/clips/clip_01/editor")
+        assert ed1.status_code == 200
+        assert ed1.json()["poster_url"] == f"/api/jobs/{job_id}/artifacts/output/clip_01.jpg"
+
+        ed2 = client.get(f"/api/jobs/{job_id}/clips/clip_02/editor")
+        assert ed2.status_code == 200
+        assert ed2.json()["poster_url"] is None
+
+        poster_art = client.get(ed1.json()["poster_url"])
+        assert poster_art.status_code == 200
+        assert poster_art.headers["content-type"].startswith("image/jpeg")
+    finally:
+        app.state.repo.close()
