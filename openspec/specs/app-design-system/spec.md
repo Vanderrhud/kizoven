@@ -1,11 +1,11 @@
 # app-design-system Specification
 
 ## Purpose
-Defines Kezoven's unified visual design tokens, typography pairing, surface elevation, Light/Dark theme switching, V1 typographic wordmark, and `noindex` metadata policy for the authenticated workspace (`kezoven-app`).
+Defines Kizoven's unified visual design tokens, typography pairing, surface elevation, Light/Dark theme switching, V1 typographic wordmark, and `noindex` metadata policy for the authenticated workspace (`kizoven-app`).
 
 ## Requirements
 
-### Requirement: Kezoven 90/10 Signature Brand Palette
+### Requirement: Kizoven 90/10 Signature Brand Palette
 The workspace SHALL apply Bright Azure (`#3B82F6`, high-contrast hover `#2563EB`, foreground `#FFFFFF`) strictly as the single signature accent across at most 10% of the viewport (primary CTAs, active navigation state, focus rings, and credit progress bar), keeping 90% of surfaces neutral in both Light and Dark themes.
 
 #### Scenario: Active tool action uses signature Bright Azure
@@ -20,7 +20,7 @@ The workspace SHALL render headings using `Syne`, body copy and controls using `
 - **THEN** they use `JetBrains Mono` with tabular numeral alignment while headings use `Syne` and labels use `Poppins`
 
 ### Requirement: Elevated Surface Geometry, Light/Dark Default, and Noindex
-The workspace SHALL style elevated containers with a `14px` (`0.875rem`) border radius and subtle elevation shadow, default to Light mode with an instant Light/Dark toggle, render the `kezoven` V1 wordmark in `Syne`, and enforce `noindex, nofollow` across every route.
+The workspace SHALL style elevated containers with a `14px` (`0.875rem`) border radius and subtle elevation shadow, default to Light mode with an instant Light/Dark toggle, render the `kizoven` V1 wordmark in `Syne`, and enforce `noindex, nofollow` across every route.
 
 #### Scenario: Workspace enforces noindex and switches theme cleanly
 - **WHEN** the workspace loads or a user toggles between Light and Dark themes

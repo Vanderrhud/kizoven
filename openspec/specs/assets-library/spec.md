@@ -1,12 +1,12 @@
 # assets-library Specification
 
 ## Purpose
-Defines the universal cross-tool asset library at `/assets` inside `kezoven-app`, unifying live Video Clipper outputs from `kezoven-api` and enhanced images from `/upscaler`.
+Defines the universal cross-tool asset library at `/assets` inside `kizoven-app`, unifying live Video Clipper outputs from `kizoven-api` and enhanced images from `/upscaler`.
 
 ## Requirements
 
 ### Requirement: Live Cross-Tool Asset Listing and Filtering
-The `/assets` route SHALL fetch live projects and clips from `kezoven-api` (`GET /api/jobs`), merge any locally saved upscaled images, and provide search, media type filtering (`All`, `Video Clips`, `Upscaled Images`, `Projects`), and status filtering (`All`, `Ready`, `In Progress`, `Needs Attention`) alongside project-grouped and flat-grid views.
+The `/assets` route SHALL fetch live projects and clips from `kizoven-api` (`GET /api/jobs`), merge any locally saved upscaled images, and provide search, media type filtering (`All`, `Video Clips`, `Upscaled Images`, `Projects`), and status filtering (`All`, `Ready`, `In Progress`, `Needs Attention`) alongside project-grouped and flat-grid views.
 
 #### Scenario: Filtering assets by search query and media type
 - **WHEN** a creator opens `/assets` and filters by `Video Clips` or enters a keyword in search

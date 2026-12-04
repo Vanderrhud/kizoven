@@ -1,4 +1,4 @@
-# Inbox Kezoven
+# Inbox Kizoven
 
 Taruh ide, pertanyaan, dan temuan dari ketiga repo di sini. Satu poin per topik cukup. Sertakan tautan ke konteks jika ada.
 

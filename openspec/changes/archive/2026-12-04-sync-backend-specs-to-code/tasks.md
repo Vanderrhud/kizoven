@@ -2,7 +2,7 @@
 
 ## 1. Validate Delta Specs
 
-- [x] 1.1 Verify `openspec validate sync-backend-specs-to-code --strict` passes with zero errors against verified `kezoven-api` commit `fa65cd5` (`93 passed`)
+- [x] 1.1 Verify `openspec validate sync-backend-specs-to-code --strict` passes with zero errors against verified `kizoven-api` commit `fa65cd5` (`93 passed`)
 
 ## 2. Sync Main Specs and Purpose Summaries
 

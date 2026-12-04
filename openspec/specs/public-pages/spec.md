@@ -1,7 +1,7 @@
 # public-pages Specification
 
 ## Purpose
-Defines the V1 public marketing, SEO, Early Access pricing, contact, legal, technical crawl, and branded error routes for `kezoven.com` (`kezoven-web`).
+Defines the V1 public marketing, SEO, Early Access pricing, contact, legal, technical crawl, and branded error routes for `kizoven.com` (`kizoven-web`).
 
 ## Requirements
 
@@ -10,14 +10,14 @@ The site SHALL provide `/tools` as a lightweight hub linking to `/tools/video-cl
 
 #### Scenario: Video Clipper SEO page hands off URL to workspace
 - **WHEN** a visitor enters a valid HTTP(S) video link on `/tools/video-clipper` and submits the action
-- **THEN** the browser navigates to `${APP_URL}/clipper?url=<encodedUrl>` without making a backend processing request from `kezoven-web`
+- **THEN** the browser navigates to `${APP_URL}/clipper?url=<encodedUrl>` without making a backend processing request from `kizoven-web`
 
 #### Scenario: Image Upscaler SEO page renders static interactive slider
 - **WHEN** a visitor interacts with the Before/After slider on `/tools/image-upscaler`
 - **THEN** the preview adjusts smoothly client-side using static visual elements with zero network API calls and zero horizontal overflow
 
 ### Requirement: Transparent Early Access Pricing and Contact Pages
-The site SHALL serve `/pricing` with clear Early Access status explaining shared workspace credits across Video Clipper and Image Upscaler (without invented dollar prices, quotas, or unapproved paid tier tables), alongside `/contact` exposing official `support@kezoven.com` contact details, a lightweight inquiry form, and cross-links to `/pricing` and `/legal/refund`.
+The site SHALL serve `/pricing` with clear Early Access status explaining shared workspace credits across Video Clipper and Image Upscaler (without invented dollar prices, quotas, or unapproved paid tier tables), alongside `/contact` exposing official `support@kizoven.com` contact details, a lightweight inquiry form, and cross-links to `/pricing` and `/legal/refund`.
 
 #### Scenario: Pricing page avoids fabricated commercial tiers
 - **WHEN** a visitor views `/pricing` during Early Access
@@ -35,4 +35,4 @@ The site SHALL serve valid `/robots.txt` and `/sitemap.xml` indexing public rout
 
 #### Scenario: Robots and sitemap index all V1 public pages
 - **WHEN** a crawler fetches `/robots.txt` and `/sitemap.xml`
-- **THEN** all active public routes (`/`, `/tools`, `/tools/video-clipper`, `/tools/image-upscaler`, `/pricing`, `/contact`, `/legal/terms`, `/legal/privacy`, `/legal/refund`) appear cleanly without `app.kezoven.com` private URLs
+- **THEN** all active public routes (`/`, `/tools`, `/tools/video-clipper`, `/tools/image-upscaler`, `/pricing`, `/contact`, `/legal/terms`, `/legal/privacy`, `/legal/refund`) appear cleanly without `app.kizoven.com` private URLs

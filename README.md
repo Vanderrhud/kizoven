@@ -1,6 +1,6 @@
-# Kezoven Desk
+# Kizoven Desk
 
-Kezoven Desk adalah repo induk di `/root/kezoven` pada checkout ini. Semua spesifikasi dan perubahan OpenSpec dikelola dari sini. Repo `kezoven-api/`, `kezoven-app/`, dan `kezoven-web/` berada langsung di bawah root, masing-masing dengan Git, kode, dan tes sendiri.
+Kizoven Desk adalah repo induk di `/root/kizoven` pada checkout ini. Semua spesifikasi dan perubahan OpenSpec dikelola dari sini. Repo `kizoven-api/`, `kizoven-app/`, dan `kizoven-web/` berada langsung di bawah root, masing-masing dengan Git, kode, dan tes sendiri.
 
 - [Inbox](INBOX.md)
 - [Memori kerja](docs/MEMORY.md)

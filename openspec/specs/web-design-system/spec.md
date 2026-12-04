@@ -1,11 +1,11 @@
 # web-design-system Specification
 
 ## Purpose
-Defines Kezoven's unified visual design tokens, typography pairing, surface elevation, Light/Dark theme switching, and V1 typographic wordmark for the public marketing site (`kezoven-web`).
+Defines Kizoven's unified visual design tokens, typography pairing, surface elevation, Light/Dark theme switching, and V1 typographic wordmark for the public marketing site (`kizoven-web`).
 
 ## Requirements
 
-### Requirement: Kezoven 90/10 Signature Brand Palette
+### Requirement: Kizoven 90/10 Signature Brand Palette
 The site SHALL apply Bright Azure (`#3B82F6`, high-contrast hover `#2563EB`, foreground `#FFFFFF`) strictly as the single signature accent across at most 10% of the viewport (primary CTAs, active indicators, focus rings, and subtle accent badges), keeping 90% of surfaces neutral in both Light and Dark themes.
 
 #### Scenario: Primary call-to-action uses signature Bright Azure
@@ -27,8 +27,8 @@ The site SHALL style primary cards and elevated containers with a `14px` (`0.875
 - **THEN** the root theme switches cleanly between Light and Dark elevated surface tokens without horizontal overflow or layout shift
 
 ### Requirement: V1 Typographic Wordmark
-The site SHALL render the `kezoven` brand mark in `Syne` with clean spacing and optional subtle `#3B82F6` accent indicator without requiring external image logo assets.
+The site SHALL render the `kizoven` brand mark in `Syne` with clean spacing and optional subtle `#3B82F6` accent indicator without requiring external image logo assets.
 
 #### Scenario: Brand mark renders in header and footer
 - **WHEN** a visitor inspects the navbar or footer in either Light or Dark mode
-- **THEN** the `kezoven` wordmark remains crisp, high-contrast, and links to `/`
+- **THEN** the `kizoven` wordmark remains crisp, high-contrast, and links to `/`

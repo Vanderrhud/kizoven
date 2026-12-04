@@ -2,7 +2,7 @@
 
 ## Why
 
-After consolidating OpenSpec into Kezoven Desk, five backend specs (`job-orchestrator`, `media-ingestor`, `speech-transcriber`, `highlight-curator`, and `segment-clip-fetcher`) still contain pre-mapping wording (`SQLite`, `Groq`, `AssemblyAI`, `±5s` buffer, `Two-Stage Transcript-First`) that no longer matches the verified `kezoven-api` codebase (`fa65cd5`). Aligning these specs removes brownfield drift so future changes start from an accurate baseline.
+After consolidating OpenSpec into Kizoven Desk, five backend specs (`job-orchestrator`, `media-ingestor`, `speech-transcriber`, `highlight-curator`, and `segment-clip-fetcher`) still contain pre-mapping wording (`SQLite`, `Groq`, `AssemblyAI`, `±5s` buffer, `Two-Stage Transcript-First`) that no longer matches the verified `kizoven-api` codebase (`fa65cd5`). Aligning these specs removes brownfield drift so future changes start from an accurate baseline.
 
 ## What Changes
 
@@ -25,4 +25,4 @@ After consolidating OpenSpec into Kezoven Desk, five backend specs (`job-orchest
 
 ## Impact
 
-- **Impacted repo**: Kezoven Desk (`openspec/specs/`). No runtime or code changes in `kezoven-api` (verified at commit `fa65cd5`, `93 passed`).
+- **Impacted repo**: Kizoven Desk (`openspec/specs/`). No runtime or code changes in `kizoven-api` (verified at commit `fa65cd5`, `93 passed`).

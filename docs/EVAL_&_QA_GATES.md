@@ -7,9 +7,9 @@ Pemetaan ini memisahkan bukti yang sudah diperoleh dari pemeriksaan yang masih p
 | Pemeriksaan | Hasil |
 | --- | --- |
 | OpenSpec induk | 22 spesifikasi telah lulus `openspec validate --all --strict`. |
-| Suite API penuh (`kezoven-api`) | `.venv/bin/pytest -q` lulus `93 passed` dengan PostgreSQL uji aktif. |
-| Quality gates `kezoven-app` dan `kezoven-web` | `npm run check` (`typecheck`, `lint`, `format:check`, `spell:check`, `copy:check`, `prose:check`) lulus dengan `0` error di kedua repo (`1` warning lint non-blocking di `VideoUrlHandoffForm.tsx`). |
-| Layanan lokal aktif | `postgresql`, `kezoven-api` (`:8000`), `kezoven-app` (`:3011`), dan `kezoven-web` (`:3012`) aktif dan merespons normal. |
+| Suite API penuh (`kizoven-api`) | `.venv/bin/pytest -q` lulus `93 passed` dengan PostgreSQL uji aktif. |
+| Quality gates `kizoven-app` dan `kizoven-web` | `npm run check` (`typecheck`, `lint`, `format:check`, `spell:check`, `copy:check`, `prose:check`) lulus dengan `0` error di kedua repo (`1` warning lint non-blocking di `VideoUrlHandoffForm.tsx`). |
+| Layanan lokal aktif | `postgresql`, `kizoven-api` (`:8000`), `kizoven-app` (`:3011`), dan `kizoven-web` (`:3012`) aktif dan merespons normal. |
 | Browser E2E dari web sampai unduhan video, runtime cloud (E2B/R2) terbaru, dan deployment publik | Belum diuji ulang dalam pemetaan ini. |
 
 ## Kriteria penerimaan per alur
@@ -25,7 +25,7 @@ Pemetaan ini memisahkan bukti yang sudah diperoleh dari pemeriksaan yang masih p
 ## Pemeriksaan repo
 
 - **Desk** — `openspec validate --all --strict` dari root.
-- **API** — `.venv/bin/pytest -q` dari `kezoven-api` dengan PostgreSQL uji. Untuk dasar yang bisa diulang tanpa PostgreSQL, jalankan `.venv/bin/pytest -q tests/test_contracts.py tests/test_storage_adapter.py`.
+- **API** — `.venv/bin/pytest -q` dari `kizoven-api` dengan PostgreSQL uji. Untuk dasar yang bisa diulang tanpa PostgreSQL, jalankan `.venv/bin/pytest -q tests/test_contracts.py tests/test_storage_adapter.py`.
 - **App dan web** — `npm run check` dan `npm run build` dari repo yang terdampak. Periksa alur UI di desktop dan lebar `375px` jika perilaku tampilan berubah.
 
 Untuk alur lintas repo, catat versi yang diuji, lingkungan, dan hasil pemeriksaan dari ujung ke ujung di perubahan OpenSpec yang sama. Rilis bisa memakai [runbook](RUNBOOK.md) setelah pemeriksaan yang relevan terpenuhi.

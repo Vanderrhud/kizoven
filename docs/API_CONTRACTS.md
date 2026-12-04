@@ -1,4 +1,4 @@
-# Kontrak API dan integrasi Kezoven
+# Kontrak API dan integrasi Kizoven
 
 Tabel ini mencatat kontrak yang ditemukan di kode. **Penyedia** membuka rute atau mengirim event. **Pemakai** menautkan rute, membuat permintaan, atau membaca event. Detail tipe dan validasi ada di sumber implementasinya.
 
@@ -6,12 +6,12 @@ Tabel ini mencatat kontrak yang ditemukan di kode. **Penyedia** membuka rute ata
 
 | Kontrak | Penyedia | Pemakai | Isi pertukaran |
 | --- | --- | --- | --- |
-| `/clipper?url=…` | `kezoven-app` | `kezoven-web` | Web mengodekan URL video sebagai query `url`. App membacanya untuk mengisi input Clipper. [Pengirim](../kezoven-web/src/components/public/VideoUrlHandoffForm.tsx) · [Penerima](../kezoven-app/src/components/clipper/ClipperWorkbench.tsx) |
-| `/upscaler` dan `/signup` | `kezoven-app` | `kezoven-web` | Halaman produk dan pricing menautkan rute app memakai `NEXT_PUBLIC_APP_URL`. [Upscaler](../kezoven-web/src/app/tools/image-upscaler/page.tsx) · [Pricing](../kezoven-web/src/app/pricing/page.tsx) |
+| `/clipper?url=…` | `kizoven-app` | `kizoven-web` | Web mengodekan URL video sebagai query `url`. App membacanya untuk mengisi input Clipper. [Pengirim](../kizoven-web/src/components/public/VideoUrlHandoffForm.tsx) · [Penerima](../kizoven-app/src/components/clipper/ClipperWorkbench.tsx) |
+| `/upscaler` dan `/signup` | `kizoven-app` | `kizoven-web` | Halaman produk dan pricing menautkan rute app memakai `NEXT_PUBLIC_APP_URL`. [Upscaler](../kizoven-web/src/app/tools/image-upscaler/page.tsx) · [Pricing](../kizoven-web/src/app/pricing/page.tsx) |
 
 ## Video Clipper dan aset
 
-`kezoven-api` menyediakan rute FastAPI di `/api`. `kezoven-app` memakainya lewat `NEXT_PUBLIC_API_URL`. Workbench internal API juga memanggil sebagian rute yang sama dari origin API. [Rute dan model permintaan](../kezoven-api/app/api/routes.py) · [Klien app](../kezoven-app/src/lib/clipper-api.ts) · [Tipe app](../kezoven-app/src/types/clipper.ts) · [Workbench internal](../kezoven-api/static/app.js)
+`kizoven-api` menyediakan rute FastAPI di `/api`. `kizoven-app` memakainya lewat `NEXT_PUBLIC_API_URL`. Workbench internal API juga memanggil sebagian rute yang sama dari origin API. [Rute dan model permintaan](../kizoven-api/app/api/routes.py) · [Klien app](../kizoven-app/src/lib/clipper-api.ts) · [Tipe app](../kizoven-app/src/types/clipper.ts) · [Workbench internal](../kizoven-api/static/app.js)
 
 | Operasi | Pemakai di app | Isi pertukaran |
 | --- | --- | --- |
@@ -30,5 +30,5 @@ API menghasilkan skema HTTP di `/openapi.json` saat berjalan. Struktur snapshot 
 
 ## Batas kontrak saat ini
 
-- `CORS_ALLOW_ORIGINS` mengatur origin browser yang diizinkan. Default di [konfigurasi](../kezoven-api/app/config.py) dan `.env.example` keduanya sudah mencakup origin app (`:3011`) dan web (`:3012`); sesuaikan nilainya bila memakai origin lain. [Runbook lokal](RUNBOOK.md#lingkungan-pengembangan)
+- `CORS_ALLOW_ORIGINS` mengatur origin browser yang diizinkan. Default di [konfigurasi](../kizoven-api/app/config.py) dan `.env.example` keduanya sudah mencakup origin app (`:3011`) dan web (`:3012`); sesuaikan nilainya bila memakai origin lain. [Runbook lokal](RUNBOOK.md#lingkungan-pengembangan)
 - `user_id` pada API job adalah parameter pengelompokan atau filter. Kontrak sesi pengguna, isolasi data akun berbasis identitas, ledger kredit, pembayaran, dan upscale eksternal belum terintegrasi. Batas kesiapan untuk rilis publik ada di [QA](EVAL_&_QA_GATES.md).

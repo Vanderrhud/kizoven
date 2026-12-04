@@ -1,16 +1,16 @@
 # billing-and-account Specification
 
 ## Purpose
-Defines the `/billing`, `/billing/success`, `/billing/cancel`, and `/account` workspace routes inside `kezoven-app` per ADR-017.
+Defines the `/billing`, `/billing/success`, `/billing/cancel`, and `/account` workspace routes inside `kizoven-app` per ADR-017.
 
 ## Requirements
 
 ### Requirement: Tabbed Billing Hub in Transparent Early Access Mode
-The `/billing` route SHALL render `Overview` and `Usage` tabs without inventing pricing tiers or dollar amounts, displaying current Early Access studio status in `Overview` and live project activity rows from `kezoven-api` in `Usage`.
+The `/billing` route SHALL render `Overview` and `Usage` tabs without inventing pricing tiers or dollar amounts, displaying current Early Access studio status in `Overview` and live project activity rows from `kizoven-api` in `Usage`.
 
 #### Scenario: Switching between Overview and Usage tabs on Billing
 - **WHEN** a creator opens `/billing` and selects the `Usage` tab
-- **THEN** `/billing` displays recent studio project runs fetched from `kezoven-api` alongside a transparent preview credit note
+- **THEN** `/billing` displays recent studio project runs fetched from `kizoven-api` alongside a transparent preview credit note
 
 ### Requirement: Checkout Return Pages
 The `/billing/success` and `/billing/cancel` routes SHALL render calm confirmation and cancellation states with direct navigation back to `/billing` and `/`.

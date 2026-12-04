@@ -1,7 +1,7 @@
 # auth-pages Specification
 
 ## Purpose
-Defines the isolated authentication routes (`/login`, `/signup`, `/verify-email`, `/auth/callback`) in `kezoven-app` per ADR-017.
+Defines the isolated authentication routes (`/login`, `/signup`, `/verify-email`, `/auth/callback`) in `kizoven-app` per ADR-017.
 
 ## Requirements
 
@@ -16,7 +16,7 @@ The `/login` and `/signup` routes SHALL render inside `(auth)/layout.tsx` withou
 The `/verify-email` route SHALL display the target email address, enforce a 60-second countdown timer on email resend requests, and offer a `Use a different email` action back to `/signup`.
 
 #### Scenario: Waiting and resending on verify-email
-- **WHEN** a user lands on `/verify-email?email=creator%40kezoven.com`
+- **WHEN** a user lands on `/verify-email?email=creator%40kizoven.com`
 - **THEN** the page shows the target email, counts down the 60-second resend timer, and allows returning to `/signup` to change the address
 
 ### Requirement: Safe Auth Callback and Redirect Sanitization

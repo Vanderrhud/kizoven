@@ -117,7 +117,7 @@ Upon completion of Block 6 (`renderer`), the orchestrator SHALL persist summary 
 - **THEN** the repository upserts only `clip_02` in `job_clips` while keeping `clip_01` and `clip_03` untouched
 
 ### Requirement: Cross-Origin Resource Sharing (CORS) for decoupled web frontend
-The FastAPI application SHALL configure `CORSMiddleware` using a configurable `CORS_ALLOW_ORIGINS` setting so allowed frontend origins, such as the `kezoven-app` origin, can call REST endpoints and subscribe to SSE streams cross-origin.
+The FastAPI application SHALL configure `CORSMiddleware` using a configurable `CORS_ALLOW_ORIGINS` setting so allowed frontend origins, such as the `kizoven-app` origin, can call REST endpoints and subscribe to SSE streams cross-origin.
 
 #### Scenario: Handling a browser CORS preflight request from an allowed origin
 - **WHEN** a browser sends an `OPTIONS /api/probe` preflight request with `Origin` matching an entry in `CORS_ALLOW_ORIGINS`

@@ -1,7 +1,7 @@
 # error-guards Specification
 
 ## Purpose
-Defines the `404`, `500`, and `403` error and access guard surfaces in `kezoven-app`.
+Defines the `404`, `500`, and `403` error and access guard surfaces in `kizoven-app`.
 
 ## Requirements
 
@@ -10,4 +10,4 @@ The application SHALL provide a styled `not-found.tsx` (`404`), a client `error.
 
 #### Scenario: Visiting an unknown route or restricted guard page
 - **WHEN** a user navigates to a non-existent path or `/forbidden`
-- **THEN** `kezoven-app` renders a calm branded recovery screen with zero unhandled crashes and direct links back to `/`
+- **THEN** `kizoven-app` renders a calm branded recovery screen with zero unhandled crashes and direct links back to `/`

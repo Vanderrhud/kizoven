@@ -1,12 +1,12 @@
 # image-upscaler Specification
 
 ## Purpose
-Defines the single-page Image Upscaler workbench at `/upscaler` inside `kezoven-app` per ADR-017.
+Defines the single-page Image Upscaler workbench at `/upscaler` inside `kizoven-app` per ADR-017.
 
 ## Requirements
 
 ### Requirement: Image Upload and Pick-from-Assets Input
-The `/upscaler` route SHALL operate as a single-page workbench accepting PNG, JPG, or WebP files via drag-and-drop or file picker, plus a `Pick from Assets` selector that loads poster frames from live `kezoven-api` clips or built-in sample visuals.
+The `/upscaler` route SHALL operate as a single-page workbench accepting PNG, JPG, or WebP files via drag-and-drop or file picker, plus a `Pick from Assets` selector that loads poster frames from live `kizoven-api` clips or built-in sample visuals.
 
 #### Scenario: Loading an image from the Assets picker
 - **WHEN** a creator opens `Pick from Assets` on `/upscaler` and chooses a clip poster or sample image

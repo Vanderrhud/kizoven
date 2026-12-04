@@ -1,7 +1,7 @@
 # app-shell Specification
 
 ## Purpose
-Defines the zero-redundancy `AppShell` workspace navigation, Credit Widget, User Avatar Menu toggles, Global Job Indicator, and Auth route-group chrome isolation for `app.kezoven.com` (`kezoven-app`).
+Defines the zero-redundancy `AppShell` workspace navigation, Credit Widget, User Avatar Menu toggles, Global Job Indicator, and Auth route-group chrome isolation for `app.kizoven.com` (`kizoven-app`).
 
 ## Requirements
 
@@ -20,7 +20,7 @@ On viewports narrower than `1024px`, `AppShell` SHALL collapse the desktop sideb
 - **THEN** the navigation drawer opens with full access to `Home`, `Video Clipper`, `Image Upscaler`, `Assets`, Credit Widget, and Account actions without horizontal page scroll
 
 ### Requirement: Collapsible Desktop Sidebar Flow
-On desktop viewports (`>= 1024px`), `AppShell` SHALL keep the standalone `kezoven` wordmark clear on the left and allow the user to collapse and re-expand the sidebar cleanly without losing access to navigation or Account actions.
+On desktop viewports (`>= 1024px`), `AppShell` SHALL keep the standalone `kizoven` wordmark clear on the left and allow the user to collapse and re-expand the sidebar cleanly without losing access to navigation or Account actions.
 
 #### Scenario: Collapsing and expanding the desktop sidebar
 - **WHEN** a user clicks the sidebar collapse toggle in the sidebar footer on desktop

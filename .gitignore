@@ -1,7 +1,7 @@
 # Repo aplikasi independen
-/kezoven-api/
-/kezoven-app/
-/kezoven-web/
+/kizoven-api/
+/kizoven-app/
+/kizoven-web/
 
 # Direktori runtime lokal
 /.agents/

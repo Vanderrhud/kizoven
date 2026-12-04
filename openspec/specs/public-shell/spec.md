@@ -1,12 +1,12 @@
 # public-shell Specification
 
 ## Purpose
-Defines the persistent `PublicShell` layout (`Navbar` and `Footer`), navigation behavior, Smart Auth CTA state, and mobile responsiveness for `kezoven.com` (`kezoven-web`).
+Defines the persistent `PublicShell` layout (`Navbar` and `Footer`), navigation behavior, Smart Auth CTA state, and mobile responsiveness for `kizoven.com` (`kizoven-web`).
 
 ## Requirements
 
 ### Requirement: Public Navbar with Nested Tools Dropdown (Opsi 1)
-The `PublicShell` navbar SHALL display the `kezoven` wordmark linking to `/`, a `Tools` dropdown linking to `/tools/video-clipper`, `/tools/image-upscaler`, and `/tools`, a `Pricing` link to `/pricing`, a `ThemeToggle`, and a Smart Auth CTA area.
+The `PublicShell` navbar SHALL display the `kizoven` wordmark linking to `/`, a `Tools` dropdown linking to `/tools/video-clipper`, `/tools/image-upscaler`, and `/tools`, a `Pricing` link to `/pricing`, a `ThemeToggle`, and a Smart Auth CTA area.
 
 #### Scenario: Opening the Tools dropdown on desktop
 - **WHEN** a visitor opens the `Tools` menu in the navbar
@@ -17,9 +17,9 @@ The navbar SHALL inspect the cross-subdomain session state adapter and adapt its
 
 #### Scenario: Visitor is logged out vs logged in
 - **WHEN** no active session is detected by the auth state adapter
-- **THEN** the navbar displays `Sign in` and `Get Started` links targeting `app.kezoven.com` (`/login` and `/signup`)
+- **THEN** the navbar displays `Sign in` and `Get Started` links targeting `app.kizoven.com` (`/login` and `/signup`)
 - **WHEN** an active session is detected by the auth state adapter
-- **THEN** the navbar displays a single `Open App` button targeting `app.kezoven.com`
+- **THEN** the navbar displays a single `Open App` button targeting `app.kizoven.com`
 
 ### Requirement: Mobile Responsive Drawer Without Overflow
 On viewports narrower than `768px`, the `PublicShell` navbar SHALL collapse navigation links and CTAs into an accessible mobile drawer menu with zero horizontal overflow at `375px` width.

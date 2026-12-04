@@ -1,7 +1,7 @@
 # video-clipper Specification
 
 ## Purpose
-Defines the `/clipper` creation workbench and `/clipper/[projectId]` 3-phase project workspace wired to `kezoven-api` inside `kezoven-app`.
+Defines the `/clipper` creation workbench and `/clipper/[projectId]` 3-phase project workspace wired to `kizoven-api` inside `kizoven-app`.
 
 ## Requirements
 
@@ -10,7 +10,7 @@ The `/clipper` route SHALL accept optional `?url=...` handoff prefill, display a
 
 #### Scenario: Creating a project from a handed-off URL
 - **WHEN** a creator lands on `/clipper?url=https%3A%2F%2Fyoutube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ` and clicks `Generate Clips`
-- **THEN** `/clipper` prefills and probes the URL, creates and enqueues the job via `kezoven-api`, and navigates to `/clipper/[jobId]`
+- **THEN** `/clipper` prefills and probes the URL, creates and enqueues the job via `kizoven-api`, and navigates to `/clipper/[jobId]`
 
 ### Requirement: Animated 3-Phase Project Progress and Clip Shortlist
 On `/clipper/[projectId]`, active jobs (`created`, `queued`, `running`, `in_progress`, `awaiting_selection`) SHALL subscribe to SSE job updates (`GET /api/jobs/{id}/events`) with polling fallback, render creator-friendly studio progress stages alongside `Cancel`, and display a highlight selection step when paused in `awaiting_selection`.
