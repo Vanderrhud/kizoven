@@ -13,7 +13,7 @@
   - `ADR-007` — Blueprint UI/UX SaaS (`auto-clipper-web` Next.js)
   - `ADR-014` — Kontrak API Poles Klip & Kesiapan SaaS di `auto-clipper` Engine
 
-  Kedua ADR dapat dibuka dari `docs/construction/adr/archive/` pada revisi API di [indeks riwayat](../../../kizoven-archive/docs/REPOSITORIES-before-mapping.md#riwayat-sebelum-konsolidasi).
+  Kedua ADR itu adalah sumber historis dari arsip repo anak pra-konsolidasi. Arsip tersebut tidak tersedia di checkout monorepo ini; lihat [ringkasan status keputusan](../DECISIONS.md#riwayat-keputusan-dan-status-rencana) untuk konteks yang dipertahankan.
 
 ---
 

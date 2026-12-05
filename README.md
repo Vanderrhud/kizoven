@@ -1,6 +1,6 @@
-# Kizoven Desk
+# Kizoven
 
-Kizoven Desk adalah monorepo tunggal di `/root/kizoven` (`Vanderrhud/kizoven`). Semua spesifikasi dan perubahan OpenSpec dikelola dari root ini, sementara `kizoven-api/`, `kizoven-app/`, dan `kizoven-web/` berada langsung di bawahnya dalam satu riwayat Git dengan kode, dependensi, build, dan tes masing-masing.
+Repositori Kizoven (`Vanderrhud/kizoven`) adalah monorepo yang memuat dokumentasi proyek, spesifikasi OpenSpec, serta aplikasi `kizoven-api/`, `kizoven-app/`, dan `kizoven-web/` dalam satu riwayat Git. OpenSpec dikelola di root repositori; kode, dependensi, build, dan tes aplikasi tetap berada di folder masing-masing.
 
 - [Inbox](INBOX.md)
 - [Memori kerja](docs/MEMORY.md)

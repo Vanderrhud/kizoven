@@ -4,9 +4,9 @@ Repositori ini adalah frontend aplikasi terautentikasi **`app.kizoven.com`** (`n
 
 ## Rujukan Utama
 
-- Buka `docs/DECISIONS.md` di Kizoven Desk untuk ADR-017 tentang rute studio dan ADR-018 tentang desain bersama. ADR-016 mencatat rencana platform dan domain yang ditunda.
+- Buka `docs/DECISIONS.md` di root monorepo Kizoven untuk ADR-017 tentang rute studio dan ADR-018 tentang desain bersama. ADR-016 mencatat rencana platform dan domain yang ditunda.
 - Kontrak API Backend Live: `http://127.0.0.1:8000/openapi.json` (`kizoven-api`)
-- Buat, validasi, dan arsipkan seluruh perubahan OpenSpec dari Kizoven Desk. Kerjakan kode dan tes studio di repo ini.
+- Buat, validasi, dan arsipkan seluruh perubahan OpenSpec di `openspec/` pada root monorepo. Kerjakan kode dan tes studio di repo ini.
 
 ## Frontend Arsenal Guidance (Wajib Dimaksimalkan)
 

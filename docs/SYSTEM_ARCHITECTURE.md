@@ -10,7 +10,7 @@ Dokumen ini memetakan implementasi dari kode lokal. Domain produk di bawah ini a
 | [`kizoven-app`](../kizoven-app/AGENTS.md) | Studio Next.js. Editor Video Clipper, daftar aset, Image Upscaler, serta halaman akun dan billing. Metadata studio memakai `noindex`. | `app.kizoven.com` | `3011` |
 | [`kizoven-api`](../kizoven-api/AGENTS.md) | FastAPI, antrean dan pipeline video, progres, serta artefak. Workbench internal ada di `static/`. | `api.kizoven.com` | `8000` |
 
-Kizoven berada dalam satu monorepo (`/root/kizoven` → `Vanderrhud/kizoven`, branch `main`). Ketiga folder aplikasi (`kizoven-api/`, `kizoven-app/`, dan `kizoven-web/`) berada langsung di bawah root dengan dependensi, build, test, dan deployment terpisah. Semua perubahan yang membutuhkan spesifikasi dimulai di [OpenSpec induk](../openspec/specs/).
+Kizoven berada dalam satu monorepo (`Vanderrhud/kizoven`, branch `main`). Ketiga folder aplikasi (`kizoven-api/`, `kizoven-app/`, dan `kizoven-web/`) berada langsung di bawah root dengan dependensi, build, test, dan deployment terpisah. Semua perubahan yang membutuhkan spesifikasi dimulai di [OpenSpec induk](../openspec/specs/).
 
 ## Alur yang sudah ada di kode
 
@@ -25,7 +25,7 @@ Kizoven berada dalam satu monorepo (`/root/kizoven` → `Vanderrhud/kizoven`, br
 
 - PostgreSQL menyimpan job, status tiap blok, antrean, dan klip melalui `jobs`, `job_blocks`, `job_queue`, dan `job_clips`. [Implementasi penyimpanan](../kizoven-api/app/storage/db.py)
 - Orkestrator menjalankan ingestor, transcriber, curator, clip fetcher, reframer, dan renderer. Mode review dapat berhenti untuk pemilihan klip sebelum melanjutkan render. API mengirim pembaruan job melalui SSE. [Orkestrator](../kizoven-api/app/orchestrator/runner.py) · [Kontrak](API_CONTRACTS.md)
-- Penyimpanan mendukung filesystem lokal dan Cloudflare R2. Compute mendukung proses lokal dan E2B. Pipeline yang menggunakan provider transkripsi atau kurasi memerlukan konfigurasi providernya. [Konfigurasi API](../kizoven-api/app/config.py) · [Panduan menjalankan](RUNBOOK.md)
+- PostgreSQL adalah mesin basis data yang dipakai implementasi saat ini; penyedia/layanan hosting database produksi dan platform hosting backend belum diputuskan. Dukungan filesystem lokal dan Cloudflare R2 pada adapter objek adalah pilihan storage, bukan keputusan hosting backend/database. Compute mendukung proses lokal dan E2B. Pipeline yang menggunakan provider transkripsi atau kurasi memerlukan konfigurasi providernya. [Keputusan hosting](DECISIONS.md#platform-hosting-belum-diputuskan) · [Konfigurasi API](../kizoven-api/app/config.py) · [Panduan menjalankan](RUNBOOK.md)
 
 ## Integrasi yang masih direncanakan
 

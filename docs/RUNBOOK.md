@@ -34,4 +34,4 @@ Gunakan database uji khusus `autoclipper_test` untuk suite API dengan PostgreSQL
 3. Jalankan pemeriksaan health dan alur pengguna yang terdampak. Untuk Video Clipper, cek perpindahan web ke studio, job, progres, dan akses hasil.
 4. Bila gagal, rilis ulang revisi dan konfigurasi terakhir yang diketahui kompatibel. Jika rilis mengubah data, konfirmasi prosedur pemulihan database untuk perubahan tersebut sebelum mengembalikan versi aplikasi. Ulangi QA setelah pemulihan.
 
-Konfigurasi host, DNS, dan rollback produksi belum diverifikasi dalam pemetaan ini. [Riwayat rencana rilis](DECISIONS.md#riwayat-keputusan) · [Catatan operasi API sebelumnya](../../kizoven-archive/docs/reference/kizoven-api/operations/RUNBOOK.md)
+[Catatan operasi API pra-konsolidasi] dahulu disimpan di arsip repo anak. Arsip tersebut tidak tersedia pada checkout monorepo ini; gunakan panduan lokal di atas dan verifikasi konfigurasi host, DNS, serta prosedur rollback di lingkungan sasaran sebelum operasi produksi.

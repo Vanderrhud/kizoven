@@ -6,13 +6,13 @@ Dokumen ini berisi aturan kerja, batasan sistem, dan verifikasi untuk repositori
 
 ## 1. Rujukan
 
-Peta sistem, kontrak API, dan prosedur operasional tercantum di `docs/SYSTEM_ARCHITECTURE.md`, `docs/API_CONTRACTS.md`, dan `docs/RUNBOOK.md` di Kizoven Desk. Buat, validasi, dan arsipkan seluruh perubahan OpenSpec dari Desk. Kerjakan kode dan tes API di repo ini.
+Peta sistem, kontrak API, dan prosedur operasional tercantum di `docs/SYSTEM_ARCHITECTURE.md`, `docs/API_CONTRACTS.md`, dan `docs/RUNBOOK.md` di root monorepo Kizoven. Buat, validasi, dan arsipkan seluruh perubahan OpenSpec di `openspec/` pada root monorepo. Kerjakan kode dan tes API di repo ini.
 
 ---
 
 ## 2. Prinsip Kerja Agent
 
-1. **Proporsional terhadap Skala Perubahan**. Kerjakan dan verifikasi langsung perbaikan bug lokal atau typo. Ikuti panduan Kizoven Desk bila perubahan arsitektur, skema, kontrak API, atau fitur perlu spesifikasi.
+1. **Proporsional terhadap Skala Perubahan**. Kerjakan dan verifikasi langsung perbaikan bug lokal atau typo. Ikuti panduan `AGENTS.md` dan OpenSpec di root monorepo bila perubahan arsitektur, skema, kontrak API, atau fitur perlu spesifikasi.
 2. **Kunci *Apa* & *Batasannya*, Bebaskan *Bagaimana*-nya**: Jangan mengunci implementasi secara kaku bila ada solusi teknis yang lebih bersih dan tetap memenuhi kontrak.
 3. **Kedaulatan Keputusan Produk & Bisnis**: Parameter bisnis (harga, kredit, kuota, pemilihan vendor permanen) lahir dari diskusi manusia—dilarang menyelundupkan asumsi bisnis atau fallback vendor legacy yang tidak disepakati.
 4. **Batasan Nyata Produk & Infrastruktur (Wajib Dijaga)**:
@@ -34,4 +34,4 @@ Peta sistem, kontrak API, dan prosedur operasional tercantum di `docs/SYSTEM_ARC
 ## 4. Protokol Anti-Basi (*Anti-Drift*)
 
 1. **Pointer Over Copy**: Detail mikro tetap di *Source of Truth* kode (`app/storage/db.py`, `app/contracts/schemas.py`, `app/config.py`, `app/api/routes.py`, `/openapi.json`)—jangan diduplikasi manual di Markdown.
-2. **Code Wins, Doc Must Catch Up**: Selalu verifikasi kode sumber sebelum mengedit. Perbarui dokumen Kizoven Desk yang terdampak bila perubahan memengaruhi alur data, kontrak, atau cara pengoperasian API yang didokumentasikan.
+2. **Code Wins, Doc Must Catch Up**: Selalu verifikasi kode sumber sebelum mengedit. Perbarui dokumentasi root monorepo yang terdampak bila perubahan memengaruhi alur data, kontrak, atau cara pengoperasian API yang didokumentasikan.

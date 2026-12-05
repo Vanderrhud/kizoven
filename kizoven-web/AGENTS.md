@@ -4,8 +4,8 @@ Repositori ini adalah situs marketing & SEO publik **`kizoven.com`** (`index` pe
 
 ## Rujukan Utama
 
-- Buka `docs/DECISIONS.md` di Kizoven Desk untuk ADR-017 tentang rute publik dan ADR-018 tentang desain bersama. ADR-016 mencatat rencana platform dan domain yang ditunda.
-- Buat, validasi, dan arsipkan seluruh perubahan OpenSpec dari Kizoven Desk. Kerjakan kode dan tes situs publik di repo ini.
+- Buka `docs/DECISIONS.md` di root monorepo Kizoven untuk ADR-017 tentang rute publik dan ADR-018 tentang desain bersama. ADR-016 mencatat rencana platform dan domain yang ditunda.
+- Buat, validasi, dan arsipkan seluruh perubahan OpenSpec di `openspec/` pada root monorepo. Kerjakan kode dan tes situs publik di repo ini.
 
 ## Frontend Arsenal Guidance (Wajib Dimaksimalkan)
 

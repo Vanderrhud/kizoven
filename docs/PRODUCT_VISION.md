@@ -27,4 +27,4 @@ Saat menilai ide alat atau fitur, tanyakan apakah ia membantu kreator membuat at
 
 Perluas cakupan secara bertahap: matangkan prioritas yang sedang dikerjakan sebelum menambah tool baru. Ukur nilai sesuai pekerjaan yang dibantu oleh masing-masing tool; keberhasilan satu tool pertama tidak menjadi satu-satunya ukuran nilai seluruh workspace.
 
-Landasan identitas payung dan arah multi-tool ini tercatat di [ADR-016](../../kizoven-archive/docs/adr/ADR-016-kizoven-platform-vision-domain-and-repo-architecture.md). Cetak biru fokus V1 tercatat di [ADR-017](../../kizoven-archive/docs/adr/ADR-017-kizoven-pages-routes-and-workspace-ia.md).
+Landasan identitas payung dan arah multi-tool ini tercatat secara historis di ADR-016; blueprint fokus V1 tercatat di ADR-017. Berkas ADR tersebut berasal dari arsip pra-konsolidasi yang tidak tersedia pada checkout monorepo ini; ringkasan statusnya ada di [keputusan proyek](DECISIONS.md#riwayat-keputusan-dan-status-rencana).

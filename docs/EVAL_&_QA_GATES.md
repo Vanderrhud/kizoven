@@ -6,7 +6,7 @@ Pemetaan ini memisahkan bukti yang sudah diperoleh dari pemeriksaan yang masih p
 
 | Pemeriksaan | Hasil |
 | --- | --- |
-| OpenSpec induk | 22 spesifikasi telah lulus `openspec validate --all --strict`. |
+| OpenSpec induk | Validasi lokal pada 2026-12-05: 21 spesifikasi lulus; `job-orchestrator` menghasilkan warning requirement panjang (>500 karakter), sehingga `openspec validate --all --strict` mengembalikan 1 kegagalan validasi. Spesifikasi tersebut valid saat diperiksa tersendiri, dengan warning yang sama. |
 | Suite API penuh (`kizoven-api`) | `.venv/bin/pytest -q` lulus `93 passed` dengan PostgreSQL uji aktif. |
 | Quality gates `kizoven-app` dan `kizoven-web` | `npm run check` (`typecheck`, `lint`, `format:check`, `spell:check`, `copy:check`, `prose:check`) lulus dengan `0` error di kedua repo (`1` warning lint non-blocking di `VideoUrlHandoffForm.tsx`). |
 | Layanan lokal aktif | `postgresql`, `kizoven-api` (`:8000`), `kizoven-app` (`:3011`), dan `kizoven-web` (`:3012`) aktif dan merespons normal. |
@@ -24,7 +24,7 @@ Pemetaan ini memisahkan bukti yang sudah diperoleh dari pemeriksaan yang masih p
 
 ## Pemeriksaan repo
 
-- **Desk** — `openspec validate --all --strict` dari root.
+- **OpenSpec** — `openspec validate --all --strict` dari root repositori Kizoven.
 - **API** — `.venv/bin/pytest -q` dari `kizoven-api` dengan PostgreSQL uji. Untuk dasar yang bisa diulang tanpa PostgreSQL, jalankan `.venv/bin/pytest -q tests/test_contracts.py tests/test_storage_adapter.py`.
 - **App dan web** — `npm run check` dan `npm run build` dari repo yang terdampak. Periksa alur UI di desktop dan lebar `375px` jika perilaku tampilan berubah.
 
