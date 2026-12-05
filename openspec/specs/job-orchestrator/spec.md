@@ -133,9 +133,11 @@ When a block, job, or single-clip re-render fails, the orchestrator SHALL derive
 ### Requirement: Source-level duplicate submission guard
 `POST /api/jobs` SHALL NOT create a second job when another job with the same normalized `source_uri` is still active (`created` within the last 10 minutes, `queued`, `running`, or `awaiting_selection`), regardless of whether `user_id` is provided. It SHALL instead return the existing job with HTTP `200` and `deduplicated: true`.
 
+**Implementation gap (verified):** The current backend does not meet this requirement. `routes.py` first applies a same-user `409` guard; `db.py` limits it to `queued`, `running`, or `awaiting_selection` jobs, plus `created` jobs within 15 seconds. If that guard does not match, the route's lookup uses a 600-second window for `created` jobs, but only within the same `user_id` (or the anonymous `user_id IS NULL` scope). Consequently, a same-user `created` duplicate within 15 seconds gets `409` rather than the required `200`; from after 15 seconds through 600 seconds it can get `200` with `deduplicated: true`; another user's matching job is not returned by the lookup and can result in a new `201`. These are implemented intervals and scoping, not replacements for the normative 10-minute, cross-user, HTTP 200 requirement above. See [route](../../kizoven-api/app/api/routes.py#L262-L279) and [repository](../../kizoven-api/app/storage/db.py#L433-L508).
+
 #### Scenario: Repeated submission of the same URL
-- **WHEN** a client submits the same `source_uri` twice within the active window
-- **THEN** the second request returns the first job's snapshot with `deduplicated: true` and no new job row is created
+- **WHEN** a client submits a normalized `source_uri` matching a job in `queued`, `running`, or `awaiting_selection` state, or a `created` job from within the last 10 minutes, regardless of `user_id`
+- **THEN** the second request returns the matching job's snapshot with HTTP `200` and `deduplicated: true`, without creating a job row
 
 #### Scenario: Same URL after the previous job reached a terminal state
 - **WHEN** the previous job for that `source_uri` is `completed`, `failed`, or `cancelled`

@@ -16,7 +16,7 @@ Tabel ini mencatat kontrak yang ditemukan di kode. **Penyedia** membuka rute ata
 | Operasi | Pemakai di app | Isi pertukaran |
 | --- | --- | --- |
 | `POST /api/probe` | Form Clipper | URL sumber dan opsi durasi klip. API mengembalikan metadata dan pilihan rentang klip atau detail kegagalan. |
-| `POST /api/jobs` | Form Clipper | Jenis dan URI sumber serta konfigurasi klip. Job baru mengembalikan `201` dan `job_id`. Job aktif yang ditemukan oleh deduplikasi dapat dikembalikan dengan `200` dan `deduplicated`. |
+| `POST /api/jobs` | Form Clipper | Jenis dan URI sumber serta konfigurasi klip. Job baru mengembalikan `201` dan `job_id`. Dengan `user_id`, duplikat sumber untuk pengguna yang sama ditolak dengan `409` bila job berstatus `queued`, `running`, atau `awaiting_selection`, atau masih `created` dalam 15 detik terakhir. Di luar kondisi `409` itu, lookup dapat mengembalikan job aktif yang cocok dengan `200` dan `deduplicated`: cakupannya hanya `user_id` yang sama (atau anonim bila tidak disertakan), dan job berstatus `created` hanya dicari jika dibuat dalam 600 detik terakhir; status `queued`, `running`, dan `awaiting_selection` tidak dibatasi umur. |
 | `POST /api/jobs/{job_id}/upload-url` dan `PUT /api/jobs/{job_id}/upload-local` | Upload file | API memberi URL unggahan sementara untuk R2. Mode lokal menerima file biner melalui API. App baru mengantrekan job setelah unggahan berhasil. |
 | `POST /api/jobs/{job_id}/enqueue` | Form dan halaman proyek | App mengirim aksi, biasanya `run_all`. API menerima dengan `202` dan memberi snapshot job. |
 | `GET /api/jobs` dan `GET /api/jobs/{job_id}` | Aset, Usage, dan halaman proyek | Daftar job atau snapshot satu job beserta status, blok, dan informasi hasil. |
