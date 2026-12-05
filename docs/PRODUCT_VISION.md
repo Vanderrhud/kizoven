@@ -1,20 +1,30 @@
 # Visi produk Kizoven
 
-Kizoven membantu kreator mengubah materi yang sudah mereka punya menjadi klip pendek dan visual yang siap dipublikasikan, dalam satu ruang kerja. Fokus awalnya adalah kreator solo yang menangani sendiri proses dari memilih bahan sampai mengunduh hasil akhir.
+Kizoven adalah **Creator / Content Workspace**: ruang kerja terpadu bagi kreator untuk membuat dan mengolah konten—gambar, video, audio, dan format lain—dengan alat-alat yang saling terhubung.
 
-## Pekerjaan yang ingin kita ringankan
+Identitas Kizoven adalah ruang kerja kreator, bukan salah satu tool di dalamnya. Tiap tool membantu menyelesaikan bagian dari pekerjaan kreator; bersama-sama, alat dan asetnya mendukung alur produksi konten yang lebih utuh.
 
-Seorang kreator membawa rekaman panjang ke Kizoven. Ia ingin menemukan momen yang layak dipotong, meninjau klip vertikal dengan caption, melakukan koreksi ringan bila perlu, lalu mengunduh klip. Saat membutuhkan visual pendukung, ia bisa mempertajam gambar atau memakai poster dari klip sebagai bahan awal. Hasil yang sudah dibuat mudah ditemukan kembali saat dibutuhkan.
+## Siapa yang dilayani
 
-## Fokus V1
+Arah jangka panjang Kizoven mencakup kreator yang memproduksi dan mengolah konten. Fokus awalnya adalah **kreator solo**. Fokus ini menentukan urutan peluncuran dan prioritas, bukan membatasi identitas Kizoven pada satu tool atau satu jenis media.
 
-- **Video Clipper** menjadi pintu masuk utama. Nilainya terlihat ketika kreator bisa memilih klip yang ingin ia pakai dan menyelesaikannya dari satu rekaman sumber.
-- **Image Upscaler** melengkapi alur itu untuk gambar seperti thumbnail dan poster. Contoh penggunaan bersama yang sudah ada adalah membuka poster klip di Upscaler dari daftar aset.
+## Pengalaman yang ingin diwujudkan
 
-Arah jangka panjangnya adalah ruang kerja dengan satu akun, satu pustaka aset lintas tool, dan kredit bersama. Ketiganya menopang alur kreator saat berpindah tool. Status integrasi saat ini dicatat di [arsitektur sistem](SYSTEM_ARCHITECTURE.md#integrasi-yang-masih-direncanakan).
+Kreator dapat memilih alat sesuai kebutuhan, mengolah bahan menjadi hasil yang siap digunakan, lalu membawa atau menggunakan kembali hasil tersebut dalam pekerjaan berikutnya. Kizoven bertujuan menyatukan pengalaman itu dalam satu workspace, alih-alih menjadi kumpulan tool yang tidak berhubungan.
+
+Satu akun, pustaka aset lintas-tool, dan kredit bersama merupakan arah jangka panjang untuk mendukung pengalaman tersebut. Status integrasi saat ini dicatat di [arsitektur sistem](SYSTEM_ARCHITECTURE.md#integrasi-yang-masih-direncanakan); visi ini tidak berarti kemampuan-kemampuan itu sudah terintegrasi penuh.
+
+## Fokus V1 — wedge pertama, bukan identitas payung
+
+- **Video Clipper** adalah pintu masuk utama dan tool pertama yang dimatangkan. Tool ini membantu kreator memilih momen dari rekaman panjang, meninjau serta memoles klip, lalu mengunduh hasilnya.
+- **Image Upscaler** melengkapi V1 untuk kebutuhan gambar seperti thumbnail dan poster. Contoh alur lintas-tool yang sudah ada adalah membuka poster klip di Upscaler dari daftar aset.
+- V1 menguji pengalaman multi-tool dengan cakupan yang terbatas. Fokus pada dua tool ini adalah strategi peluncuran, bukan definisi batas akhir produk.
+- Kesiapan dan batas aktual tiap tool mengikuti kode serta [peta sistem](SYSTEM_ARCHITECTURE.md); tool atau integrasi yang tercantum sebagai arah tidak boleh dianggap sudah tersedia.
 
 ## Cara memakai visi ini
 
-Saat menilai ide baru, tanyakan apakah ide itu membantu kreator menyelesaikan pekerjaan, memperbaiki hasil yang akan dipakai, atau menggunakan kembali aset untuk publikasi berikutnya. Sinyal awal yang ingin dilihat adalah kreator mencapai unduhan pertama dan kembali membawa sumber baru atau memakai hasil sebelumnya.
+Saat menilai ide alat atau fitur, tanyakan apakah ia membantu kreator membuat atau mengolah konten, apakah ia cocok dengan pekerjaan kreator yang dilayani Kizoven, dan apakah ia dapat menjadi bagian dari pengalaman workspace yang terpadu. Jangan menerima tool hanya karena menggunakan AI atau menambah jumlah fitur.
 
-Landasan visi ini tercatat di [arah platform](../../kizoven-archive/docs/adr/ADR-016-kizoven-platform-vision-domain-and-repo-architecture.md) dan [fokus dua tool V1](../../kizoven-archive/docs/adr/ADR-017-kizoven-pages-routes-and-workspace-ia.md).
+Perluas cakupan secara bertahap: matangkan prioritas yang sedang dikerjakan sebelum menambah tool baru. Ukur nilai sesuai pekerjaan yang dibantu oleh masing-masing tool; keberhasilan satu tool pertama tidak menjadi satu-satunya ukuran nilai seluruh workspace.
+
+Landasan identitas payung dan arah multi-tool ini tercatat di [ADR-016](../../kizoven-archive/docs/adr/ADR-016-kizoven-platform-vision-domain-and-repo-architecture.md). Cetak biru fokus V1 tercatat di [ADR-017](../../kizoven-archive/docs/adr/ADR-017-kizoven-pages-routes-and-workspace-ia.md).
