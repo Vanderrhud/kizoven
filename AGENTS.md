@@ -31,14 +31,5 @@ AWS Agent Toolkit instructions, if preserved, belong in `docs/agent-guides/AWS_A
 - Never read or disclose .env secrets, authentication files or production credentials unless a narrowly scoped, authorized task requires them.
 - No recursive planning or delegation loops. Ask for a decision only when required.
 
-## Hermes Kanban workers only
-The rules in this section apply only to workers running a Hermes Kanban task. Codex, Claude Code, and all other coding tools must ignore this entire section unless explicitly operating as such a worker.
-
-- Respect the assigned task and pinned workspace; inspect task context and prior attempts.
-- For modifications made by kizoven-builder or kizoven-librarian, run appropriate local checks, then call kanban_request_review with reviewer="kizoven-verifier". Include change evidence and tests in the handoff. Do not bypass review using kanban_complete.
-- kizoven-verifier independently checks the candidate. On PASS, call kanban_complete with evidence. On a fixable FAIL, call kanban_request_changes with specific findings; do not create a separate review card. On an external blocker or after two failed review cycles, stop and escalate rather than loop indefinitely.
-- For read-only discovery or audit tasks, provide evidence and call kanban_complete without forcing review.
-- Use kanban_block only for genuine blockers, not ordinary reviewer feedback.
-- kizoven-architect designs substantial changes when needed, but is not required for every small fix.
-- kizoven-librarian maintains Current State, approved Decisions and Planned State separately. Documentation updates follow verified change evidence; never treat finished code work as automatically documented.
-- The automatic creation of follow-up Librarian cards is not yet implemented. Do not claim an automatic trigger exists.
+## Independence from agent-specific tools
+This repository defines Kizoven engineering rules, not the operating procedure of any particular agent. Hermes Kanban, Codex, Claude Code, and other coding tools may implement these rules using their own execution and review mechanisms. No agent is required to join or install another agent's team configuration to work on Kizoven.
