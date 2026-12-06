@@ -71,6 +71,7 @@ def _create_sample_mp3(path: Path) -> Path:
 
 def _make_app(tmp_path: Path):
     settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
         jobs_dir=tmp_path / "jobs",
         database_url=TEST_POSTGRES_URL,
@@ -230,6 +231,7 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
 def test_r2_zero_disk_mode_ram_json_and_307_redirect(tmp_path: Path) -> None:
     fake_s3 = FakeS3Client()
     settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
         jobs_dir=tmp_path / "jobs",
         database_url=TEST_POSTGRES_URL,

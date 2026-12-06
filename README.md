@@ -28,6 +28,8 @@ Install dependencies from each component's directory.
 **API (`kizoven-api/`):**
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
@@ -72,7 +74,7 @@ Refer to the component configuration files for additional settings. Never commit
 
 ### 4. Run
 
-Ensure PostgreSQL is available and the configured database exists. Run each component from its respective directory.
+Ensure PostgreSQL is available and the configured database exists. Run each component from its respective directory. For `kizoven-api/`, run Python commands with the virtual environment active (or via `.venv/bin/python`).
 
 | Component | Command | Default port |
 | --- | --- | --- |
@@ -83,6 +85,8 @@ Ensure PostgreSQL is available and the configured database exists. Run each comp
 ## Testing
 
 **Backend tests (`kizoven-api/`):**
+
+Run inside the active virtual environment (or via `.venv/bin/python`):
 
 ```bash
 python -m pytest
