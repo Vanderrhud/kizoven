@@ -1,0 +1,31 @@
+.shell {
+  position: relative;
+  isolation: isolate;
+  min-height: 100svh;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  color: #f1f5f9;
+  background: #030712;
+  overflow: hidden;
+  color-scheme: dark;
+}
+.shell h1 { font-family: inherit; font-size: clamp(2rem, 5.5vw, 4.6rem); line-height: 1.05; font-weight: 600; letter-spacing: -.055em; margin: 0; }
+.visual, .visual canvas, .fallback { position: absolute; inset: 0; width: 100%; height: 100%; }
+.visual { z-index: -1; pointer-events: none; }
+.fallback { background: radial-gradient(ellipse at center, #030712 0 23%, #38bdf8 24%, #1e293b 25% 29%, #0f172a 30%, #030712 65%); }
+.header { display: flex; align-items: center; justify-content: space-between; padding: clamp(1rem, 4vw, 3rem); gap: 1rem; }
+.brand { display: flex; align-items: center; gap: .65rem; font-size: 1.4rem; font-weight: 600; }
+.mark { display: inline-block; width: 1.4rem; height: 1.4rem; border: 3px solid #38bdf8; border-radius: 50%; }
+.hero { align-self: center; justify-self: center; text-align: center; padding: 2rem 1rem; display: grid; justify-items: center; gap: 1rem; text-shadow: 0 2px 18px #030712; }
+.hero p, .panel p { max-width: 38rem; }
+.eyebrow { font-size: .72rem; letter-spacing: .2em; text-transform: uppercase; color: #bae6fd; }
+.glass, .cta { display: inline-flex; align-items: center; justify-content: center; gap: .6rem; border: 1px solid #38bdf866; border-radius: 999px; background: #0f172acc; backdrop-filter: blur(16px); color: #f1f5f9; padding: .8rem 1.4rem; font-size: .95rem; text-decoration: none; cursor: pointer; }
+.cta { background: #38bdf8; color: #030712; font-weight: 600; }
+.cta:disabled { opacity: .7; cursor: wait; }
+.shell :is(button,a):focus-visible { outline: 2px solid #f1f5f9; outline-offset: 5px; }
+.stations { display: flex; justify-content: center; flex-wrap: wrap; gap: .75rem; }
+.dot { width: .6rem; height: .6rem; background: #38bdf8; border-radius: 50%; box-shadow: 0 0 10px #38bdf8; }
+.panel { align-self: center; justify-self: end; width: min(90%, 28rem); margin: 2rem 5vw; padding: 2rem; display: grid; gap: 1rem; border-radius: 2rem; border: 1px solid #38bdf866; background: #0f172ad9; backdrop-filter: blur(20px); }
+.panel h1 { font-size: clamp(1.8rem, 4vw, 3rem); }
+.footer { text-align: center; padding: 1rem; font-size: .75rem; color: #cbd5e1; background: #03071280; }
+@media (max-width: 640px) { .panel { align-self: end; justify-self: center; margin: 1rem; } .header .glass { font-size: .8rem; padding: .6rem .8rem; } }
