@@ -1,15 +1,15 @@
 ## Context
 
-See the product and architecture documents. This is a reversible experiment, not a production redesign.
+The experimental branch now redesigns the actual public homepage while preserving the existing public shell, tool routes, and workspace handoff.
 
 ## Goals / Non-Goals
 
-Validate the centered portal, Midnight Blue, Fluid Glass, and event-driven flow. Do not replace existing routes or adopt permanent dependencies without validation.
+Apply the approved spatial visual direction to product discovery. Preserve existing translations and real tool destinations. Do not change the workspace or backend.
 
 ## Decisions
 
-Use a procedural WebGL 2 shader for the first proof of concept, with React DOM controls and a CSS fallback. This temporary approach avoids changing the dependency lockfile before package installation can be verified. The hub and station scenes are placeholders; the intended Three.js pipeline, production models, and camera movement remain future work.
+Use a centered architectural portal, Midnight Blue, Space Grotesk, Fluid Glass, interactive station selection, and a side panel on the real homepage. The initial homepage environment uses layered CSS perspective and Motion; it is not a fully modeled real-time 3D world. The earlier WebGL route remains isolated. Three.js integration and production-quality 3D assets are pending dependency validation.
 
 ## Risks / Trade-offs
 
-Shader performance and browser compatibility need real-device testing. The fallback preserves navigation but not the 3D effect.
+The visual environment and camera motion remain incomplete relative to the approved spatial design. Validate actual browser rendering, responsive layout, and workspace URLs before considering release.
