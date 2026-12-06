@@ -48,4 +48,11 @@
 - Rationale: Maintain flexibility in operational costs and provider selection.
 - Considered alternatives: AWS for compute and storage; self-hosted LLMs for language model inference.
 
+### D-008 — Adopt OpenSpec for Change-Driven Workflows
+
+- Date: 2026-12-06
+- Decision: Use OpenSpec (`openspec/`) alongside Project Blueprint (`D-001`) for structured, change-driven planning and behavioral specs, starting clean from scratch in English with workspace-scoped skills (`.agents/skills/`).
+- Rationale: Keep `docs/` minimal for macro product context, architecture, and decisions while using OpenSpec for per-change proposals, deltas, tasks, and verification across compatible workspace agents (such as Antigravity and Codex).
+- Boundaries: Do not duplicate macro context or architectural decisions inside `openspec/`; reference `docs/` from `openspec/config.yaml`.
+
 ## Inactive

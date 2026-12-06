@@ -35,6 +35,7 @@ Before declaring a task complete, check this table and report which documents we
 | Changed project setup or execution | `README.md` |
 | Changed the documentation system | `GUIDE.md` and relevant documentation triggers in `AGENTS.md` |
 | Discovered unrelated ideas or findings | One line in `INBOX.md` |
+| Planned, modified, or archived a feature change | `openspec/changes/` and `openspec/specs/` via OpenSpec CLI |
 | Fixed bugs or refactored code without changing documented behavior or architecture | None |
 
 ## Work Safety

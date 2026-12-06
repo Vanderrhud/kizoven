@@ -35,8 +35,9 @@ Research documents require an expiration date. Inbox entries are reviewed whenev
 | `docs/static/DECISIONS.md` | Static | Why was a decision made, and when did it change? |
 | `docs/temporary/INBOX.md` | Temporary | What ideas or findings have not been addressed? |
 | `docs/temporary/research/` | Temporary | What supporting research is currently in use? |
+| `openspec/` | Living / Change-driven | What changes are planned, and what behavioral specs govern implemented capabilities? |
 
-Schemas, routes, technology stacks, API contracts, and QA intentionally have no dedicated documents. They can be derived from the code, dependency files, or tests. Duplicating them creates unnecessary maintenance.
+Schemas, routes, technology stacks, API contracts, and QA intentionally have no dedicated documents. They can be derived from the code, dependency files, or tests. Duplicating them creates unnecessary maintenance. Per-change proposals, deltas, and capability specs live in `openspec/` (see `D-008` in [DECISIONS.md](../static/DECISIONS.md)).
 
 ## Changing Decisions
 

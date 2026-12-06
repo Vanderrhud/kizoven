@@ -1,0 +1,41 @@
+schema: spec-driven
+
+context: |
+  Language: en
+  All artifacts must be written in English.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: Kizoven monorepo (`kizoven-web/`, `kizoven-app/`, `kizoven-api/`).
+  Authoritative project context and rules live in:
+  - `AGENTS.md` (agent rules, source of truth, documentation triggers)
+  - `README.md` (stack, setup, run, and testing commands)
+  - `docs/living/PRODUCT.md` (product overview, target users, capabilities)
+  - `docs/living/ARCHITECTURE.md` (system components, flows, storage, integrations)
+  - `docs/static/DECISIONS.md` (active architectural and workflow decisions)
+
+  Constraints:
+  - Comply with all Active decisions in `docs/static/DECISIONS.md` (including `D-008`).
+  - Do not duplicate macro architecture, tech stack, or decisions inside `openspec/`; link to `docs/` instead.
+  - Code and tests are the source of truth; do not record version numbers, metrics, or test counts in specs.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
