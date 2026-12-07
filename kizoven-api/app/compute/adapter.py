@@ -34,7 +34,7 @@ class ComputeConfigurationError(RuntimeError):
 
 
 def build_app_code_bundle(app_dir: Path | None = None) -> bytes:
-    """Create a compact (< 50 KB) in-memory gzipped tarball of `app/` excluding caches and ONNX models."""
+    """Create a compact in-memory gzipped tarball of `app/` excluding caches, templates, and ONNX models."""
     root = (app_dir or APP_ROOT_DIR).resolve()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -42,7 +42,7 @@ def build_app_code_bundle(app_dir: Path | None = None) -> bytes:
             if not path.is_file():
                 continue
             rel_parts = path.relative_to(root).parts
-            if "__pycache__" in rel_parts:
+            if "__pycache__" in rel_parts or "e2b_template" in rel_parts:
                 continue
             if path.suffix in (".pyc", ".pyo", ".onnx"):
                 continue
@@ -349,6 +349,13 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
             "DEEPGRAM_API_KEY": cfg.deepgram_api_key,
             "GEMINI_API_KEY": cfg.gemini_api_key,
             "GEMINI_LLM_MODEL": cfg.gemini_llm_model,
+            "CURATOR_LLM_CHAIN": cfg.curator_llm_chain,
+            "CURATOR_ATTEMPT_TIMEOUT_SEC": str(cfg.curator_attempt_timeout_sec),
+            "CURATOR_RETRIES_PER_TARGET": str(cfg.curator_retries_per_target),
+            "CURATOR_TIMEOUT_SEC": str(cfg.curator_timeout_sec),
+            "OPENAI_COMPAT_API_KEY": cfg.openai_compat_api_key,
+            "OPENAI_COMPAT_BASE_URL": cfg.openai_compat_base_url,
+            "OPENAI_COMPAT_MODEL": cfg.openai_compat_model,
             "YTDLP_PROXY": cfg.ytdlp_proxy,
             "RENDERER_THREADS": "4",
             "RENDERER_OUTPUT_WIDTH": str(cfg.renderer_output_width),

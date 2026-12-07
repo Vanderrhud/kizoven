@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import re
 import time
 from typing import Any, Callable
 
@@ -12,6 +10,7 @@ import httpx
 
 from app.blocks.base import BlockAdapter, BlockContext
 from app.config import Settings, get_settings
+from app.llm.adapter import LLMTarget, ResilientLLMRouter, extract_json_dict
 from app.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
@@ -360,16 +359,7 @@ def format_compact_transcript(
     return "\n".join(lines)
 
 
-def _extract_json_dict(raw_text: str) -> dict[str, Any]:
-    """Strip optional markdown code fences and parse JSON object."""
-    cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1).strip()
-    data = json.loads(cleaned)
-    if not isinstance(data, dict):
-        raise ValueError("LLM response must be a JSON object")
-    return data
+_extract_json_dict = extract_json_dict
 
 
 def _overlaps_existing(
@@ -779,12 +769,12 @@ def resolve_clips_from_llm_json(
 
 
 class LiveCuratorAdapter(BlockAdapter):
-    """Live Block 3 provider-neutral editorial curator (`gemini-flash-latest`, metadata-enriched, dynamic ranges)."""
+    """Live Block 3 provider-neutral editorial curator via `ResilientLLMRouter`."""
 
     block_name = "curator"
     adapter_name = "multi_llm_curator"
     description = (
-        "Live provider-neutral LLM curator: Gemini Flash rolling alias (1M context), "
+        "Live provider-neutral LLM curator via ResilientLLMRouter: multi-provider fallback chain, "
         "metadata/caption enrichment, Single-Call Structured Time-Window Prompting, & jump-cut spans"
     )
     mode = "live"
@@ -797,12 +787,17 @@ class LiveCuratorAdapter(BlockAdapter):
         settings_provider: Callable[[], Settings] = get_settings,
         http_client_factory: Callable[[float], httpx.Client] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        llm_router: ResilientLLMRouter | None = None,
     ) -> None:
         self.settings_provider = settings_provider
         self.http_client_factory = http_client_factory or (
             lambda timeout: httpx.Client(timeout=timeout, follow_redirects=True)
         )
         self.sleep_fn = sleep_fn
+        self.llm_router = llm_router or ResilientLLMRouter(
+            http_client_factory=self.http_client_factory,
+            sleep_fn=self.sleep_fn,
+        )
 
     def run(self, ctx: BlockContext) -> ClipsPlanArtifact:
         transcript = ctx.workspace.read_json_artifact(
@@ -866,11 +861,6 @@ class LiveCuratorAdapter(BlockAdapter):
         custom_brief: str | None = None,
     ) -> ClipsPlanArtifact:
         cfg = self.settings_provider()
-        if not cfg.gemini_api_key.strip():
-            raise RuntimeError(
-                "GEMINI_API_KEY is not configured for Block 3 curator. "
-                "Set GEMINI_API_KEY in .env."
-            )
 
         eff_min = min_clip_sec if min_clip_sec is not None else cfg.curator_min_clip_sec
         eff_max = max_clip_sec if max_clip_sec is not None else cfg.curator_max_clip_sec
@@ -900,7 +890,7 @@ class LiveCuratorAdapter(BlockAdapter):
             transcript_provider=transcript.provider,
         )
 
-        return self._call_gemini(
+        return self._curate_with_llm(
             system_prompt=system_prompt,
             transcript=transcript,
             meta=meta,
@@ -913,71 +903,7 @@ class LiveCuratorAdapter(BlockAdapter):
             reserve_target_clips=reserve_target_clips,
         )
 
-    def _invoke_gemini_raw(
-        self, system_prompt: str, user_prompt: str, cfg: Settings
-    ) -> tuple[dict[str, Any], str]:
-        """Call Gemini primary model with transient retry and same-vendor `gemini-flash-lite-latest` fallback."""
-        headers = {
-            "x-goog-api-key": cfg.gemini_api_key.strip(),
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "responseMimeType": "application/json",
-            },
-        }
-        primary_model = cfg.gemini_llm_model.strip() or "gemini-flash-latest"
-        fallback_model = "gemini-flash-lite-latest"
-        attempts: list[tuple[str, float]] = [
-            (primary_model, min(float(cfg.curator_timeout_sec), 65.0)),
-            (primary_model, min(float(cfg.curator_timeout_sec), 65.0)),
-        ]
-        if primary_model != fallback_model:
-            attempts.append((fallback_model, float(cfg.curator_timeout_sec)))
-
-        retryable_statuses = {429, 500, 502, 503, 504}
-        last_exc: Exception | None = None
-
-        for idx, (model_name, req_timeout) in enumerate(attempts):
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent"
-            )
-            try:
-                with self.http_client_factory(req_timeout) as client:
-                    resp = client.post(url, headers=headers, json=payload)
-                if resp.status_code in retryable_statuses:
-                    resp.raise_for_status()
-                resp.raise_for_status()
-                body = resp.json()
-            except httpx.HTTPStatusError as exc:
-                last_exc = exc
-                if exc.response.status_code in retryable_statuses and idx < len(attempts) - 1:
-                    self.sleep_fn(1.5 * (idx + 1))
-                    continue
-                raise
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = exc
-                if idx < len(attempts) - 1:
-                    self.sleep_fn(1.5 * (idx + 1))
-                    continue
-                raise
-
-            candidates = body.get("candidates") or []
-            if not candidates:
-                raise RuntimeError(f"Gemini ({model_name}) returned no candidates")
-            parts = candidates[0].get("content", {}).get("parts") or []
-            text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
-            return _extract_json_dict(text), model_name
-
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("Gemini curator failed without response")
-
-    def _call_gemini(
+    def _curate_with_llm(
         self,
         *,
         system_prompt: str,
@@ -1000,8 +926,9 @@ class LiveCuratorAdapter(BlockAdapter):
             max_chars=cfg.curator_max_prompt_chars * 10,
             meta=meta,
         )
+        sticky_target: LLMTarget | None = None
 
-        # Single-Call Structured Time-Window Prompting (1M token context)
+        # Single-Call Structured Time-Window Prompting
         if len(full_transcript_text) + len(meta_context) <= cfg.curator_max_prompt_chars:
             context_prefix = f"{meta_context}\n\n" if meta_context else ""
             reserve_note = (
@@ -1015,18 +942,24 @@ class LiveCuratorAdapter(BlockAdapter):
                 f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each, prioritizing complete 1-span story arcs) "
                 f"from the transcript below.\n{pacing_line}\n=== TRANSCRIPT ===\n{full_transcript_text}"
             )
-            raw_json, used_model = self._invoke_gemini_raw(system_prompt, user_prompt, cfg)
+            resp = self.llm_router.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                cfg=cfg,
+                preferred_target=sticky_target,
+            )
+            sticky_target = LLMTarget(provider=resp.provider, model=resp.model)
             strict_count, short_summaries = _inspect_duration_compliance(
-                raw_json,
+                resp.data,
                 transcript,
                 min_clip_sec=min_clip_sec,
                 max_clip_sec=max_clip_sec,
             )
             initial_plan = resolve_clips_from_llm_json(
-                raw_json,
+                resp.data,
                 transcript,
-                provider="gemini",
-                model=used_model,
+                provider=resp.provider,
+                model=resp.model,
                 max_clips=eff_request_max,
                 min_clip_sec=min_clip_sec,
                 max_clip_sec=max_clip_sec,
@@ -1060,20 +993,23 @@ class LiveCuratorAdapter(BlockAdapter):
                     f"(end_sec - start_sec) falls inside {min_clip_sec:.0f}–{max_clip_sec:.0f}s while keeping stories complete."
                 )
                 try:
-                    repair_json, repair_model = self._invoke_gemini_raw(
-                        system_prompt, repair_prompt, cfg
+                    repair_resp = self.llm_router.generate_json(
+                        system_prompt=system_prompt,
+                        user_prompt=repair_prompt,
+                        cfg=cfg,
+                        preferred_target=sticky_target,
                     )
                     repair_strict, _ = _inspect_duration_compliance(
-                        repair_json,
+                        repair_resp.data,
                         transcript,
                         min_clip_sec=min_clip_sec,
                         max_clip_sec=max_clip_sec,
                     )
                     repair_plan = resolve_clips_from_llm_json(
-                        repair_json,
+                        repair_resp.data,
                         transcript,
-                        provider="gemini",
-                        model=repair_model,
+                        provider=repair_resp.provider,
+                        model=repair_resp.model,
                         max_clips=eff_request_max,
                         min_clip_sec=min_clip_sec,
                         max_clip_sec=max_clip_sec,
@@ -1107,7 +1043,8 @@ class LiveCuratorAdapter(BlockAdapter):
             chunks.append(cur_chunk)
 
         merged_raw_clips: list[dict[str, Any]] = []
-        used_model = cfg.gemini_llm_model
+        used_provider = "llm"
+        used_model = "unknown"
         per_chunk_max = max(2, math.ceil(eff_request_max / len(chunks)))
         for idx, seg_slice in enumerate(chunks, start=1):
             sub_tx = TranscriptArtifact(
@@ -1127,14 +1064,22 @@ class LiveCuratorAdapter(BlockAdapter):
                 f"Part {idx}/{len(chunks)}: Curate up to {per_chunk_max} highlight clips "
                 f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each):\n{sub_hint_line}\n{sub_text}"
             )
-            chunk_json, used_model = self._invoke_gemini_raw(system_prompt, user_prompt, cfg)
-            if isinstance(chunk_json.get("clips"), list):
-                merged_raw_clips.extend(chunk_json["clips"])
+            chunk_resp = self.llm_router.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                cfg=cfg,
+                preferred_target=sticky_target,
+            )
+            sticky_target = LLMTarget(provider=chunk_resp.provider, model=chunk_resp.model)
+            used_provider = chunk_resp.provider
+            used_model = chunk_resp.model
+            if isinstance(chunk_resp.data.get("clips"), list):
+                merged_raw_clips.extend(chunk_resp.data["clips"])
 
         return resolve_clips_from_llm_json(
             {"clips": merged_raw_clips},
             transcript,
-            provider="gemini",
+            provider=used_provider,
             model=used_model,
             max_clips=eff_request_max,
             min_clip_sec=min_clip_sec,

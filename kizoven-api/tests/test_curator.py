@@ -834,3 +834,73 @@ def test_curator_repair_retry_error_degrades_gracefully_to_initial_multi_clip_pl
     assert calls == 2
     assert [c.title for c in out.clips] == ["Short A", "Short B", "Short C"]
 
+
+def test_curator_supports_openai_compat_provider_and_sticky_failover_on_repair(
+    tmp_path: Path,
+) -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast intro"),
+        TranscriptSegment(id="S002", start=15.0, end=45.0, text="Complete story 1"),
+        TranscriptSegment(id="S003", start=55.0, end=95.0, text="Complete story 2"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    ws = JobWorkspace(tmp_path, "job_cur_sticky")
+    ws.ensure_dirs()
+    ws.write_json_artifact("02_transcript.json", tx)
+    ctx = BlockContext(
+        job_id="job_cur_sticky",
+        source_type="external_url",
+        source_uri="https://example.com/sticky",
+        title="Sticky Failover Test",
+        workspace=ws,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        job_config=JobConfig(min_clips=2, max_clips=3, min_clip_sec=30.0, max_clip_sec=75.0),
+    )
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "gemini-flash-latest:generateContent" in url:
+            raise httpx.ReadTimeout("gemini primary hung", request=request)
+        if len(calls) == 2:
+            clips = [
+                {"title": "Short First", "hook": "H", "virality_score": 88, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]}
+            ]
+        else:
+            clips = [
+                {"title": "Compat Clip 1", "hook": "H1", "virality_score": 93, "spans": [{"start_segment_id": "S001", "end_segment_id": "S002"}]},
+                {"title": "Compat Clip 2", "hook": "H2", "virality_score": 89, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+            ]
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"clips": clips})}}]},
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        gemini_api_key="gem_key",
+        openai_compat_api_key="oa_key",
+        openai_compat_base_url="https://api.example.com/v1",
+        curator_llm_chain="gemini:gemini-flash-latest,openai_compat:gpt-4o-mini",
+        curator_attempt_timeout_sec=20.0,
+    )
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: cfg,
+        http_client_factory=_make_client_factory(handler),
+        sleep_fn=lambda _sec: None,
+    )
+    out = adapter.run(ctx)
+
+    # Call 1: gemini timeout -> Call 2: openai_compat (short) -> Call 3: repair goes straight to openai_compat!
+    assert len(calls) == 3
+    assert "gemini-flash-latest" in calls[0]
+    assert calls[1].endswith("/chat/completions")
+    assert calls[2].endswith("/chat/completions")
+    assert out.provider == "openai_compat"
+    assert out.model == "gpt-4o-mini"
+    assert [c.title for c in out.clips] == ["Compat Clip 1", "Compat Clip 2"]
+
+

@@ -13,6 +13,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
 | Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, queue dispatch, recovery, and job lifecycle management. |
 | Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing. |
+| LLM Adapter | `kizoven-api/app/llm/` | Provider-agnostic language model execution and fallback routing. |
 | Data Contracts | `kizoven-api/app/contracts/` | Shared processing contracts and workspace validation. |
 | Compute Adapter | `kizoven-api/app/compute/` | Abstract execution of processing workloads. |
 | Storage Layer | `kizoven-api/app/storage/` | Database persistence and media artifact storage. |

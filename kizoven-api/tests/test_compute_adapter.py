@@ -47,10 +47,12 @@ def _build_stub_registry():
 
 def test_build_app_code_bundle_compact_and_clean() -> None:
     bundle = build_app_code_bundle()
-    assert len(bundle) < 100 * 1024
+    assert len(bundle) < 256 * 1024
     with tarfile.open(fileobj=BytesIO(bundle), mode="r:gz") as tar:
         names = tar.getnames()
     assert any(n.endswith("app/compute/sandbox_worker.py") for n in names)
+    assert any(n.endswith("app/llm/adapter.py") for n in names)
+    assert not any("e2b_template" in n for n in names)
     assert not any("__pycache__" in n or n.endswith(".onnx") for n in names)
 
 

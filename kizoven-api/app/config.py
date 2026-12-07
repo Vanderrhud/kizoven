@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     max_source_duration_sec: float = 10800.0
     transcriber_timeout_sec: int = 300
     gemini_llm_model: str = "gemini-flash-latest"
+    curator_llm_chain: str = ""
+    curator_attempt_timeout_sec: float = 25.0
+    curator_retries_per_target: int = 1
     curator_max_clips: int = 5
     curator_min_clip_sec: float = 30.0
     curator_max_clip_sec: float = 75.0
@@ -69,6 +72,9 @@ class Settings(BaseSettings):
     curator_output_language: str = "auto"
     curator_custom_brief: str = ""
     curator_timeout_sec: int = 120
+    openai_compat_api_key: str = ""
+    openai_compat_base_url: str = ""
+    openai_compat_model: str = ""
     clip_buffer_sec: float = 5.0
     clip_max_height: int = 1080
     clip_fetcher_timeout_sec: int = 300
