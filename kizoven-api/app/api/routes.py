@@ -177,7 +177,7 @@ def list_blocks(request: Request) -> dict[str, Any]:
 
 
 @router.post("/probe")
-def probe_source(payload: ProbeRequest, request: Request) -> dict[str, Any]:
+async def probe_source(payload: ProbeRequest, request: Request) -> dict[str, Any]:
     """Probe source video duration/metadata (with DNS Anti-SSRF) and return proportional clip range options."""
     runner = _get_runner(request)
     settings = getattr(request.app.state, "settings", None)
@@ -209,9 +209,9 @@ def probe_source(payload: ProbeRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     active_ingestor = runner.registry.get_active("ingestor")
-    probe_fn = getattr(active_ingestor, "probe_external_url", None)
-    if not callable(probe_fn):
-        fallback_ingestor = LiveIngestorAdapter(
+    probe_ingestor: Any = active_ingestor
+    if not callable(getattr(active_ingestor, "probe_external_url", None)):
+        probe_ingestor = LiveIngestorAdapter(
             cookies_path=getattr(settings, "ytdlp_cookies_path", None),
             proxy=str(getattr(settings, "ytdlp_proxy", "")),
             timeout_sec=int(getattr(settings, "ingestor_timeout_sec", 180)),
@@ -219,10 +219,14 @@ def probe_source(payload: ProbeRequest, request: Request) -> dict[str, Any]:
             min_duration_sec=min_dur,
             max_duration_sec=max_dur,
         )
-        probe_fn = fallback_ingestor.probe_external_url
 
+    probe_timeout = int(getattr(settings, "probe_timeout_sec", 25))
     try:
-        info = probe_fn(raw_url)
+        info = await runner.compute.probe_external_url(
+            raw_url,
+            ingestor=probe_ingestor,
+            timeout_sec=probe_timeout,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:

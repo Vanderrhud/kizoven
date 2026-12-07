@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.blocks.base import BlockContext
+from app.blocks.ingestor import LiveIngestorAdapter
 from app.blocks.stubs import create_default_registry
 from app.config import Settings, get_settings
 from app.contracts.schemas import (
@@ -254,16 +255,56 @@ def execute_sandbox_block(
     return result
 
 
+def execute_sandbox_probe(
+    raw_url: str,
+    *,
+    settings: Settings | None = None,
+    ingestor: LiveIngestorAdapter | None = None,
+) -> dict[str, Any]:
+    """Probe external video metadata inside E2B sandbox and return compact fields."""
+    cfg = settings or get_settings()
+    active_ingestor = ingestor or LiveIngestorAdapter(
+        cookies_path=cfg.ytdlp_cookies_path,
+        proxy=cfg.ytdlp_proxy,
+        timeout_sec=cfg.ingestor_timeout_sec,
+        probe_timeout_sec=cfg.probe_timeout_sec,
+        min_duration_sec=cfg.min_source_duration_sec,
+        max_duration_sec=cfg.max_source_duration_sec,
+    )
+    info = active_ingestor.probe_external_url(
+        raw_url, timeout_sec=cfg.probe_timeout_sec
+    )
+    return {
+        "title": info.get("title"),
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "channel": info.get("channel"),
+        "uploader": info.get("uploader"),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="E2B Sandbox block executor for Auto-Clipper")
-    parser.add_argument("--job-id", required=True)
-    parser.add_argument("--block", required=True)
+    parser.add_argument("--job-id", default=None)
+    parser.add_argument("--block", default=None)
+    parser.add_argument("--probe", action="store_true")
     parser.add_argument(
         "--workspace-root",
         type=Path,
         default=Path(os.environ.get("AUTOCLIPPER_WORKSPACE_ROOT", "/tmp/workspace")),
     )
     args = parser.parse_args()
+
+    if args.probe:
+        raw_url = os.environ.get("AUTOCLIPPER_PROBE_URL", "").strip()
+        if not raw_url:
+            raise ValueError("AUTOCLIPPER_PROBE_URL is required for --probe")
+        result = execute_sandbox_probe(raw_url)
+        print(f"{RESULT_MARKER}{json.dumps(result)}", flush=True)
+        return
+
+    if not args.job_id or not args.block:
+        parser.error("--job-id and --block are required unless --probe is set")
 
     raw_cfg = os.environ.get("AUTOCLIPPER_JOB_CONFIG_JSON", "{}")
     job_cfg = JobConfig.model_validate_json(raw_cfg)

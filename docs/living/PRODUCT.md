@@ -2,7 +2,11 @@
 
 ## Overview
 
-Kizoven is a creator and content workspace focused on making content creation more affordable and accessible.
+Kizoven is an AI-powered platform that provides solutions for a range of creative and content production needs.
+
+## Product Vision
+
+Kizoven aims to make AI capabilities more accessible and affordable for creative work.
 
 ## Target Users
 

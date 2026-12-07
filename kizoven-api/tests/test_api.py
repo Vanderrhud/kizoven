@@ -1511,3 +1511,73 @@ def test_clip_poster_key_and_editor_poster_url_with_legacy_fallback(
         assert poster_art.headers["content-type"].startswith("image/jpeg")
     finally:
         app.state.repo.close()
+
+
+def test_probe_endpoint_delegates_to_compute_adapter_and_handles_ssrf_and_errors(
+    tmp_path: Path,
+) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        compute_calls: list[tuple[str, int | None]] = []
+
+        async def _fake_probe_external_url(
+            raw_url: str, *, ingestor: object, timeout_sec: int | None = None
+        ) -> dict[str, object]:
+            del ingestor
+            compute_calls.append((raw_url, timeout_sec))
+            return {
+                "title": "Compute Probed Video",
+                "duration": 399.0,
+                "thumbnail": "https://img.example.com/v.jpg",
+                "channel": "DemoChannel",
+            }
+
+        app.state.runner.compute.probe_external_url = _fake_probe_external_url  # type: ignore[method-assign]
+
+        # 1. SSRF URL must fail on host BEFORE compute.probe_external_url is called
+        ssrf_res = client.post(
+            "/api/probe",
+            json={"source_url": "http://169.254.169.254/latest/meta-data/"},
+        )
+        assert ssrf_res.status_code == 400
+        assert compute_calls == []
+
+        # 2. Valid URL delegates to compute adapter and returns clip_range_options
+        ok_res = client.post(
+            "/api/probe",
+            json={
+                "source_url": "https://www.youtube.com/watch?v=V9On6L74Drk",
+                "min_clip_sec": 30.0,
+                "max_clip_sec": 75.0,
+            },
+        )
+        assert ok_res.status_code == 200
+        body = ok_res.json()
+        assert body["title"] == "Compute Probed Video"
+        assert body["duration_sec"] == 399.0
+        assert body["channel"] == "DemoChannel"
+        assert len(body["clip_range_options"]) >= 1
+        assert len(compute_calls) == 1
+
+        # 3. Compute timeout/runtime error classifies to 422 without leaking infra words
+        async def _timeout_probe(
+            raw_url: str, *, ingestor: object, timeout_sec: int | None = None
+        ) -> dict[str, object]:
+            del raw_url, ingestor, timeout_sec
+            raise TimeoutError("Sandbox probe timed out after 25s")
+
+        app.state.runner.compute.probe_external_url = _timeout_probe  # type: ignore[method-assign]
+        err_res = client.post(
+            "/api/probe",
+            json={"source_url": "https://youtu.be/IZAgVmowDOU"},
+        )
+        assert err_res.status_code == 422
+        detail = err_res.json()["detail"]
+        assert detail["error_code"] == "probe_timeout"
+        low_msg = str(detail["user_message"]).lower()
+        for forbidden in ("vps", "e2b", "yt-dlp", "sandbox"):
+            assert forbidden not in low_msg
+    finally:
+        app.state.repo.close()
+

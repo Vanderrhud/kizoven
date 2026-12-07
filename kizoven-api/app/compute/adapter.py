@@ -158,6 +158,17 @@ class ComputeAdapter(ABC):
         del job_id
         return False
 
+    async def probe_external_url(
+        self,
+        raw_url: str,
+        *,
+        ingestor: Any,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Probe external URL metadata using the active compute backend."""
+        del timeout_sec
+        return await asyncio.to_thread(ingestor.probe_external_url, raw_url)
+
 
 class LocalComputeAdapter(ComputeAdapter):
     """Runs all blocks locally in threads on the host machine."""
@@ -363,6 +374,145 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
         if cfg.ytdlp_cookies_path and Path(cfg.ytdlp_cookies_path).is_file():
             envs["YTDLP_COOKIES_PATH"] = SANDBOX_COOKIES_PATH
         return {k: v for k, v in envs.items() if v is not None}
+
+    def _build_probe_envs(
+        self,
+        raw_url: str,
+        cfg: Settings,
+        *,
+        timeout_sec: int | None = None,
+    ) -> dict[str, str]:
+        effective_timeout = max(
+            1, int(timeout_sec if timeout_sec is not None else cfg.probe_timeout_sec)
+        )
+        envs: dict[str, str] = {
+            "PYTHONPATH": SANDBOX_APP_DIR,
+            "AUTOCLIPPER_PROBE_URL": raw_url,
+            "YTDLP_PROXY": cfg.ytdlp_proxy,
+            "PROBE_TIMEOUT_SEC": str(effective_timeout),
+            "MIN_SOURCE_DURATION_SEC": str(cfg.min_source_duration_sec),
+            "MAX_SOURCE_DURATION_SEC": str(cfg.max_source_duration_sec),
+        }
+        if cfg.ytdlp_cookies_path and Path(cfg.ytdlp_cookies_path).is_file():
+            envs["YTDLP_COOKIES_PATH"] = SANDBOX_COOKIES_PATH
+        return {k: v for k, v in envs.items() if v is not None}
+
+    @staticmethod
+    def _format_sandbox_error_detail(exc: Exception) -> str:
+        stderr = str(getattr(exc, "stderr", "") or "").strip()
+        stdout = str(getattr(exc, "stdout", "") or "").strip()
+        detail = stderr or stdout or str(exc).strip()
+        return detail[-600:] if len(detail) > 600 else detail
+
+    @staticmethod
+    def _is_timeout_error(exc: Exception | None, detail: str) -> bool:
+        if exc is not None and (
+            isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+        ):
+            return True
+        low = detail.lower()
+        return "timed out" in low or "timeoutexpired" in low
+
+    def _run_probe_inside_sandbox(
+        self,
+        sbx: Any,
+        raw_url: str,
+        cfg: Settings,
+        *,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = max(
+            1, int(timeout_sec if timeout_sec is not None else cfg.probe_timeout_sec)
+        )
+        envs = self._build_probe_envs(raw_url, cfg, timeout_sec=effective_timeout)
+        cmd = "python3 -m app.compute.sandbox_worker --probe"
+        try:
+            res = sbx.commands.run(
+                cmd,
+                cwd=SANDBOX_APP_DIR,
+                envs=envs,
+                timeout=float(effective_timeout + 20),
+            )
+        except Exception as exc:
+            err_detail = self._format_sandbox_error_detail(exc)
+            if self._is_timeout_error(exc, err_detail):
+                raise TimeoutError(
+                    f"Sandbox probe timed out after {effective_timeout}s: {err_detail}"
+                ) from exc
+            raise RuntimeError(f"Sandbox probe failed: {err_detail}") from exc
+
+        stdout = getattr(res, "stdout", "") or ""
+        stderr = getattr(res, "stderr", "") or ""
+        exit_code = int(getattr(res, "exit_code", 0))
+        if exit_code != 0:
+            err_detail = (stderr or stdout).strip()[-600:]
+            if self._is_timeout_error(None, err_detail):
+                raise TimeoutError(
+                    f"Sandbox probe timed out after {effective_timeout}s: {err_detail}"
+                )
+            raise RuntimeError(f"Sandbox probe failed (exit {exit_code}): {err_detail}")
+
+        parsed = _parse_worker_result(stdout)
+        if parsed is None:
+            raise RuntimeError("Sandbox probe returned no structured result")
+        return parsed
+
+    async def probe_external_url(
+        self,
+        raw_url: str,
+        *,
+        ingestor: Any,
+        timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Probe external URL metadata inside an ephemeral E2B sandbox with mode/fallback support."""
+        cfg = self._get_cfg()
+        if self.fetcher_execution_mode == "vps":
+            return await asyncio.to_thread(ingestor.probe_external_url, raw_url)
+
+        effective_timeout = max(
+            1, int(timeout_sec if timeout_sec is not None else cfg.probe_timeout_sec)
+        )
+        try:
+            async with self._sem:
+                self._active += 1
+                sbx: Any | None = None
+                try:
+                    sbx = await asyncio.to_thread(self._sandbox_factory)
+                    if hasattr(sbx, "set_timeout"):
+                        desired_sbx_timeout = min(
+                            self.timeout_sec, max(90, effective_timeout + 60)
+                        )
+                        try:
+                            await asyncio.to_thread(sbx.set_timeout, desired_sbx_timeout)
+                        except Exception:
+                            pass
+                    await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
+                    return await asyncio.to_thread(
+                        self._run_probe_inside_sandbox,
+                        sbx,
+                        raw_url,
+                        cfg,
+                        timeout_sec=effective_timeout,
+                    )
+                finally:
+                    if sbx is not None:
+                        await asyncio.to_thread(self._terminate_sandbox, sbx)
+                    self._active -= 1
+        except Exception as exc:
+            err_detail = self._format_sandbox_error_detail(exc)
+            if (
+                self.fetcher_execution_mode == "auto"
+                and not cfg.ytdlp_proxy.strip()
+                and _is_ytdlp_bot_block(err_detail)
+            ):
+                return await asyncio.to_thread(ingestor.probe_external_url, raw_url)
+            if isinstance(exc, (RuntimeError, TimeoutError, ValueError)):
+                raise
+            if self._is_timeout_error(exc, err_detail):
+                raise TimeoutError(
+                    f"Sandbox probe timed out after {effective_timeout}s: {err_detail}"
+                ) from exc
+            raise RuntimeError(f"Sandbox probe failed: {err_detail}") from exc
 
     def _extend_sandbox_timeout(self, sbx: Any, num_clips: int) -> int:
         if num_clips <= 0:

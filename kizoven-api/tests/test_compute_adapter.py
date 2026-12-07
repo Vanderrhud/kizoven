@@ -27,7 +27,7 @@ from app.compute.adapter import (
     build_app_code_bundle,
     create_compute_adapter,
 )
-from app.compute.sandbox_worker import RESULT_MARKER
+from app.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_probe
 from app.config import Settings
 from app.contracts.schemas import BLOCK_ORDER
 from app.contracts.workspace import JobWorkspace
@@ -617,4 +617,297 @@ async def test_e2b_requested_format_error_vps_lock_sandbox_mode_and_dynamic_bloc
     assert timeout_by_blk["ingestor"] == 900.0
     assert timeout_by_blk["clip_fetcher"] == 1200.0
     assert timeout_by_blk["renderer"] == 1200.0
+
+
+def test_sandbox_worker_execute_sandbox_probe_returns_compact_metadata() -> None:
+    calls: list[tuple[str, int | None]] = []
+
+    class FakeProbeIngestor:
+        def probe_external_url(
+            self, raw_url: str, *, timeout_sec: int | None = None
+        ) -> dict[str, Any]:
+            calls.append((raw_url, timeout_sec))
+            return {
+                "title": "Sample Video",
+                "duration": 399.0,
+                "thumbnail": "https://img.example.com/thumb.jpg",
+                "channel": "Sample Channel",
+                "uploader": "Sample Uploader",
+                "formats": [{"format_id": "18", "url": "https://heavy-blob"}],
+                "heatmap": [{"start_time": 0, "end_time": 10, "value": 0.9}],
+            }
+
+    cfg = Settings(_env_file=None, probe_timeout_sec=22)
+    result = execute_sandbox_probe(
+        "https://www.youtube.com/watch?v=V9On6L74Drk",
+        settings=cfg,
+        ingestor=FakeProbeIngestor(),  # type: ignore[arg-type]
+    )
+    assert calls == [("https://www.youtube.com/watch?v=V9On6L74Drk", 22)]
+    assert result == {
+        "title": "Sample Video",
+        "duration": 399.0,
+        "thumbnail": "https://img.example.com/thumb.jpg",
+        "channel": "Sample Channel",
+        "uploader": "Sample Uploader",
+    }
+
+
+@pytest.mark.anyio
+async def test_e2b_probe_external_url_runs_inside_sandbox_and_forwards_proxy() -> None:
+    spawned: list[Any] = []
+    killed: list[Any] = []
+    probe_url = "https://www.youtube.com/watch?v=V9On6L74Drk&pp=sAQB"
+
+    class FakeFiles:
+        def __init__(self) -> None:
+            self.written: dict[str, bytes] = {}
+
+        def write(self, path: str, data: bytes) -> None:
+            self.written[path] = bytes(data)
+
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def run(
+            self,
+            cmd: str,
+            *,
+            cwd: str | None = None,
+            envs: dict[str, str] | None = None,
+            timeout: float | None = 60,
+        ) -> SimpleNamespace:
+            self.calls.append(
+                {"cmd": cmd, "cwd": cwd, "envs": dict(envs or {}), "timeout": timeout}
+            )
+            if cmd.startswith("mkdir -p"):
+                return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            payload = {
+                "title": "Demo",
+                "duration": 120.0,
+                "thumbnail": "https://img.example.com/t.jpg",
+                "channel": "DemoChan",
+                "uploader": "DemoUp",
+            }
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=f"{RESULT_MARKER}{json.dumps(payload)}\n",
+                stderr="",
+            )
+
+    class FakeSandbox:
+        def __init__(self) -> None:
+            self.files = FakeFiles()
+            self.commands = FakeCommands()
+            self.timeouts: list[int] = []
+
+        def set_timeout(self, t: int) -> None:
+            self.timeouts.append(t)
+
+        def kill(self) -> None:
+            killed.append(self)
+
+    def factory() -> FakeSandbox:
+        sbx = FakeSandbox()
+        spawned.append(sbx)
+        return sbx
+
+    adapter = E2BSandboxComputeAdapter(
+        api_key="e2b_test_key",
+        fetcher_execution_mode="auto",
+        settings=Settings(
+            _env_file=None,
+            compute_backend="e2b",
+            e2b_api_key="e2b_test_key",
+            ytdlp_proxy="http://proxy.example:8080",
+            probe_timeout_sec=25,
+        ),
+        sandbox_factory=factory,
+    )
+
+    host_ingestor_called = False
+
+    class UnusedHostIngestor:
+        def probe_external_url(self, raw_url: str) -> dict[str, Any]:
+            nonlocal host_ingestor_called
+            host_ingestor_called = True
+            return {"duration": 1.0}
+
+    info = await adapter.probe_external_url(
+        probe_url, ingestor=UnusedHostIngestor(), timeout_sec=25
+    )
+    assert info["title"] == "Demo"
+    assert info["duration"] == 120.0
+    assert host_ingestor_called is False
+    assert len(spawned) == 1
+    assert len(killed) == 1
+    assert adapter.active_sandboxes == 0
+    assert "/tmp/autoclipper_app.tar.gz" in spawned[0].files.written
+
+    probe_call = spawned[0].commands.calls[1]
+    assert probe_call["cmd"] == "python3 -m app.compute.sandbox_worker --probe"
+    assert probe_url not in probe_call["cmd"]
+    assert probe_call["envs"]["AUTOCLIPPER_PROBE_URL"] == probe_url
+    assert probe_call["envs"]["YTDLP_PROXY"] == "http://proxy.example:8080"
+    assert probe_call["envs"]["PROBE_TIMEOUT_SEC"] == "25"
+
+
+@pytest.mark.anyio
+async def test_e2b_probe_external_url_respects_vps_mode() -> None:
+    spawned: list[Any] = []
+    host_calls: list[str] = []
+
+    class HostIngestor:
+        def probe_external_url(self, raw_url: str) -> dict[str, Any]:
+            host_calls.append(raw_url)
+            return {"title": "Host Title", "duration": 65.0}
+
+    adapter = E2BSandboxComputeAdapter(
+        api_key="e2b_test_key",
+        fetcher_execution_mode="vps",
+        settings=Settings(_env_file=None, compute_backend="e2b", e2b_api_key="e2b_test_key"),
+        sandbox_factory=lambda: spawned.append("spawned"),
+    )
+    info = await adapter.probe_external_url(
+        "https://youtu.be/vpsonly", ingestor=HostIngestor(), timeout_sec=15
+    )
+    assert info == {"title": "Host Title", "duration": 65.0}
+    assert host_calls == ["https://youtu.be/vpsonly"]
+    assert spawned == []
+
+
+@pytest.mark.anyio
+async def test_e2b_probe_external_url_wraps_sdk_exit_and_timeout_errors() -> None:
+    class FakeCommandExitException(Exception):
+        def __init__(self, stderr: str, exit_code: int = 1) -> None:
+            super().__init__(stderr)
+            self.stderr = stderr
+            self.stdout = ""
+            self.exit_code = exit_code
+
+    class FakeTimeoutException(Exception):
+        pass
+
+    killed: list[str] = []
+
+    def make_adapter(exc_to_raise: Exception) -> E2BSandboxComputeAdapter:
+        class FailingCommands:
+            def run(self, cmd: str, **kwargs: Any) -> SimpleNamespace:
+                if cmd.startswith("mkdir -p"):
+                    return SimpleNamespace(exit_code=0, stdout="", stderr="")
+                raise exc_to_raise
+
+        class FailingSandbox:
+            def __init__(self) -> None:
+                self.files = SimpleNamespace(write=lambda *_a, **_kw: None)
+                self.commands = FailingCommands()
+
+            def kill(self) -> None:
+                killed.append("killed")
+
+        return E2BSandboxComputeAdapter(
+            api_key="e2b_test_key",
+            fetcher_execution_mode="sandbox",
+            settings=Settings(
+                _env_file=None,
+                compute_backend="e2b",
+                e2b_api_key="e2b_test_key",
+                probe_timeout_sec=15,
+            ),
+            sandbox_factory=FailingSandbox,
+        )
+
+    class UnusedIngestor:
+        def probe_external_url(self, raw_url: str) -> dict[str, Any]:
+            raise AssertionError("Host ingestor should not be called")
+
+    adapter_exit = make_adapter(FakeCommandExitException("ERROR: Video unavailable", 1))
+    with pytest.raises(RuntimeError, match="Video unavailable"):
+        await adapter_exit.probe_external_url(
+            "https://youtu.be/missing", ingestor=UnusedIngestor(), timeout_sec=15
+        )
+    assert adapter_exit.active_sandboxes == 0
+
+    adapter_to = make_adapter(FakeTimeoutException("Command execution timed out"))
+    with pytest.raises(TimeoutError, match="timed out"):
+        await adapter_to.probe_external_url(
+            "https://youtu.be/slow", ingestor=UnusedIngestor(), timeout_sec=15
+        )
+    assert adapter_to.active_sandboxes == 0
+    assert len(killed) == 2
+
+
+@pytest.mark.anyio
+async def test_e2b_probe_external_url_auto_mode_bot_block_falls_back_to_vps() -> None:
+    class FakeCommandExitException(Exception):
+        def __init__(self, stderr: str) -> None:
+            super().__init__(stderr)
+            self.stderr = stderr
+            self.stdout = ""
+            self.exit_code = 1
+
+    killed: list[str] = []
+
+    class BotBlockCommands:
+        def run(self, cmd: str, **kwargs: Any) -> SimpleNamespace:
+            if cmd.startswith("mkdir -p"):
+                return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            raise FakeCommandExitException(
+                "ERROR: [youtube] abc: Sign in to confirm you're not a bot"
+            )
+
+    class BotBlockSandbox:
+        def __init__(self) -> None:
+            self.files = SimpleNamespace(write=lambda *_a, **_kw: None)
+            self.commands = BotBlockCommands()
+
+        def kill(self) -> None:
+            killed.append("killed")
+
+    host_calls: list[str] = []
+
+    class HostFallbackIngestor:
+        def probe_external_url(self, raw_url: str) -> dict[str, Any]:
+            host_calls.append(raw_url)
+            return {"title": "Host Rescued", "duration": 90.0}
+
+    auto_adapter = E2BSandboxComputeAdapter(
+        api_key="e2b_test_key",
+        fetcher_execution_mode="auto",
+        settings=Settings(
+            _env_file=None,
+            compute_backend="e2b",
+            e2b_api_key="e2b_test_key",
+            ytdlp_proxy="",
+        ),
+        sandbox_factory=BotBlockSandbox,
+    )
+    info = await auto_adapter.probe_external_url(
+        "https://youtu.be/abc", ingestor=HostFallbackIngestor(), timeout_sec=20
+    )
+    assert info["title"] == "Host Rescued"
+    assert host_calls == ["https://youtu.be/abc"]
+    assert auto_adapter.active_sandboxes == 0
+    assert len(killed) == 1
+
+    sandbox_only_adapter = E2BSandboxComputeAdapter(
+        api_key="e2b_test_key",
+        fetcher_execution_mode="sandbox",
+        settings=Settings(
+            _env_file=None,
+            compute_backend="e2b",
+            e2b_api_key="e2b_test_key",
+            ytdlp_proxy="",
+        ),
+        sandbox_factory=BotBlockSandbox,
+    )
+    with pytest.raises(RuntimeError, match="not a bot"):
+        await sandbox_only_adapter.probe_external_url(
+            "https://youtu.be/abc", ingestor=HostFallbackIngestor(), timeout_sec=20
+        )
+    # Still only 1 host call from the auto mode test above
+    assert len(host_calls) == 1
+    assert sandbox_only_adapter.active_sandboxes == 0
+
 
