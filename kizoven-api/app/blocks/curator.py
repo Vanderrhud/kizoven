@@ -138,6 +138,7 @@ def build_system_prompt(
     """Build a language- and content-agnostic guiding editorial prompt (`ADR-012` / `ADR-015`)."""
     angle_note = ANGLE_PRESETS.get(angle_preset, ANGLE_PRESETS["auto_viral"])
     hard_ceiling = compute_hard_ceiling_sec(max_clip_sec)
+    min_acceptable = max(5.0, float(min_clip_sec) * 0.8)
     eff_request_max = max(max_clips, int(reserve_target_clips or max_clips))
     if eff_request_max > max_clips:
         clip_count_directive = (
@@ -191,7 +192,7 @@ Given source context (`01_meta.json`, optional `01_captions.json`) and a numbere
 
 Editorial Guidance (Story-First, Content-Agnostic, & 1-Span Default):
 1. Reference ONLY existing segment IDs from the transcript. Strongly prefer a single contiguous span (`1` span per clip) so stories flow naturally without jarring jump-cuts; for long stories, focus on the strongest climax rather than stitching fragments. Use multi-span `spans` ONLY to skip sponsor reads or long dead-air in the middle (at most {MAX_SPANS_PER_CLIP} spans per clip, and every span MUST be at least {MIN_MULTI_SPAN_DURATION_SEC:.0f}s long).
-2. Story-First Duration: Aim for {min_clip_sec:.0f}–{max_clip_sec:.0f} seconds per clip (strictly <= {hard_ceiling:.0f}s hard ceiling), prioritizing complete narrative arcs and finished sentences over cutting off a payoff mid-thought.
+2. Story-First Duration: Aim for {min_clip_sec:.0f}–{max_clip_sec:.0f} seconds per clip (acceptable floor {min_acceptable:.0f}s, hard ceiling {hard_ceiling:.0f}s). Calculate actual clip duration directly from transcript timestamps (`end_sec - start_sec`), NOT by counting lines or segment IDs — fast-paced dialogue can require 15–45+ consecutive segments to reach {min_clip_sec:.0f}s. Prioritize complete narrative arcs and finished sentences over cutting off a payoff mid-thought.
 3. Quality & Coverage: Use provided `chapters` and `heatmap_peaks` (*Most Replayed* audience retention signals) when available to spot high-energy moments across the whole video. {coverage_directive}
 4. Strong Opening: Start on a clear hook (bold claim, emotional peak, surprising fact, conflict, or intriguing setup).
 5. {lang_directive}
@@ -208,7 +209,7 @@ Output strictly valid JSON matching this schema:
       "hook": "Opening 3-second hook line",
       "virality_score": 88,
       "spans": [
-        {{"start_segment_id": "S001", "end_segment_id": "S003"}}
+        {{"start_segment_id": "S001", "end_segment_id": "S018"}}
       ],
       "suggested_framing": "single_smart",
       "reason": "Why this moment has high retention and viral appeal",
@@ -218,6 +219,29 @@ Output strictly valid JSON matching this schema:
     }}
   ]
 }}"""
+
+
+def compute_segment_density_hint(
+    transcript: TranscriptArtifact,
+    min_clip_sec: float,
+    max_clip_sec: float,
+) -> str:
+    """Estimate consecutive transcript segments needed to hit target clip durations."""
+    if not transcript.segments:
+        return ""
+    if len(transcript.segments) >= 2:
+        total_span = max(0.5, transcript.segments[-1].end - transcript.segments[0].start)
+        avg_step = max(0.5, total_span / len(transcript.segments))
+    else:
+        avg_step = max(0.5, transcript.segments[0].end - transcript.segments[0].start)
+    approx_min_segs = max(1, math.ceil(float(min_clip_sec) / avg_step))
+    approx_max_segs = max(approx_min_segs, int(round(float(max_clip_sec) / avg_step)))
+    return (
+        f"Transcript pacing note: average segment span is ~{avg_step:.1f}s, so a "
+        f"{min_clip_sec:.0f}–{max_clip_sec:.0f}s clip typically spans roughly "
+        f"{approx_min_segs}–{approx_max_segs} consecutive segments. Verify "
+        f"(end_sec - start_sec) directly from the segment timestamps."
+    )
 
 
 def _fmt_mmss(sec: float) -> str:
@@ -457,18 +481,21 @@ def _flatten_span_segment_ids(spans: list[ClipSpan]) -> list[str]:
     return flat
 
 
-def resolve_clips_from_llm_json(
+def _classify_llm_candidates(
     raw_data: dict[str, Any],
     transcript: TranscriptArtifact,
     *,
-    provider: str,
-    model: str,
-    max_clips: int = 5,
     min_clip_sec: float | None = None,
     max_clip_sec: float | None = None,
-    target_max_clips: int | None = None,
-) -> ClipsPlanArtifact:
-    """Lock LLM segment/span selections deterministically to `02_transcript.json` with duration & jump-cut guardrails."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[str],
+    dict[str, tuple[int, TranscriptSegment]],
+    float | None,
+]:
+    """Resolve raw LLM clips into strict-duration items, `>= 5s` short-fallback items, and summaries."""
     seg_by_id: dict[str, tuple[int, TranscriptSegment]] = {
         seg.id: (idx, seg) for idx, seg in enumerate(transcript.segments)
     }
@@ -483,6 +510,9 @@ def resolve_clips_from_llm_json(
 
     raw_resolved: list[dict[str, Any]] = []
     normalized_items: list[dict[str, Any]] = []
+    short_fallback_items: list[dict[str, Any]] = []
+    short_summaries: list[str] = []
+
     for item in raw_clips:
         if not isinstance(item, dict):
             continue
@@ -550,6 +580,9 @@ def resolve_clips_from_llm_json(
         }
         raw_resolved.append(base_entry)
 
+        was_trimmed_for_ceiling = (
+            hard_ceiling is not None and total_spans_duration(spans) > hard_ceiling
+        )
         norm_spans = _normalize_candidate_spans(
             spans, seg_by_id, hard_ceiling=hard_ceiling
         )
@@ -559,29 +592,135 @@ def resolve_clips_from_llm_json(
         norm_dur = total_spans_duration(norm_spans)
         if hard_ceiling is not None and norm_dur > hard_ceiling:
             continue
-        if norm_dur < min_acceptable:
-            continue
 
         norm_start = norm_spans[0].start
         norm_end = round(max(norm_start + 0.5, norm_spans[-1].end), 3)
-        normalized_items.append(
-            {
-                **base_entry,
-                "start": norm_start,
-                "end": norm_end,
-                "segment_ids": _flatten_span_segment_ids(norm_spans),
-                "spans": norm_spans,
-            }
-        )
+        norm_entry = {
+            **base_entry,
+            "start": norm_start,
+            "end": norm_end,
+            "segment_ids": _flatten_span_segment_ids(norm_spans),
+            "spans": norm_spans,
+        }
+
+        if norm_dur >= min_acceptable:
+            normalized_items.append(norm_entry)
+        elif not was_trimmed_for_ceiling:
+            first_id = norm_spans[0].segment_ids[0]
+            last_id = norm_spans[-1].segment_ids[-1]
+            short_summaries.append(f"'{title}' ({first_id}..{last_id} = {norm_dur:.1f}s)")
+            if norm_dur >= 5.0:
+                short_fallback_items.append(norm_entry)
 
     if not raw_resolved:
         raise ValueError(
             "None of the LLM clip candidates referenced valid segment IDs from 02_transcript.json"
         )
 
-    # All-rejected safety net: if every candidate was rejected (e.g. a single segment > hard_ceiling),
-    # clamp the highest-scored candidate cleanly so the job degrades gracefully instead of crashing.
-    if not normalized_items:
+    return (
+        raw_resolved,
+        normalized_items,
+        short_fallback_items,
+        short_summaries,
+        seg_by_id,
+        hard_ceiling,
+    )
+
+
+def _inspect_duration_compliance(
+    raw_data: dict[str, Any],
+    transcript: TranscriptArtifact,
+    *,
+    min_clip_sec: float | None,
+    max_clip_sec: float | None,
+) -> tuple[int, list[str]]:
+    """Return `(strict_non_overlapping_count, short_candidate_summaries)` for repair checks."""
+    _, normalized_items, _, short_summaries, _, _ = _classify_llm_candidates(
+        raw_data,
+        transcript,
+        min_clip_sec=min_clip_sec,
+        max_clip_sec=max_clip_sec,
+    )
+    sorted_strict = sorted(
+        normalized_items, key=lambda c: c["virality_score"], reverse=True
+    )
+    accepted: list[dict[str, Any]] = []
+    for entry in sorted_strict:
+        if not _overlaps_existing(entry["start"], entry["end"], accepted):
+            accepted.append(entry)
+    return len(accepted), short_summaries
+
+
+def resolve_clips_from_llm_json(
+    raw_data: dict[str, Any],
+    transcript: TranscriptArtifact,
+    *,
+    provider: str,
+    model: str,
+    max_clips: int = 5,
+    min_clip_sec: float | None = None,
+    max_clip_sec: float | None = None,
+    min_clips: int = 1,
+    target_max_clips: int | None = None,
+) -> ClipsPlanArtifact:
+    """Lock LLM segment/span selections deterministically to `02_transcript.json` with duration & jump-cut guardrails."""
+    (
+        raw_resolved,
+        normalized_items,
+        short_fallback_items,
+        _,
+        seg_by_id,
+        hard_ceiling,
+    ) = _classify_llm_candidates(
+        raw_data,
+        transcript,
+        min_clip_sec=min_clip_sec,
+        max_clip_sec=max_clip_sec,
+    )
+
+    accepted_items: list[dict[str, Any]] = []
+    if normalized_items:
+        normalized_items.sort(key=lambda c: c["virality_score"], reverse=True)
+        for entry in normalized_items:
+            if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+                continue
+            accepted_items.append(entry)
+            if len(accepted_items) >= max(1, max_clips):
+                break
+
+        min_target = min(max(1, min_clips), max(1, max_clips))
+        if len(accepted_items) < min_target and short_fallback_items:
+            short_sorted = sorted(
+                short_fallback_items,
+                key=lambda c: (c["virality_score"], total_spans_duration(c["spans"])),
+                reverse=True,
+            )
+            for entry in short_sorted:
+                if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+                    continue
+                accepted_items.append(entry)
+                if len(accepted_items) >= min_target:
+                    break
+    elif short_fallback_items:
+        short_sorted = sorted(
+            short_fallback_items,
+            key=lambda c: (c["virality_score"], total_spans_duration(c["spans"])),
+            reverse=True,
+        )
+        fallback_cap = (
+            min(max(1, max_clips), max(1, target_max_clips))
+            if target_max_clips is not None
+            else max(1, max_clips)
+        )
+        for entry in short_sorted:
+            if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+                continue
+            accepted_items.append(entry)
+            if len(accepted_items) >= fallback_cap:
+                break
+    else:
+        # All-rejected safety net (no >= 5s within-ceiling picks, e.g. single segment > hard_ceiling):
+        # clamp the highest-scored candidate cleanly to word boundaries inside hard_ceiling.
         best = max(raw_resolved, key=lambda c: c["virality_score"])
         first_sp = best["spans"][0]
         if hard_ceiling is not None and (first_sp.end - first_sp.start) > hard_ceiling:
@@ -600,7 +739,7 @@ def resolve_clips_from_llm_json(
             )
         else:
             clamped_sp = first_sp
-        normalized_items = [
+        accepted_items = [
             {
                 **best,
                 "start": clamped_sp.start,
@@ -610,17 +749,8 @@ def resolve_clips_from_llm_json(
             }
         ]
 
-    normalized_items.sort(key=lambda c: c["virality_score"], reverse=True)
-    accepted_items: list[dict[str, Any]] = []
-    for entry in normalized_items:
-        if _overlaps_existing(entry["start"], entry["end"], accepted_items):
-            continue
-        accepted_items.append(entry)
-        if len(accepted_items) >= max(1, max_clips):
-            break
-
     if not accepted_items:
-        accepted_items = [normalized_items[0]]
+        accepted_items = [raw_resolved[0]]
 
     candidates = [
         ClipCandidate(
@@ -863,6 +993,8 @@ class LiveCuratorAdapter(BlockAdapter):
     ) -> ClipsPlanArtifact:
         eff_request_max = max(max_clips, int(reserve_target_clips or max_clips))
         meta_context = format_metadata_context(meta, captions)
+        pacing_hint = compute_segment_density_hint(transcript, min_clip_sec, max_clip_sec)
+        pacing_line = f"{pacing_hint}\n" if pacing_hint else ""
         full_transcript_text = format_compact_transcript(
             transcript,
             max_chars=cfg.curator_max_prompt_chars * 10,
@@ -881,10 +1013,16 @@ class LiveCuratorAdapter(BlockAdapter):
                 f"{context_prefix}"
                 f"Curate between {min_clips} and {max_clips} primary highlight clips{reserve_note} "
                 f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each, prioritizing complete 1-span story arcs) "
-                f"from the transcript below:\n\n=== TRANSCRIPT ===\n{full_transcript_text}"
+                f"from the transcript below.\n{pacing_line}\n=== TRANSCRIPT ===\n{full_transcript_text}"
             )
             raw_json, used_model = self._invoke_gemini_raw(system_prompt, user_prompt, cfg)
-            return resolve_clips_from_llm_json(
+            strict_count, short_summaries = _inspect_duration_compliance(
+                raw_json,
+                transcript,
+                min_clip_sec=min_clip_sec,
+                max_clip_sec=max_clip_sec,
+            )
+            initial_plan = resolve_clips_from_llm_json(
                 raw_json,
                 transcript,
                 provider="gemini",
@@ -892,8 +1030,64 @@ class LiveCuratorAdapter(BlockAdapter):
                 max_clips=eff_request_max,
                 min_clip_sec=min_clip_sec,
                 max_clip_sec=max_clip_sec,
+                min_clips=min_clips,
                 target_max_clips=max_clips,
             )
+            min_acceptable = max(5.0, float(min_clip_sec) * 0.8)
+            transcript_span = (
+                max(0.0, transcript.segments[-1].end - transcript.segments[0].start)
+                if transcript.segments
+                else 0.0
+            )
+            if (
+                strict_count < min_clips
+                and transcript_span >= min_acceptable
+                and (short_summaries or strict_count == 0)
+            ):
+                hard_ceiling = compute_hard_ceiling_sec(max_clip_sec)
+                rejected_note = (
+                    "; ".join(short_summaries[:6])
+                    or "Selected clips fell outside target duration."
+                )
+                repair_prompt = (
+                    f"{user_prompt}\n\n"
+                    "DURATION CORRECTION REQUIRED:\n"
+                    f"Your previous selection produced only {strict_count} clip(s) meeting the "
+                    f"{min_acceptable:.0f}s minimum acceptable duration (target {min_clip_sec:.0f}–{max_clip_sec:.0f}s, "
+                    f"hard ceiling {hard_ceiling:.0f}s). Rejected short picks: {rejected_note}.\n"
+                    f"Please re-select between {min_clips} and {max_clips} distinct non-overlapping clips "
+                    f"(plus any ranked backups), expanding each span across enough consecutive segments so "
+                    f"(end_sec - start_sec) falls inside {min_clip_sec:.0f}–{max_clip_sec:.0f}s while keeping stories complete."
+                )
+                try:
+                    repair_json, repair_model = self._invoke_gemini_raw(
+                        system_prompt, repair_prompt, cfg
+                    )
+                    repair_strict, _ = _inspect_duration_compliance(
+                        repair_json,
+                        transcript,
+                        min_clip_sec=min_clip_sec,
+                        max_clip_sec=max_clip_sec,
+                    )
+                    repair_plan = resolve_clips_from_llm_json(
+                        repair_json,
+                        transcript,
+                        provider="gemini",
+                        model=repair_model,
+                        max_clips=eff_request_max,
+                        min_clip_sec=min_clip_sec,
+                        max_clip_sec=max_clip_sec,
+                        min_clips=min_clips,
+                        target_max_clips=max_clips,
+                    )
+                    if (repair_strict, len(repair_plan.clips)) > (
+                        strict_count,
+                        len(initial_plan.clips),
+                    ):
+                        return repair_plan
+                except Exception:
+                    pass
+            return initial_plan
 
         # Fallback chunking ONLY when transcript exceeds `curator_max_prompt_chars`
         chunk_budget = max(2000, cfg.curator_max_prompt_chars - len(meta_context) - 1000)
@@ -925,11 +1119,13 @@ class LiveCuratorAdapter(BlockAdapter):
             sub_text = format_compact_transcript(
                 sub_tx, max_chars=cfg.curator_max_prompt_chars, meta=meta
             )
+            sub_hint = compute_segment_density_hint(sub_tx, min_clip_sec, max_clip_sec)
+            sub_hint_line = f"{sub_hint}\n" if sub_hint else ""
             context_prefix = f"{meta_context}\n\n" if meta_context else ""
             user_prompt = (
                 f"{context_prefix}"
                 f"Part {idx}/{len(chunks)}: Curate up to {per_chunk_max} highlight clips "
-                f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each):\n\n{sub_text}"
+                f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each):\n{sub_hint_line}\n{sub_text}"
             )
             chunk_json, used_model = self._invoke_gemini_raw(system_prompt, user_prompt, cfg)
             if isinstance(chunk_json.get("clips"), list):
@@ -943,5 +1139,6 @@ class LiveCuratorAdapter(BlockAdapter):
             max_clips=eff_request_max,
             min_clip_sec=min_clip_sec,
             max_clip_sec=max_clip_sec,
+            min_clips=min_clips,
             target_max_clips=max_clips,
         )

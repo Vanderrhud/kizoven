@@ -11,6 +11,7 @@ from app.blocks.curator import (
     LiveCuratorAdapter,
     build_system_prompt,
     compute_dynamic_clip_ranges,
+    compute_segment_density_hint,
     format_compact_transcript,
     resolve_clips_from_llm_json,
 )
@@ -610,3 +611,226 @@ def test_resolve_clips_multi_span_normalization_and_short_1span_exemption() -> N
     assert plan.clips[1].segment_ids == ["S003", "S004"]
     assert len(plan.clips[2].spans) == 1
     assert plan.clips[2].end - plan.clips[2].start == 7.5
+
+
+def test_prompt_and_density_hint_reflect_fast_vs_slow_transcript_pacing() -> None:
+    fast_segs = [
+        TranscriptSegment(
+            id=f"S{i:03d}",
+            start=round((i - 1) * 1.6, 2),
+            end=round(i * 1.6, 2),
+            text=f"Quick line {i}",
+        )
+        for i in range(1, 31)
+    ]
+    slow_segs = [
+        TranscriptSegment(
+            id=f"S{i:03d}",
+            start=float((i - 1) * 12),
+            end=float(i * 12),
+            text=f"Long monologue block {i}",
+        )
+        for i in range(1, 11)
+    ]
+    fast_tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=fast_segs)
+    slow_tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=slow_segs)
+
+    fast_hint = compute_segment_density_hint(fast_tx, 30.0, 75.0)
+    slow_hint = compute_segment_density_hint(slow_tx, 30.0, 75.0)
+    assert "~1.6s" in fast_hint
+    assert "19–47 consecutive segments" in fast_hint
+    assert "~12.0s" in slow_hint
+    assert "3–6 consecutive segments" in slow_hint
+
+    prompt = build_system_prompt(min_clip_sec=30.0, max_clip_sec=75.0, min_clips=2, max_clips=3)
+    assert "end_sec - start_sec" in prompt
+    assert '"end_segment_id": "S003"' not in prompt
+    assert '"end_segment_id": "S018"' in prompt
+
+
+def test_resolve_clips_all_short_candidates_preserve_multiple_non_overlapping_clips() -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Clip A 15s"),
+        TranscriptSegment(id="S002", start=20.0, end=34.0, text="Clip B 14s"),
+        TranscriptSegment(id="S003", start=40.0, end=56.0, text="Clip C 16s"),
+        TranscriptSegment(id="S004", start=60.0, end=72.0, text="Clip D 12s"),
+        TranscriptSegment(id="S005", start=80.0, end=82.5, text="Micro 2.5s"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    raw = {
+        "clips": [
+            {"title": "Micro", "hook": "M", "virality_score": 99, "spans": [{"start_segment_id": "S005", "end_segment_id": "S005"}]},
+            {"title": "Clip C", "hook": "C", "virality_score": 92, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+            {"title": "Clip A", "hook": "A", "virality_score": 90, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+            {"title": "Clip B", "hook": "B", "virality_score": 88, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+            {"title": "Clip D", "hook": "D", "virality_score": 85, "spans": [{"start_segment_id": "S004", "end_segment_id": "S004"}]},
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw,
+        tx,
+        provider="gemini",
+        model="gemini-flash-lite-latest",
+        max_clips=5,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        min_clips=2,
+        target_max_clips=3,
+    )
+    assert [c.title for c in plan.clips] == ["Clip C", "Clip A", "Clip B"]
+    assert "Micro" not in [c.title for c in plan.clips]
+
+
+def test_resolve_clips_mixed_short_and_valid_tops_up_to_min_clips() -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=0.0, end=40.0, text="Strict 40s arc"),
+        TranscriptSegment(id="S002", start=50.0, end=68.0, text="Short 18s arc"),
+        TranscriptSegment(id="S003", start=80.0, end=96.0, text="Short 16s arc"),
+        TranscriptSegment(id="S004", start=110.0, end=112.0, text="Micro 2s"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    raw = {
+        "clips": [
+            {"title": "Strict 40s", "hook": "S", "virality_score": 89, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+            {"title": "Micro 2s", "hook": "M", "virality_score": 98, "spans": [{"start_segment_id": "S004", "end_segment_id": "S004"}]},
+            {"title": "Short 18s", "hook": "H1", "virality_score": 91, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+            {"title": "Short 16s", "hook": "H2", "virality_score": 84, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw,
+        tx,
+        provider="gemini",
+        model="gemini-flash-latest",
+        max_clips=5,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        min_clips=2,
+        target_max_clips=3,
+    )
+    assert [c.title for c in plan.clips] == ["Strict 40s", "Short 18s"]
+
+
+def test_curator_triggers_single_repair_retry_when_initial_clips_too_short(tmp_path: Path) -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast 1"),
+        TranscriptSegment(id="S002", start=15.0, end=42.0, text="Arc 1 tail"),
+        TranscriptSegment(id="S003", start=50.0, end=66.0, text="Fast 2"),
+        TranscriptSegment(id="S004", start=66.0, end=95.0, text="Arc 2 tail"),
+        TranscriptSegment(id="S005", start=110.0, end=124.0, text="Fast 3"),
+        TranscriptSegment(id="S006", start=124.0, end=158.0, text="Arc 3 tail"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    ws = JobWorkspace(tmp_path, "job_cur_repair")
+    ws.ensure_dirs()
+    ws.write_json_artifact("02_transcript.json", tx)
+    ctx = BlockContext(
+        job_id="job_cur_repair",
+        source_type="external_url",
+        source_uri="https://example.com/repair",
+        title="Fast Dialogue",
+        workspace=ws,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        job_config=JobConfig(min_clips=2, max_clips=3, min_clip_sec=30.0, max_clip_sec=75.0),
+    )
+
+    prompts_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        prompts_seen.append(payload["contents"][0]["parts"][0]["text"])
+        if len(prompts_seen) == 1:
+            clips = [
+                {"title": "Too Short 1", "hook": "H1", "virality_score": 90, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+                {"title": "Too Short 2", "hook": "H2", "virality_score": 88, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+                {"title": "Too Short 3", "hook": "H3", "virality_score": 86, "spans": [{"start_segment_id": "S005", "end_segment_id": "S005"}]},
+            ]
+        else:
+            clips = [
+                {"title": "Repaired 1", "hook": "H1", "virality_score": 92, "spans": [{"start_segment_id": "S001", "end_segment_id": "S002"}]},
+                {"title": "Repaired 2", "hook": "H2", "virality_score": 90, "spans": [{"start_segment_id": "S003", "end_segment_id": "S004"}]},
+                {"title": "Repaired 3", "hook": "H3", "virality_score": 87, "spans": [{"start_segment_id": "S005", "end_segment_id": "S006"}]},
+            ]
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps({"clips": clips})}]}}]},
+        )
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+    )
+    out = adapter.run(ctx)
+    assert len(prompts_seen) == 2
+    assert "Transcript pacing note:" in prompts_seen[0]
+    assert "DURATION CORRECTION REQUIRED" in prompts_seen[1]
+    assert "15.0s" in prompts_seen[1]
+    assert [c.title for c in out.clips] == ["Repaired 1", "Repaired 2", "Repaired 3"]
+    assert all((c.end - c.start) >= 30.0 for c in out.clips)
+
+
+def test_curator_repair_retry_error_degrades_gracefully_to_initial_multi_clip_plan(
+    tmp_path: Path,
+) -> None:
+    segs = [
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast 1"),
+        TranscriptSegment(id="S002", start=20.0, end=35.0, text="Fast 2"),
+        TranscriptSegment(id="S003", start=40.0, end=55.0, text="Fast 3"),
+    ]
+    tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
+    ws = JobWorkspace(tmp_path, "job_cur_repair_err")
+    ws.ensure_dirs()
+    ws.write_json_artifact("02_transcript.json", tx)
+    ctx = BlockContext(
+        job_id="job_cur_repair_err",
+        source_type="external_url",
+        source_uri="https://example.com/repair_err",
+        title="Fast Dialogue Err",
+        workspace=ws,
+        min_clip_sec=30.0,
+        max_clip_sec=75.0,
+        job_config=JobConfig(min_clips=2, max_clips=3, min_clip_sec=30.0, max_clip_sec=75.0),
+    )
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "clips": [
+                                                    {"title": "Short A", "hook": "A", "virality_score": 92, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+                                                    {"title": "Short B", "hook": "B", "virality_score": 90, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+                                                    {"title": "Short C", "hook": "C", "virality_score": 88, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(400, json={"error": {"code": 400, "message": "Invalid repair payload"}})
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+        sleep_fn=lambda _sec: None,
+    )
+    out = adapter.run(ctx)
+    assert calls == 2
+    assert [c.title for c in out.clips] == ["Short A", "Short B", "Short C"]
+
