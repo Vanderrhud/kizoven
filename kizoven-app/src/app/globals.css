@@ -5,85 +5,86 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
- * Kizoven Unified Brand & Design Tokens (ADR-018)
- * 90% neutral elevated surfaces (Light default + Dark mode) paired with
- * 10% single signature accent: Bright Azure (#3B82F6).
+ * Kizoven — Experimental Visual Direction
+ * Modern Futuristic / Clean Sci-Fi / Spatial Minimalism
+ * Obsidian Slate + Electric Sky
  */
 :root {
-  --radius: 0.875rem;
+  --radius: 0.625rem;
 
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --background: #f4f7fa;
+  --foreground: #101923;
   --card: #ffffff;
-  --card-foreground: #0f172a;
+  --card-foreground: #101923;
   --popover: #ffffff;
-  --popover-foreground: #0f172a;
+  --popover-foreground: #101923;
 
-  --primary: #3b82f6;
-  --primary-hover: #2563eb;
+  --primary: #0369a1;
+  --primary-hover: #075985;
   --primary-foreground: #ffffff;
 
-  --secondary: #f1f5f9;
-  --secondary-foreground: #0f172a;
-  --muted: #f1f5f9;
-  --muted-foreground: #475569;
-  --accent: #eff6ff;
-  --accent-foreground: #1d4ed8;
+  --secondary: #eaf0f6;
+  --secondary-foreground: #182634;
+  --muted: #edf2f7;
+  --muted-foreground: #506176;
+  --accent: #e0f2fe;
+  --accent-foreground: #075985;
 
-  --destructive: #ef4444;
-  --border: #e2e8f0;
-  --input: #cbd5e1;
-  --ring: #3b82f6;
+  --destructive: #dc2626;
+  --border: rgba(100, 116, 139, 0.18);
+  --input: #8495a8;
+  --ring: #0284c7;
 
-  --sidebar: #f1f5f9;
-  --sidebar-foreground: #0f172a;
-  --sidebar-primary: #3b82f6;
+  --sidebar: #edf2f7;
+  --sidebar-foreground: #182634;
+  --sidebar-primary: #0369a1;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #e0ecff;
-  --sidebar-accent-foreground: #1d4ed8;
-  --sidebar-border: #e2e8f0;
-  --sidebar-ring: #3b82f6;
+  --sidebar-accent: #e0f2fe;
+  --sidebar-accent-foreground: #075985;
+  --sidebar-border: rgba(100, 116, 139, 0.18);
+  --sidebar-ring: #0284c7;
 
   --shadow-elevated:
-    0 4px 16px -2px rgba(15, 23, 42, 0.06),
-    0 2px 6px -1px rgba(15, 23, 42, 0.04);
+    0 8px 24px -8px rgba(15, 23, 42, 0.08),
+    0 2px 6px -2px rgba(15, 23, 42, 0.04);
 }
 
 .dark {
-  --background: #0b0d12;
-  --foreground: #f8fafc;
-  --card: #13161f;
-  --card-foreground: #f8fafc;
-  --popover: #13161f;
-  --popover-foreground: #f8fafc;
+  --background: #0b1018;
+  --foreground: #eef4fa;
+  --card: #131c28;
+  --card-foreground: #eef4fa;
+  --popover: #192535;
+  --popover-foreground: #eef4fa;
 
-  --primary: #3b82f6;
-  --primary-hover: #60a5fa;
-  --primary-foreground: #ffffff;
+  --primary: #38bdf8;
+  --primary-hover: #7dd3fc;
+  --primary-foreground: #071521;
 
-  --secondary: #1b202c;
-  --secondary-foreground: #f8fafc;
-  --muted: #1b202c;
-  --muted-foreground: #94a3b8;
-  --accent: rgba(59, 130, 246, 0.16);
-  --accent-foreground: #93c5fd;
+  --secondary: #1d2c3b;
+  --secondary-foreground: #dce7f0;
+  --muted: #182331;
+  --muted-foreground: #91a3b7;
+  --accent: rgba(56, 189, 248, 0.12);
+  --accent-foreground: #7dd3fc;
 
   --destructive: #f87171;
-  --border: #232838;
-  --input: #2c3347;
-  --ring: #3b82f6;
+  --border: rgba(148, 163, 184, 0.16);
+  --input: #60778c;
+  --ring: #38bdf8;
 
-  --sidebar: #10121a;
-  --sidebar-foreground: #f8fafc;
-  --sidebar-primary: #3b82f6;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgba(59, 130, 246, 0.18);
-  --sidebar-accent-foreground: #93c5fd;
-  --sidebar-border: #232838;
-  --sidebar-ring: #3b82f6;
+  --sidebar: #0e1520;
+  --sidebar-foreground: #dce7f0;
+  --sidebar-primary: #38bdf8;
+  --sidebar-primary-foreground: #071521;
+  --sidebar-accent: rgba(56, 189, 248, 0.12);
+  --sidebar-accent-foreground: #7dd3fc;
+  --sidebar-border: rgba(148, 163, 184, 0.12);
+  --sidebar-ring: #38bdf8;
 
   --shadow-elevated:
-    0 10px 28px -4px rgba(0, 0, 0, 0.45), 0 2px 8px -2px rgba(0, 0, 0, 0.3);
+    0 12px 32px -8px rgba(0, 0, 0, 0.36),
+    0 2px 8px -2px rgba(0, 0, 0, 0.24);
 }
 
 @theme inline {
@@ -204,15 +205,14 @@ h4,
   font-variant-numeric: tabular-nums;
 }
 
-/* Refined luminous surfaces & hairline rim glow (Light + Dark) */
+/* Existing spatial surfaces — theme-driven */
+
 .studio-surface {
-  border-radius: 1.125rem;
+  border-radius: var(--radius-xl);
   background-color: var(--card);
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--border);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    0 0 0 1px rgba(59, 130, 246, 0.08),
-    0 10px 30px -14px rgba(59, 130, 246, 0.16),
     var(--shadow-elevated);
   transition:
     border-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -221,38 +221,33 @@ h4,
 }
 
 .dark .studio-surface {
-  border-color: rgba(148, 163, 184, 0.14);
+  border-color: var(--border);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 0 0 1px rgba(59, 130, 246, 0.14),
-    0 14px 36px -14px rgba(59, 130, 246, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
     var(--shadow-elevated);
 }
 
 .studio-surface-interactive:hover {
-  border-color: rgba(59, 130, 246, 0.36);
+  border-color: color-mix(in srgb, var(--primary) 36%, transparent);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 0 0 1px rgba(59, 130, 246, 0.18),
-    0 18px 40px -14px rgba(59, 130, 246, 0.26),
+    0 8px 24px -12px color-mix(in srgb, var(--primary) 18%, transparent),
     var(--shadow-elevated);
 }
 
 .dark .studio-surface-interactive:hover {
-  border-color: rgba(59, 130, 246, 0.45);
+  border-color: color-mix(in srgb, var(--primary) 40%, transparent);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 0 0 1px rgba(59, 130, 246, 0.24),
-    0 20px 44px -14px rgba(59, 130, 246, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 28px -12px color-mix(in srgb, var(--primary) 24%, transparent),
     var(--shadow-elevated);
 }
 
 .studio-stage {
-  border-radius: 1.125rem;
-  border: 1px solid rgba(59, 130, 246, 0.22);
+  border-radius: var(--radius-xl);
+  border: 1px solid color-mix(in srgb, var(--primary) 20%, transparent);
   box-shadow:
-    0 0 0 1px rgba(59, 130, 246, 0.1),
-    0 18px 44px -16px rgba(59, 130, 246, 0.28),
+    0 12px 32px -16px color-mix(in srgb, var(--primary) 20%, transparent),
     var(--shadow-elevated);
   transition:
     border-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -266,14 +261,15 @@ h4,
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(59, 130, 246, 0.28) 50%,
+    color-mix(in srgb, var(--primary) 24%, transparent) 50%,
     transparent 100%
   );
 }
 
 .cta-pill {
   border-radius: 9999px;
-  box-shadow: 0 8px 22px -8px rgba(59, 130, 246, 0.58);
+  box-shadow:
+    0 6px 18px -8px color-mix(in srgb, var(--primary) 38%, transparent);
   transition:
     background-color 180ms ease,
     box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -281,6 +277,7 @@ h4,
 }
 
 .cta-pill:hover {
-  box-shadow: 0 12px 28px -6px rgba(59, 130, 246, 0.72);
+  box-shadow:
+    0 8px 24px -8px color-mix(in srgb, var(--primary) 48%, transparent);
   transform: translateY(-1px);
 }
