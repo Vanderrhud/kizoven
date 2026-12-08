@@ -37,6 +37,8 @@ from app.contracts.workspace import (
     InvalidArtifactPathError,
     InvalidJobIdError,
     JobWorkspace,
+    extract_upload_filename,
+    validate_upload_filename,
 )
 
 
@@ -195,6 +197,63 @@ def test_workspace_blocks_traversal_and_writes_atomically(tmp_path: Path) -> Non
 
     ws.cleanup()
     assert not ws.job_dir.exists()
+
+
+@pytest.mark.parametrize("filename", ["episode_terbaru.mp4", "my video (1).mp4"])
+def test_validate_upload_filename_preserves_valid_names(filename: str) -> None:
+    assert validate_upload_filename(filename) == filename
+
+
+@pytest.mark.parametrize(
+    "filename", ["", " \t", ".", "..", "../video.mp4", "sub/video.mp4", "sub\\video.mp4", "a\x00.mp4", "C:video.mp4", "a:b.mp4"]
+)
+def test_validate_upload_filename_rejects_invalid_names(filename: str) -> None:
+    with pytest.raises(InvalidArtifactPathError):
+        validate_upload_filename(filename)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [" video.mp4 ", "uploads/video.mp4", "temp/jobs/job_01/video.mp4", "temp/jobs/job_01/uploads/video.mp4"],
+)
+def test_extract_upload_filename_accepts_supported_refs(uri: str) -> None:
+    assert extract_upload_filename(uri, expected_job_id="job_01") == "video.mp4"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "", " \t", "a\x00.mp4", "/etc/passwd", "~/a.mp4", "C:a.mp4", "sub\\a.mp4",
+        "https://example.com/a.mp4", "../a.mp4", "uploads/./a.mp4", "uploads/../a.mp4",
+        "uploads//a.mp4", "sub/a.mp4", "temp/jobs/invalid job/a.mp4",
+        "temp/jobs/job_01/sub/a.mp4", "temp/jobs/other/a.mp4", "temp/jobs/other/uploads/a.mp4",
+    ],
+)
+def test_extract_upload_filename_rejects_invalid_refs(uri: str) -> None:
+    with pytest.raises(InvalidArtifactPathError):
+        extract_upload_filename(uri, expected_job_id="job_01")
+
+
+def test_workspace_upload_directory_and_symlink_containment(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path, "job_01")
+    ws.ensure_dirs()
+    assert ws.uploads_dir == ws.job_dir / "uploads"
+    assert ws.uploads_dir.is_dir()
+    assert ws.resolve_upload_path("my video (1).mp4") == ws.uploads_dir / "my video (1).mp4"
+
+    root_artifact = ws.resolve_artifact_path("01_meta.json")
+    root_artifact.touch()
+    (ws.uploads_dir / "escape.mp4").symlink_to(root_artifact)
+    with pytest.raises(InvalidArtifactPathError):
+        ws.resolve_upload_path("escape.mp4")
+    with pytest.raises(InvalidArtifactPathError):
+        ws.resolve_upload_path("../01_meta.json")
+
+    other_ws = JobWorkspace(tmp_path, "job_02")
+    other_ws.job_dir.mkdir()
+    other_ws.uploads_dir.symlink_to(ws.uploads_dir, target_is_directory=True)
+    with pytest.raises(InvalidArtifactPathError):
+        other_ws.resolve_upload_path("video.mp4")
 
 
 def test_coarse_caption_artifact_rejects_invalid_cue_bounds() -> None:

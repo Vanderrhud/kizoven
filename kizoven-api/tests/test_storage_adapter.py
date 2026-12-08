@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from app.config import Settings
+from app.contracts.workspace import InvalidArtifactPathError
 from app.storage.adapter import (
     LocalStorageAdapter,
     R2StorageAdapter,
@@ -143,6 +144,25 @@ def test_local_storage_adapter_lifecycle_and_cleanup(tmp_path: Path) -> None:
     assert not job_dir.exists()
 
 
+@pytest.mark.parametrize(
+    ("filename", "encoded"),
+    [("podcast.mp4", "podcast.mp4"), ("my video (1)&.mp4", "my%20video%20%281%29%26.mp4")],
+)
+def test_local_upload_url_uses_upload_namespace(tmp_path: Path, filename: str, encoded: str) -> None:
+    storage = LocalStorageAdapter(tmp_path)
+    upload = storage.get_presigned_upload_url("job_01", filename)
+    assert upload["upload_url"] == f"/api/jobs/job_01/upload-local?filename={encoded}"
+    assert upload["object_key"] == f"temp/jobs/job_01/uploads/{filename}"
+    assert upload["source_uri"] == f"uploads/{filename}"
+    assert (tmp_path / "job_01" / "uploads").is_dir()
+
+
+@pytest.mark.parametrize("filename", ["../01_meta.json", "sub/podcast.mp4"])
+def test_local_upload_url_rejects_invalid_filenames(tmp_path: Path, filename: str) -> None:
+    with pytest.raises(InvalidArtifactPathError):
+        LocalStorageAdapter(tmp_path).get_presigned_upload_url("job_01", filename)
+
+
 def test_r2_storage_zero_disk_cache_json_and_dirty_tracking(tmp_path: Path) -> None:
     with pytest.raises(StorageConfigurationError):
         create_storage_adapter(
@@ -178,7 +198,8 @@ def test_r2_storage_zero_disk_cache_json_and_dirty_tracking(tmp_path: Path) -> N
 
     up = r2.get_presigned_upload_url("job_r2_01", "podcast.mp4")
     assert up["backend"] == "r2"
-    assert up["object_key"] == "temp/jobs/job_r2_01/podcast.mp4"
+    assert up["object_key"] == "temp/jobs/job_r2_01/uploads/podcast.mp4"
+    assert up["source_uri"] == up["object_key"]
     assert "method=put_object" in up["upload_url"]
 
     # Dirty-tracking skips redundant upload when (size, mtime_ns) is unchanged

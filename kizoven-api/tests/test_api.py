@@ -152,7 +152,7 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
             "/api/jobs",
             json={
                 "source_type": "uploaded_media",
-                "source_uri": str(sample_video),
+                "source_uri": "episode_terbaru.mp4",
                 "user_id": "user_01",
                 "min_clip_sec": 15.0,
                 "max_clip_sec": 30.0,
@@ -175,6 +175,13 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
         )
         assert up_res.status_code == 200
         assert up_res.json()["backend"] == "local"
+
+        uploaded = client.put(
+            f"/api/jobs/{job_id}/upload-local",
+            params={"filename": "episode_terbaru.mp4"},
+            content=sample_video.read_bytes(),
+        )
+        assert uploaded.status_code == 200
 
         assert client.get("/api/jobs/job_unknown").status_code == 404
 
@@ -224,6 +231,51 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
         assert deleted.status_code == 200
         assert not (tmp_path / "jobs" / job_id).exists()
         assert client.get(f"/api/jobs/{job_id}").status_code == 404
+    finally:
+        app.state.repo.close()
+
+
+def test_uploaded_media_api_confines_uploads(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client = TestClient(app)
+        for uri in ("/etc/passwd", "../other/a.mp4", "~/a.mp4", "http://127.0.0.1/a.mp4"):
+            response = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": uri})
+            assert response.status_code == 400, uri
+
+        created = client.post(
+            "/api/jobs", json={"source_type": "uploaded_media", "source_uri": "episode.mp4"}
+        )
+        assert created.status_code == 201
+        assert created.json()["source_uri"] == "uploads/episode.mp4"
+        job_id = created.json()["job_id"]
+        job_url = f"/api/jobs/{job_id}"
+
+        for filename in ("../01_meta.json", "sub/file.mp4"):
+            assert client.post(f"{job_url}/upload-url", json={"filename": filename}).status_code == 400
+            assert client.put(f"{job_url}/upload-local", params={"filename": filename}).status_code == 400
+
+        job_dir = app.state.runner.jobs_dir / job_id
+        root_meta = job_dir / "01_meta.json"
+        root_meta.write_bytes(b"original metadata")
+        uploaded = client.put(
+            f"{job_url}/upload-local", params={"filename": "01_meta.json"}, content=b"upload bytes"
+        )
+        assert uploaded.status_code == 200
+        assert uploaded.json() == {
+            "uploaded": True, "filename": "01_meta.json", "source_uri": "uploads/01_meta.json"
+        }
+        assert root_meta.read_bytes() == b"original metadata"
+        assert (job_dir / "uploads" / "01_meta.json").read_bytes() == b"upload bytes"
+
+        youtube = client.post(
+            "/api/jobs",
+            json={"source_type": "youtube_url", "source_uri": "https://youtu.be/video"},
+        )
+        assert youtube.status_code == 201
+        youtube_url = f"/api/jobs/{youtube.json()['job_id']}"
+        assert client.post(f"{youtube_url}/upload-url", json={"filename": "video.mp4"}).status_code == 400
+        assert client.put(f"{youtube_url}/upload-local", params={"filename": "video.mp4"}).status_code == 400
     finally:
         app.state.repo.close()
 
@@ -428,7 +480,7 @@ async def test_single_concurrency_lock_returns_409_and_async_mode_returns_202(
 
         res = client.post(
             "/api/jobs",
-            json={"source_type": "uploaded_media", "source_uri": "/tmp/video.mp4"},
+            json={"source_type": "uploaded_media", "source_uri": "video.mp4"},
         )
         job_id = res.json()["job_id"]
 

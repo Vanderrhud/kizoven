@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -27,6 +27,7 @@ from app.contracts.schemas import (
     MetaArtifact,
     VideoChapter,
 )
+from app.contracts.workspace import extract_upload_filename
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetter = Callable[[str, float], str]
@@ -166,15 +167,36 @@ def _default_ytdlp_bin() -> str:
     return found or "yt-dlp"
 
 
-def _default_http_get(url: str, timeout: float) -> str:
-    with httpx.Client(
-        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
-        timeout=timeout,
-        follow_redirects=True,
-    ) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return resp.text
+def _default_http_get(
+    url: str,
+    timeout: float,
+    *,
+    dns_resolver: DnsResolver = socket.getaddrinfo,
+    max_redirects: int = 5,
+    client_factory: Callable[..., Any] | None = None,
+) -> str:
+    current_url = validate_safe_external_url(url, dns_resolver=dns_resolver)
+    if client_factory is not None:
+        client = client_factory(timeout=timeout, follow_redirects=False)
+    else:
+        client = httpx.Client(
+            transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    with client:
+        for _ in range(max_redirects + 1):
+            resp = client.get(current_url)
+            if 300 <= resp.status_code < 400:
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError("Redirect response missing Location header")
+                next_url = urljoin(current_url, location)
+                current_url = validate_safe_external_url(next_url, dns_resolver=dns_resolver)
+                continue
+            resp.raise_for_status()
+            return resp.text
+    raise ValueError(f"Too many caption redirects (>{max_redirects})")
 
 
 def _is_unsafe_ip(ip_str: str) -> bool:
@@ -595,16 +617,11 @@ class LiveIngestorAdapter(BlockAdapter):
             )
 
     def _resolve_uploaded_path(self, ctx: BlockContext) -> Path:
-        candidate = Path(ctx.source_uri).expanduser()
-        if candidate.is_file():
-            return candidate
-        try:
-            ws_file = ctx.workspace.resolve_artifact_path(Path(ctx.source_uri).name)
-            if ws_file.is_file():
-                return ws_file
-        except Exception:
-            pass
-        raise FileNotFoundError(f"Media file not found: {ctx.source_uri}")
+        safe_name = extract_upload_filename(ctx.source_uri, expected_job_id=ctx.job_id)
+        ws_file = ctx.workspace.resolve_upload_path(safe_name)
+        if ws_file.is_file():
+            return ws_file
+        raise FileNotFoundError(f"Uploaded media file not found: {ctx.source_uri}")
 
     def _ingest_uploaded_media(self, ctx: BlockContext) -> MetaArtifact:
         source_path = self._resolve_uploaded_path(ctx)
@@ -763,7 +780,11 @@ class LiveIngestorAdapter(BlockAdapter):
         lang, is_auto, url = selected
         try:
             validate_safe_external_url(url, dns_resolver=self.dns_resolver)
-            body = self.http_get(url, min(30.0, float(self.timeout_sec)))
+            timeout = min(30.0, float(self.timeout_sec))
+            if self.http_get is _default_http_get:
+                body = _default_http_get(url, timeout, dns_resolver=self.dns_resolver)
+            else:
+                body = self.http_get(url, timeout)
             raw_json = json.loads(body)
         except Exception:
             return None

@@ -6,7 +6,6 @@
 
 ### P0 — Security & Data-Loss Prevention
 
-- 2026-12-08 — [P0-1] Security: path & SSRF hardening (kizoven-api/app/api/routes.py, app/blocks/ingestor.py): restrict uploaded_media path resolution to job upload namespace, isolate local PUT /upload from generated artifacts, and block/validate caption HTTP redirects against SSRF.
 - 2026-12-08 — [P0-3] Artifact overwrite protection on refetch/rerender (kizoven-api/app/compute/adapter.py, app/blocks/clip_fetcher.py, app/blocks/renderer.py): fetch existing 04_clips_raw.json before VPS single-clip rerender to avoid overwriting other clips, stage targeted refetch in temp dir before replacing published raw MP4, and stage rerender MP4/ASS before switching manifest.
 
 ### P1 — State Integrity, Concurrency & Resource Leaks

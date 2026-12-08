@@ -23,7 +23,7 @@ class InvalidArtifactPathError(ValueError):
 
 def validate_job_id(job_id: str) -> str:
     """Ensure job_id contains only safe alphanumeric, underscore, or hyphen characters."""
-    if not job_id or not JOB_ID_PATTERN.match(job_id):
+    if not job_id or not JOB_ID_PATTERN.fullmatch(job_id):
         raise InvalidJobIdError(
             f"Invalid job_id '{job_id}': must match ^[a-zA-Z0-9_-]+$"
         )
@@ -41,6 +41,44 @@ def validate_artifact_rel_path(relative_name: str) -> str:
     if not parts or any(p in (".", "..") for p in parts):
         raise InvalidArtifactPathError("Path traversal ('..') is forbidden")
     return "/".join(parts)
+
+
+def validate_upload_filename(filename: str) -> str:
+    """Validate a single upload filename without changing it."""
+    if (
+        not filename.strip()
+        or filename in (".", "..")
+        or any(char in filename for char in ("\x00", "/", "\\", ":"))
+    ):
+        raise InvalidArtifactPathError("Upload filename must be a single filename component")
+    return filename
+
+
+def extract_upload_filename(source_uri: str, *, expected_job_id: str | None = None) -> str:
+    """Extract a filename from a supported upload reference."""
+    uri = source_uri.strip()
+    parts = uri.split("/")
+    if (
+        not uri
+        or uri.startswith(("/", "~"))
+        or any(char in uri for char in ("\x00", "\\", ":"))
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise InvalidArtifactPathError("Invalid uploaded media source URI")
+
+    match parts:
+        case [filename] | ["uploads", filename]:
+            return validate_upload_filename(filename)
+        case ["temp", "jobs", job_id, filename] | ["temp", "jobs", job_id, "uploads", filename]:
+            try:
+                validate_job_id(job_id)
+            except InvalidJobIdError as exc:
+                raise InvalidArtifactPathError(str(exc)) from exc
+            if expected_job_id is not None and job_id != expected_job_id:
+                raise InvalidArtifactPathError("Uploaded media source URI belongs to another job")
+            return validate_upload_filename(filename)
+        case _:
+            raise InvalidArtifactPathError("Invalid uploaded media source URI")
 
 
 class JobWorkspace:
@@ -62,11 +100,27 @@ class JobWorkspace:
     def output_dir(self) -> Path:
         return self.job_dir / "output"
 
+    @property
+    def uploads_dir(self) -> Path:
+        return self.job_dir / "uploads"
+
     def ensure_dirs(self) -> None:
         """Create the canonical per-job directory structure."""
         self.job_dir.mkdir(parents=True, exist_ok=True)
         self.clips_raw_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    def resolve_upload_path(self, filename: str) -> Path:
+        """Resolve a filename within the job's dedicated upload directory."""
+        safe_name = validate_upload_filename(filename)
+        uploads_root = self.uploads_dir.resolve()
+        if uploads_root != self.jobs_root / self.job_id / "uploads":
+            raise InvalidArtifactPathError("Upload directory must not resolve outside its namespace")
+        candidate = (self.uploads_dir / safe_name).resolve()
+        if not candidate.is_relative_to(uploads_root):
+            raise InvalidArtifactPathError(f"Upload path escapes upload directory: {safe_name}")
+        return candidate
 
     def resolve_artifact_path(self, relative_name: str) -> Path:
         """Resolve a relative artifact path strictly within `jobs/<job_id>/`."""

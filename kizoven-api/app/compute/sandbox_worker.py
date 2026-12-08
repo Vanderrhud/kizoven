@@ -22,7 +22,7 @@ from app.contracts.schemas import (
     RenderManifestArtifact,
     TranscriptArtifact,
 )
-from app.contracts.workspace import JobWorkspace
+from app.contracts.workspace import JobWorkspace, extract_upload_filename
 from app.storage.adapter import R2StorageAdapter, StorageAdapter, create_storage_adapter
 
 RESULT_MARKER = "__AUTOCLIPPER_RESULT__:"
@@ -60,24 +60,21 @@ def _pull_missing_prerequisites(
 
     # Ensure uploaded_media source file is present inside E2B workspace for ingestor/clip_fetcher
     if source_type == "uploaded_media" and block_name in ("ingestor", "clip_fetcher"):
-        filename = Path(source_uri).name or "input.mp4"
-        dest = workspace.resolve_artifact_path(filename)
+        safe_name = extract_upload_filename(source_uri, expected_job_id=job_id)
+        rel_path = f"uploads/{safe_name}"
+        dest = workspace.resolve_upload_path(safe_name)
         if not dest.is_file():
-            pulled = False
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(storage, R2StorageAdapter):
-                temp_key = (
-                    source_uri
-                    if source_uri.startswith(f"temp/jobs/{job_id}/")
-                    else f"temp/jobs/{job_id}/{filename}"
-                )
-                try:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    storage.s3.download_file(storage.bucket_name, temp_key, str(dest))
-                    pulled = True
-                except Exception:
-                    dest.unlink(missing_ok=True)
-            if not pulled and storage.exists(job_id, filename):
-                storage.fetch_file(job_id, filename, dest)
+                for key in (f"temp/jobs/{job_id}/{rel_path}", f"temp/jobs/{job_id}/{safe_name}"):
+                    try:
+                        storage.s3.download_file(storage.bucket_name, key, str(dest))
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                    else:
+                        break
+            if not dest.is_file() and storage.exists(job_id, rel_path):
+                storage.fetch_file(job_id, rel_path, dest)
 
     for req in required_artifacts:
         if not workspace.has_artifact(req) and storage.exists(job_id, req):
@@ -188,6 +185,11 @@ def execute_sandbox_block(
     active_registry = registry or create_default_registry(cfg)
     adapter = active_registry.get_active(block_name)
 
+    skip_files = None
+    if source_type == "uploaded_media":
+        safe_name = extract_upload_filename(source_uri, expected_job_id=job_id)
+        skip_files = {f"uploads/{safe_name}"}
+
     _pull_missing_prerequisites(
         job_id=job_id,
         block_name=block_name,
@@ -219,11 +221,6 @@ def execute_sandbox_block(
     duration_ms = int(round((time.monotonic() - t0) * 1000))
 
     manifest_path = workspace_root / f".sync_{job_id}.json"
-    skip_files = (
-        {Path(source_uri).name or "input.mp4"}
-        if source_type == "uploaded_media"
-        else None
-    )
     artifacts = _dirty_sync_to_storage(
         job_id=job_id,
         block_name=block_name,

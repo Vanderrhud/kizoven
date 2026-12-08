@@ -26,6 +26,7 @@ from app.contracts.schemas import (
     apply_clip_trim_overrides,
     total_spans_duration,
 )
+from app.contracts.workspace import extract_upload_filename
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 SMART_CACHE_MIN_DURATION_SEC = 300.0
@@ -781,19 +782,12 @@ class LiveClipFetcherAdapter(BlockAdapter):
         self._run_cmd(cmd, timeout=timeout, error_prefix="ffmpeg multi-span stitch failed")
 
     def _resolve_media_input(self, ctx: BlockContext, source_uri: str) -> str:
-        """Resolve workspace-synced file or HTTP/HTTPS presigned R2 URL."""
-        if source_uri.startswith(("http://", "https://")):
-            return source_uri
-        p = Path(source_uri).expanduser()
-        if p.is_file():
-            return str(p)
-        try:
-            ws_candidate = ctx.workspace.resolve_artifact_path(p.name)
-            if ws_candidate.is_file():
-                return str(ws_candidate)
-        except Exception:
-            pass
-        raise FileNotFoundError(f"Media source not found: {source_uri}")
+        """Resolve uploaded media synced into the job's upload directory."""
+        safe_name = extract_upload_filename(source_uri, expected_job_id=ctx.job_id)
+        ws_file = ctx.workspace.resolve_upload_path(safe_name)
+        if ws_file.is_file():
+            return str(ws_file)
+        raise FileNotFoundError(f"Uploaded media source not found: {source_uri}")
 
     def _resolve_external_stream_urls(
         self, url: str, cfg: Settings, *, max_height: int | None = None

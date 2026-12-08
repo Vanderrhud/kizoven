@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -41,8 +40,10 @@ from app.contracts.workspace import (
     InvalidArtifactPathError,
     InvalidJobIdError,
     JobWorkspace,
+    extract_upload_filename,
     validate_artifact_rel_path,
     validate_job_id,
+    validate_upload_filename,
 )
 from app.orchestrator.runner import (
     JobNotFoundError,
@@ -257,11 +258,14 @@ def create_job(payload: CreateJobRequest, request: Request) -> Any:
     """Create a new job in PostgreSQL (and initialize local workspace only when `local` storage is active)."""
     runner = _get_runner(request)
     is_url_source = payload.source_type in ("youtube_url", "external_url")
-    normalized_uri = (
-        normalize_external_url(payload.source_uri)
-        if is_url_source
-        else payload.source_uri.strip()
-    )
+    if payload.source_type == "uploaded_media":
+        try:
+            safe_name = extract_upload_filename(payload.source_uri)
+        except InvalidArtifactPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        normalized_uri = f"uploads/{safe_name}"
+    else:
+        normalized_uri = normalize_external_url(payload.source_uri)
 
     if payload.user_id and runner.repo.has_active_duplicate_submission(
         payload.user_id, normalized_uri
@@ -397,11 +401,18 @@ def create_upload_url(
 ) -> dict[str, Any]:
     """Generate a presigned upload URL for `uploaded_media` jobs."""
     runner = _get_runner(request)
-    if runner.repo.get_job(job_id) is None:
+    job = runner.repo.get_job(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-    return runner.storage.get_presigned_upload_url(
-        job_id, filename=payload.filename, expires_sec=payload.expires_sec
-    )
+    if job.get("source_type") != "uploaded_media":
+        raise HTTPException(status_code=400, detail="Upload URL is only available for uploaded_media jobs")
+    try:
+        safe_name = validate_upload_filename(payload.filename)
+        return runner.storage.get_presigned_upload_url(
+            job_id, filename=safe_name, expires_sec=payload.expires_sec
+        )
+    except (InvalidArtifactPathError, InvalidJobIdError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.put("/jobs/{job_id}/upload-local")
@@ -410,22 +421,28 @@ async def upload_local_file(
     request: Request,
     filename: str = Query(default="input.mp4"),
 ) -> dict[str, Any]:
-    """Accept direct binary upload into `jobs/<job_id>/` when `STORAGE_BACKEND=local`."""
+    """Accept direct binary upload into `jobs/<job_id>/uploads/` with local storage."""
     runner = _get_runner(request)
     if runner.storage.backend_name != "local":
         raise HTTPException(
             status_code=400,
             detail="Direct local upload is disabled when STORAGE_BACKEND=r2; use presigned R2 upload_url",
         )
-    if runner.repo.get_job(job_id) is None:
+    job = runner.repo.get_job(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-    safe_name = Path(filename).name or "input.mp4"
-    ws = JobWorkspace(runner.jobs_dir, job_id)
-    ws.ensure_dirs()
-    target = ws.resolve_artifact_path(safe_name)
-    body = await request.body()
+    if job.get("source_type") != "uploaded_media":
+        raise HTTPException(status_code=400, detail="Local upload is only available for uploaded_media jobs")
+    try:
+        safe_name = validate_upload_filename(filename)
+        body = await request.body()
+        ws = JobWorkspace(runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        target = ws.resolve_upload_path(safe_name)
+    except (InvalidArtifactPathError, InvalidJobIdError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     target.write_bytes(body)
-    return {"uploaded": True, "filename": safe_name, "source_uri": str(target)}
+    return {"uploaded": True, "filename": safe_name, "source_uri": f"uploads/{safe_name}"}
 
 
 def _has_rendering_clips(snapshot: dict[str, Any]) -> bool:

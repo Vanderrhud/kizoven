@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from app.blocks.base import BlockContext
 from app.blocks.clip_fetcher import LiveClipFetcherAdapter, compute_buffered_window
 from app.config import Settings
@@ -17,7 +19,7 @@ from app.contracts.schemas import (
     MetaArtifact,
     RawClipsArtifact,
 )
-from app.contracts.workspace import JobWorkspace
+from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 
 
 def test_compute_buffered_window_frame_accurate_and_strict_eof() -> None:
@@ -166,7 +168,7 @@ def test_uploaded_media_jump_cut_multi_span_and_tier2_audio_injection(
 
     ws = JobWorkspace(tmp_path / "jobs", "job_fetch_jump")
     ws.ensure_dirs()
-    shutil.copy2(sample_mp4, ws.resolve_artifact_path("input.mp4"))
+    shutil.copy2(sample_mp4, ws.resolve_upload_path("input.mp4"))
     ws.write_json_artifact(
         "01_meta.json",
         MetaArtifact(
@@ -232,7 +234,7 @@ def test_uploaded_media_jump_cut_multi_span_and_tier2_audio_injection(
     )
     ws2 = JobWorkspace(tmp_path / "jobs", "job_fetch_tier2")
     ws2.ensure_dirs()
-    shutil.copy2(silent_mp4, ws2.resolve_artifact_path("input.mp4"))
+    shutil.copy2(silent_mp4, ws2.resolve_upload_path("input.mp4"))
     subprocess.run(
         [
             "ffmpeg", "-y",
@@ -291,7 +293,7 @@ def test_uploaded_media_jump_cut_multi_span_and_tier2_audio_injection(
     # 3. Genuinely mute uploaded video (`meta.audio_path=None`) validates cleanly with `has_audio=False`
     ws3 = JobWorkspace(tmp_path / "jobs", "job_fetch_mute")
     ws3.ensure_dirs()
-    shutil.copy2(silent_mp4, ws3.resolve_artifact_path("input.mp4"))
+    shutil.copy2(silent_mp4, ws3.resolve_upload_path("input.mp4"))
     ws3.write_json_artifact(
         "01_meta.json",
         MetaArtifact(
@@ -336,6 +338,25 @@ def test_uploaded_media_jump_cut_multi_span_and_tier2_audio_injection(
     )
     assert mute_probe["has_video"] is True
     assert mute_probe["has_audio"] is False
+
+
+def test_clip_fetcher_resolves_uploaded_media_only_inside_uploads(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path / "jobs", "job_01")
+    ws.ensure_dirs()
+    outside_file = tmp_path / "input.mp4"
+    outside_file.touch()
+    ws.resolve_artifact_path("input.mp4").touch()
+    ctx = BlockContext(
+        job_id=ws.job_id, source_type="uploaded_media", source_uri="uploads/input.mp4",
+        title=None, workspace=ws,
+    )
+    adapter = LiveClipFetcherAdapter()
+
+    for uri in (str(outside_file), "http://127.0.0.1/a.mp4", "temp/jobs/other_job/input.mp4"):
+        with pytest.raises(InvalidArtifactPathError):
+            adapter._resolve_media_input(ctx, uri)
+    with pytest.raises(FileNotFoundError, match="Uploaded media source not found"):
+        adapter._resolve_media_input(ctx, ctx.source_uri)
 
 
 def test_external_url_resolves_stream_urls_once_and_uses_ultrafast_ffmpeg(

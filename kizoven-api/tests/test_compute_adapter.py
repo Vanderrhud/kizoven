@@ -27,10 +27,10 @@ from app.compute.adapter import (
     build_app_code_bundle,
     create_compute_adapter,
 )
-from app.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_probe
+from app.compute.sandbox_worker import RESULT_MARKER, _pull_missing_prerequisites, execute_sandbox_probe
 from app.config import Settings
 from app.contracts.schemas import BLOCK_ORDER
-from app.contracts.workspace import JobWorkspace
+from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 from app.storage.adapter import LocalStorageAdapter
 
 
@@ -279,6 +279,45 @@ async def test_e2b_concurrency_limit_gates_simultaneous_jobs(tmp_path: Path) -> 
     assert peak_active <= 2
     assert adapter.active_sandboxes == 0
     assert adapter.max_sandboxes == 2
+
+
+@pytest.mark.parametrize(
+    ("block_name", "source_uri", "object_key", "expected"),
+    [
+        ("ingestor", "uploads/input.mp4", "temp/jobs/job_01/uploads/input.mp4", b"current upload"),
+        ("clip_fetcher", "temp/jobs/job_01/input.mp4", "temp/jobs/job_01/input.mp4", b"legacy upload"),
+        ("ingestor", "temp/jobs/other_job/uploads/input.mp4", "temp/jobs/other_job/uploads/input.mp4", None),
+    ],
+)
+def test_sandbox_worker_pulls_only_job_scoped_uploads(
+    tmp_path: Path, block_name: str, source_uri: str, object_key: str, expected: bytes | None,
+) -> None:
+    from app.storage.adapter import R2StorageAdapter
+    from tests.test_storage_adapter import FakeS3Client
+
+    fake_s3 = FakeS3Client()
+    fake_s3.put_object(Bucket="autoclipper", Key="temp/jobs/job_01/input.mp4", Body=b"legacy upload")
+    fake_s3.put_object(Bucket="autoclipper", Key=object_key, Body=expected or b"other job upload")
+    storage = R2StorageAdapter(
+        account_id="acc", access_key_id="key", secret_access_key="sec",
+        bucket_name="autoclipper", s3_client=fake_s3,
+    )
+    ws = JobWorkspace(tmp_path, "job_01")
+    ws.ensure_dirs()
+    kwargs = dict(
+        job_id=ws.job_id, block_name=block_name, source_type="uploaded_media", source_uri=source_uri,
+        required_artifacts=(), workspace=ws, storage=storage,
+    )
+    dest = ws.resolve_upload_path("input.mp4")
+
+    if expected is None:
+        with pytest.raises(InvalidArtifactPathError):
+            _pull_missing_prerequisites(**kwargs)
+        assert not dest.exists()
+    else:
+        _pull_missing_prerequisites(**kwargs)
+        assert dest.read_bytes() == expected
+    assert not (ws.job_dir / "input.mp4").exists()
 
 
 def test_sandbox_worker_dirty_sync_r2_and_post_render_raw_cleanup(

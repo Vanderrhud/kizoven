@@ -10,6 +10,7 @@ import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
 
 import boto3
 import urllib3.util.connection as _urllib3_connection
@@ -22,6 +23,7 @@ from app.contracts.workspace import (
     JobWorkspace,
     validate_artifact_rel_path,
     validate_job_id,
+    validate_upload_filename,
 )
 
 
@@ -63,6 +65,7 @@ def is_temp_artifact(rel_path: str) -> bool:
         or norm == "01_audio.mp3"
         or norm.startswith("input.")
         or norm.startswith("temp/")
+        or norm.startswith("uploads/")
     )
 
 
@@ -196,15 +199,16 @@ class LocalStorageAdapter(StorageAdapter):
     def get_presigned_upload_url(
         self, job_id: str, filename: str = "input.mp4", expires_sec: int = 3600
     ) -> dict[str, Any]:
+        safe_name = validate_upload_filename(filename)
         ws = self._ws(job_id)
         ws.ensure_dirs()
-        safe_name = Path(filename).name or "input.mp4"
-        target = ws.resolve_artifact_path(safe_name)
+        ws.resolve_upload_path(safe_name)
+        source_uri = f"uploads/{safe_name}"
         return {
             "backend": "local",
-            "upload_url": f"/api/jobs/{job_id}/upload-local?filename={safe_name}",
-            "object_key": build_object_key(job_id, safe_name),
-            "source_uri": str(target),
+            "upload_url": f"/api/jobs/{job_id}/upload-local?filename={quote(safe_name, safe='')}",
+            "object_key": build_object_key(job_id, source_uri),
+            "source_uri": source_uri,
             "expires_sec": expires_sec,
         }
 
@@ -428,8 +432,8 @@ class R2StorageAdapter(StorageAdapter):
     def get_presigned_upload_url(
         self, job_id: str, filename: str = "input.mp4", expires_sec: int = 3600
     ) -> dict[str, Any]:
-        safe_name = Path(filename).name or "input.mp4"
-        key = f"temp/jobs/{validate_job_id(job_id)}/{safe_name}"
+        safe_name = validate_upload_filename(filename)
+        key = build_object_key(job_id, f"uploads/{safe_name}")
         url = self.s3.generate_presigned_url(
             "put_object",
             Params={"Bucket": self.bucket_name, "Key": key},

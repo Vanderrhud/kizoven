@@ -7,11 +7,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from app.blocks.base import BlockContext
 from app.blocks.ingestor import (
     LiveIngestorAdapter,
+    _default_http_get,
     clean_description_summary,
     extract_chapters,
     extract_heatmap_peaks,
@@ -22,7 +24,7 @@ from app.blocks.ingestor import (
     validate_safe_external_url,
 )
 from app.contracts.schemas import CoarseCaptionArtifact, MetaArtifact
-from app.contracts.workspace import JobWorkspace
+from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 
 
 def _fake_public_dns(host: str, port: Any = None) -> list[Any]:
@@ -146,6 +148,88 @@ def test_caption_anti_tlang_noise_stripping_and_overlap_clamping() -> None:
     assert artifact.segments[0].end == 3.0  # clamped to next cue's start!
     assert artifact.segments[1].text == "to the show!"
     assert "AUDIENCE" not in artifact.segments[1].text
+
+
+@pytest.mark.parametrize(
+    ("location", "error", "request_count"),
+    [
+        ("http://127.0.0.1/cap", "Blocked unsafe SSRF", 1),
+        ("http://169.254.169.254/cap", "Blocked unsafe SSRF", 1),
+        ("http://captions.internal/cap", "Blocked unsafe SSRF", 1),
+        ("https://private-dns.example/cap", "Blocked unsafe SSRF", 1),
+        ("/cap", r"Too many caption redirects \(>5\)", 6),
+        (None, "Redirect response missing Location header", 1),
+    ],
+)
+def test_caption_fetch_rejects_unsafe_redirects_and_degrades(
+    monkeypatch: pytest.MonkeyPatch, location: str | None, error: str, request_count: int,
+) -> None:
+    url = "https://captions.example/cap"
+    requested: list[str] = []
+
+    def dns_resolver(host: str, port: Any = None) -> list[Any]:
+        if host == "private-dns.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))]
+        return _fake_public_dns(host, port)
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        headers = {"location": location} if location is not None else {}
+        return httpx.Response(302, headers=headers)
+
+    client_type = httpx.Client
+
+    def client_factory(**kwargs: Any) -> httpx.Client:
+        assert kwargs["follow_redirects"] is False
+        kwargs["transport"] = httpx.MockTransport(handle_request)
+        return client_type(**kwargs)
+
+    with pytest.raises(ValueError, match=error):
+        _default_http_get(url, 1.0, dns_resolver=dns_resolver, client_factory=client_factory)
+    assert requested == [url] * request_count
+
+    requested.clear()
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    adapter = LiveIngestorAdapter(dns_resolver=dns_resolver)
+    info = {"subtitles": {"en": [{"ext": "json3", "url": url}]}}
+    assert adapter._try_fetch_captions(info) is None
+    assert requested == [url] * request_count
+
+
+def test_caption_fetch_parses_captions_after_public_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    url = "https://captions.example/start"
+    requested: list[str] = []
+    resolved: list[str] = []
+
+    def dns_resolver(host: str, port: Any = None) -> list[Any]:
+        resolved.append(host)
+        return _fake_public_dns(host, port)
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/next"})
+        if request.url.path == "/next":
+            return httpx.Response(302, headers={"location": "https://cdn.example/captions"})
+        return httpx.Response(200, json={
+            "events": [{"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "Hello there"}]}]
+        })
+
+    client_type = httpx.Client
+
+    def client_factory(**kwargs: Any) -> httpx.Client:
+        assert kwargs["follow_redirects"] is False
+        kwargs["transport"] = httpx.MockTransport(handle_request)
+        return client_type(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    adapter = LiveIngestorAdapter(dns_resolver=dns_resolver)
+    info = {"subtitles": {"en": [{"ext": "json3", "url": url}]}}
+    captions = adapter._try_fetch_captions(info, duration_sec=10.0)
+    assert isinstance(captions, CoarseCaptionArtifact)
+    assert captions.segments[0].text == "Hello there"
+    assert requested == [url, "https://captions.example/next", "https://cdn.example/captions"]
+    assert resolved == ["captions.example", "captions.example", "captions.example", "cdn.example"]
 
 
 def test_metadata_treasure_extractors_and_original_audio_selector() -> None:
@@ -283,7 +367,7 @@ def test_uploaded_media_real_ffmpeg_and_missing_file(tmp_path: Path) -> None:
     sample_mp4 = _generate_sample_media(tmp_path / "sample_talk.mp4", duration_sec=11.0)
     ws_up = JobWorkspace(tmp_path / "jobs", "job_upload_01")
     ws_up.ensure_dirs()
-    shutil.copy2(sample_mp4, ws_up.resolve_artifact_path("input.mp4"))
+    shutil.copy2(sample_mp4, ws_up.resolve_upload_path("input.mp4"))
 
     adapter = LiveIngestorAdapter()
     ctx_up = BlockContext(
@@ -305,12 +389,33 @@ def test_uploaded_media_real_ffmpeg_and_missing_file(tmp_path: Path) -> None:
     ctx_missing = BlockContext(
         job_id="job_upload_01",
         source_type="uploaded_media",
-        source_uri=str(tmp_path / "missing.mp4"),
+        source_uri="uploads/missing.mp4",
         title="Missing",
         workspace=ws_up,
     )
     with pytest.raises(FileNotFoundError):
         adapter.run(ctx_missing)
+
+
+def test_ingestor_resolves_uploaded_media_only_inside_uploads(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path / "jobs", "job_01")
+    ws.ensure_dirs()
+    outside_file = tmp_path / "input.mp4"
+    outside_file.touch()
+    ws.resolve_artifact_path("input.mp4").touch()
+    adapter = LiveIngestorAdapter()
+
+    for uri, error in (
+        (str(outside_file), InvalidArtifactPathError),
+        ("temp/jobs/other_job/input.mp4", InvalidArtifactPathError),
+        ("input.mp4", FileNotFoundError),
+    ):
+        ctx = BlockContext(
+            job_id=ws.job_id, source_type="uploaded_media", source_uri=uri,
+            title=None, workspace=ws,
+        )
+        with pytest.raises(error):
+            adapter._resolve_uploaded_path(ctx)
 
 
 def test_uploaded_mute_video_without_audio_stream_ingests_cleanly(tmp_path: Path) -> None:
@@ -334,7 +439,7 @@ def test_uploaded_mute_video_without_audio_stream_ingests_cleanly(tmp_path: Path
     )
     ws_mute = JobWorkspace(tmp_path / "jobs", "job_upload_mute")
     ws_mute.ensure_dirs()
-    shutil.copy2(mute_mp4, ws_mute.resolve_artifact_path("input.mp4"))
+    shutil.copy2(mute_mp4, ws_mute.resolve_upload_path("input.mp4"))
 
     adapter = LiveIngestorAdapter()
     ctx = BlockContext(
@@ -366,7 +471,7 @@ def test_uploaded_audio_only_file_rejected_early(tmp_path: Path) -> None:
     )
     ws_aud = JobWorkspace(tmp_path / "jobs", "job_audio_only")
     ws_aud.ensure_dirs()
-    shutil.copy2(audio_mp3, ws_aud.resolve_artifact_path("input.mp3"))
+    shutil.copy2(audio_mp3, ws_aud.resolve_upload_path("input.mp3"))
 
     adapter = LiveIngestorAdapter()
     ctx = BlockContext(
