@@ -701,23 +701,43 @@ class JobRepository:
             ).fetchone()
             return self._normalize_clip_row(dict(row)) if row is not None else None
 
+    @staticmethod
+    def _has_queued_clip_rerender(
+        conn: psycopg.Connection[dict[str, Any]], job_id: str, clip_id: str
+    ) -> bool:
+        return conn.execute(
+            """
+            SELECT 1 FROM job_queue
+            WHERE job_id = %s AND status = 'queued' AND starts_with(action, %s)
+            LIMIT 1
+            """,
+            (job_id, f"rerender_clip:{clip_id}:"),
+        ).fetchone() is not None
+
     def upsert_job_clip(
         self,
         job_id: str,
         user_id: str | None,
         clip: dict[str, Any],
+        *,
+        preserve_rendering_if_queued: bool = False,
     ) -> dict[str, Any]:
         """Insert or update a single clip row in `job_clips` without deleting sibling clips."""
         now = _utc_now()
         clip_id = str(clip["clip_id"])
         hashtags = clip.get("hashtags") or []
-        overrides = clip.get("overrides") or {}
+        has_explicit_overrides = "overrides" in clip and clip["overrides"] is not None
+        update_overrides = "overrides = EXCLUDED.overrides," if has_explicit_overrides else ""
+        render_status = str(clip.get("render_status") or "ready")
+        render_error = clip.get("render_error")
         created_at = str(clip.get("created_at") or now)
         updated_at = str(clip.get("updated_at") or now)
         with self._connect() as conn:
             conn.execute("SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+            if preserve_rendering_if_queued and self._has_queued_clip_rerender(conn, job_id, clip_id):
+                render_status, render_error = "rendering", None
             conn.execute(
-                """
+                f"""
                 INSERT INTO job_clips (
                     clip_id, job_id, user_id, title, hook, reason, virality_score,
                     is_heatmap_peak, duration_sec, video_key, subtitle_key, poster_key,
@@ -739,7 +759,7 @@ class JobRepository:
                     social_caption = COALESCE(EXCLUDED.social_caption, job_clips.social_caption),
                     hashtags = EXCLUDED.hashtags,
                     file_size_bytes = EXCLUDED.file_size_bytes,
-                    overrides = COALESCE(EXCLUDED.overrides, job_clips.overrides),
+                    {update_overrides}
                     render_status = EXCLUDED.render_status,
                     render_error = EXCLUDED.render_error,
                     updated_at = EXCLUDED.updated_at
@@ -760,9 +780,9 @@ class JobRepository:
                     clip.get("social_caption"),
                     json.dumps(list(hashtags)),
                     int(clip.get("file_size_bytes") or 0),
-                    json.dumps(dict(overrides)),
-                    str(clip.get("render_status") or "ready"),
-                    clip.get("render_error"),
+                    json.dumps(dict(clip["overrides"])) if has_explicit_overrides else "{}",
+                    render_status,
+                    render_error,
                     created_at,
                     updated_at,
                 ),
@@ -779,6 +799,7 @@ class JobRepository:
         render_status: str,
         render_error: str | None = None,
         overrides: dict[str, Any] | None = None,
+        preserve_rendering_if_queued: bool = False,
     ) -> dict[str, Any] | None:
         """Update `render_status`, `render_error`, and optionally `overrides` on a single clip."""
         now = _utc_now()
@@ -788,6 +809,8 @@ class JobRepository:
             ).fetchone()
             if row is None:
                 return None
+            if preserve_rendering_if_queued and self._has_queued_clip_rerender(conn, job_id, clip_id):
+                render_status, render_error = "rendering", None
             if overrides is not None:
                 conn.execute(
                     """
@@ -895,6 +918,28 @@ class JobRepository:
             cur = conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
             return (cur.rowcount or 0) > 0
 
+    @staticmethod
+    def _fail_orphaned_clip_renders(
+        conn: psycopg.Connection[dict[str, Any]], job_ids: list[str], reason: str, now: str
+    ) -> set[str]:
+        rows = conn.execute(
+            """
+            UPDATE job_clips jc
+            SET render_status = 'failed',
+                render_error = COALESCE(jc.render_error, %s),
+                updated_at = %s
+            WHERE jc.job_id = ANY(%s) AND jc.render_status = 'rendering'
+              AND NOT EXISTS (
+                  SELECT 1 FROM job_queue jq
+                  WHERE jq.job_id = jc.job_id AND jq.status = 'queued'
+                    AND starts_with(jq.action, 'rerender_clip:' || jc.clip_id || ':')
+              )
+            RETURNING jc.job_id
+            """,
+            (reason, now, job_ids),
+        ).fetchall()
+        return {row["job_id"] for row in rows}
+
     def recover_orphaned_jobs(
         self, reason: str = "Interrupted by server restart"
     ) -> int:
@@ -906,6 +951,7 @@ class JobRepository:
                 SELECT job_id FROM jobs
                 WHERE status = 'running'
                    OR job_id IN (SELECT job_id FROM job_blocks WHERE status = 'running')
+                   OR job_id IN (SELECT job_id FROM job_clips WHERE render_status = 'rendering')
                    OR job_id IN (SELECT job_id FROM job_queue WHERE status = 'claimed')
                 ORDER BY job_id FOR UPDATE
                 """
@@ -923,26 +969,31 @@ class JobRepository:
                 """,
                 (reason, now, job_ids),
             )
-            conn.execute(
+            recovered = self._fail_orphaned_clip_renders(conn, job_ids, reason, now)
+            queue_rows = conn.execute(
                 """
                 UPDATE job_queue
                 SET status = 'failed',
                     error_message = COALESCE(error_message, %s),
                     updated_at = %s
                 WHERE status = 'claimed' AND job_id = ANY(%s)
+                RETURNING job_id
                 """,
                 (reason, now, job_ids),
-            )
-            cur = conn.execute(
+            ).fetchall()
+            job_rows = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'failed',
                     updated_at = %s
                 WHERE status = 'running' AND job_id = ANY(%s)
+                RETURNING job_id
                 """,
                 (now, job_ids),
-            )
-            return int(cur.rowcount or 0)
+            ).fetchall()
+            recovered.update(row["job_id"] for row in queue_rows)
+            recovered.update(row["job_id"] for row in job_rows)
+            return len(recovered)
 
     def reconcile_stale_jobs(
         self,
@@ -959,24 +1010,18 @@ class JobRepository:
         excluded = set(exclude_job_ids)
         reconciled: list[str] = []
         with self._connect() as conn:
-            stale_job_rows = conn.execute(
+            candidates = conn.execute(
                 """
-                SELECT job_id FROM jobs
-                WHERE status = 'running' AND updated_at < %s
+                SELECT job_id FROM jobs WHERE status = 'running' AND updated_at < %s
+                UNION
+                SELECT job_id FROM job_queue WHERE status = 'claimed' AND updated_at < %s
+                UNION
+                SELECT job_id FROM job_clips
+                WHERE render_status = 'rendering' AND COALESCE(updated_at, created_at) < %s
                 """,
-                (cutoff,),
+                (cutoff, cutoff, cutoff),
             ).fetchall()
-            stale_queue_rows = conn.execute(
-                """
-                SELECT DISTINCT job_id FROM job_queue
-                WHERE status = 'claimed' AND updated_at < %s
-                """,
-                (cutoff,),
-            ).fetchall()
-
-            candidate_ids = {str(r["job_id"]) for r in stale_job_rows} | {
-                str(r["job_id"]) for r in stale_queue_rows
-            }
+            candidate_ids = {row["job_id"] for row in candidates}
             for jid in sorted(candidate_ids):
                 if jid in excluded:
                     continue
@@ -985,7 +1030,7 @@ class JobRepository:
                 ).fetchone()
                 if row is None:
                     continue
-                conn.execute(
+                blocks = conn.execute(
                     """
                     UPDATE job_blocks
                     SET status = 'failed',
@@ -995,7 +1040,8 @@ class JobRepository:
                     """,
                     (reason, now, jid),
                 )
-                conn.execute(
+                clips = self._fail_orphaned_clip_renders(conn, [jid], reason, now)
+                queue = conn.execute(
                     """
                     UPDATE job_queue
                     SET status = 'failed',
@@ -1014,7 +1060,7 @@ class JobRepository:
                     """,
                     (now, jid),
                 )
-                if (cur.rowcount or 0) > 0:
+                if blocks.rowcount or clips or queue.rowcount or cur.rowcount:
                     reconciled.append(jid)
         return reconciled
 
@@ -1057,7 +1103,7 @@ class JobRepository:
             existing = conn.execute(
                 """
                 SELECT * FROM job_queue
-                WHERE job_id = %s AND action = %s AND status IN ('queued', 'claimed')
+                WHERE job_id = %s AND action = %s AND status = 'queued'
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (job_id, action),
@@ -1158,20 +1204,27 @@ class JobRepository:
         with self._connect() as conn:
             row = conn.execute(
                 """
+                WITH candidate AS (
+                    SELECT q.queue_id
+                    FROM job_queue q
+                    JOIN jobs j ON j.job_id = q.job_id
+                    WHERE q.status = 'queued'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM job_queue q2
+                          WHERE q2.job_id = q.job_id AND q2.status = 'claimed'
+                      )
+                    ORDER BY q.created_at ASC, q.queue_id ASC
+                    FOR UPDATE OF j, q SKIP LOCKED
+                    LIMIT 1
+                )
                 UPDATE job_queue
                 SET status = 'claimed',
                     worker_id = %s,
                     heartbeat_at = %s,
                     updated_at = %s
-                WHERE queue_id = (
-                    SELECT queue_id
-                    FROM job_queue
-                    WHERE status = 'queued'
-                    ORDER BY created_at ASC
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT 1
-                )
-                RETURNING *
+                FROM candidate
+                WHERE job_queue.queue_id = candidate.queue_id
+                RETURNING job_queue.*
                 """,
                 (worker_id, now, now),
             ).fetchone()

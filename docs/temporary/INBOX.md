@@ -6,7 +6,6 @@
 
 ### P1 — State Integrity, Concurrency & Resource Leaks
 
-- 2026-12-08 — [P1-2] JobRunner resilience (kizoven-api/app/orchestrator/runner.py): fix concurrent single-clip rerender override race, add missing dispatcher wake-up after sync run_all/run_block, prevent stranded queued job on run_block prerequisite failure, prevent drain_queue_once backlog over-claiming before sandbox slot reservation, handle silent manifest errors leaving rerendered clips stuck in rendering, and scope multi-worker startup_recover leases (deferrable while single-worker).
 - 2026-12-08 — [P1-3] Compute & LLM adapter resilience (kizoven-api/app/compute/adapter.py, app/llm/adapter.py): shield E2B sandbox factory against cancellation leaks, retain LocalComputeAdapter semaphore until worker thread exits on cancel, surface sandbox kill() failures in cancel_job, parse JSON before markdown-fence regex in extract_json_dict, and validate non-dict LLM response envelopes as ValueError for failover.
 
 ### P2 — Media Pipeline Edge Cases
@@ -25,6 +24,7 @@
 - 2026-12-07 — Evaluate dedicated yt-dlp proxy (YTDLP_PROXY) for live SaaS launch (external URL probing is routed through E2B sandbox for pre-production).
 - 2026-12-06 — Evaluate hosting providers and deployment topology.
 - 2026-12-06 — Verify project setup, build, and testing instructions in a clean development environment.
+- 2026-12-08 — Scope multi-worker startup_recover leases and heartbeat renewal once multi-worker deployment topology is defined (deferred from P1-2 while single-worker).
 - 2026-12-06 — Evaluate Image Upscaler architecture.
 
 ## In Progress

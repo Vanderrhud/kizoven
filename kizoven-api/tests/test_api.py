@@ -1,12 +1,14 @@
 """API, zero-disk R2 artifact serving, `1 User = 1 Active Job`, `job_clips`, SSE, Review Mode, and workbench UI tests."""
 
+import asyncio
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -23,6 +25,13 @@ from app.blocks.stubs import (
 )
 from app.config import Settings
 from app.main import create_app
+from app.orchestrator.runner import (
+    JobNotFoundError,
+    JobRunner,
+    UnknownBlockError,
+    UserActiveJobLimitError,
+    WorkerBusyError,
+)
 from app.storage.adapter import R2StorageAdapter
 from app.storage.db import JobRepository
 from tests.test_storage_adapter import FakeS3Client
@@ -1973,3 +1982,325 @@ def test_rerender_loads_artifacts_before_transaction_and_drains_after_commit(ato
     assert response.json()["clips"][0]["render_status"] == "rendering"
     assert response.json()["clips"][0]["overrides"]["framing_mode"] == "fit_blur"
     drained.assert_called_once_with()
+
+
+def _render_manifest(clip_id):
+    return {
+        "renderer_adapter": "test",
+        "outputs": [{
+            "clip_id": clip_id,
+            "subtitle_path": "clips_out/render.ass",
+            "output_path": "clips_out/render.mp4",
+            "duration_sec": 4.0,
+            "file_size_bytes": 128,
+        }],
+    }
+
+
+def _job_queue_rows(repo, job_id):
+    with repo._connect() as conn:
+        return conn.execute(
+            "SELECT * FROM job_queue WHERE job_id = %s ORDER BY created_at, queue_id", (job_id,),
+        ).fetchall()
+
+
+@pytest.mark.parametrize("manifest, message", [
+    ("missing", "missing after rerendering clip 'clip_01'"),
+    ("corrupt", "Invalid render manifest '06_render_manifest.json' for clip 'clip_01'"),
+    ("other", "missing output entry for clip 'clip_01'"),
+])
+def test_rerender_manifest_failure_is_persisted_and_broadcast(atomic_api_job, monkeypatch, manifest, message):
+    _, runner, job_id = atomic_api_job
+    name = "06_render_manifest.json"
+    if manifest == "corrupt":
+        runner._build_workspace(job_id).resolve_artifact_path(name).write_text("{", encoding="utf-8")
+    elif manifest == "other":
+        runner.storage.write_json(job_id, name, _render_manifest("clip_02"))
+    monkeypatch.setattr(runner.compute, "execute_media_batch", AsyncMock())
+
+    async def run():
+        events = runner.subscribe(job_id)
+        runner.request_clip_rerender(job_id, "clip_01", lambda job, clip: (clip["overrides"], "renderer"))
+        assert await runner.drain_queue_once() == 1
+        await asyncio.gather(*runner._active_tasks)
+        snapshots = []
+        while not events.empty():
+            snapshots.append(events.get_nowait())
+        clip = snapshots[-1]["clips"][0]
+        assert snapshots[-1]["status"] == "completed"
+        assert clip["render_status"] == "failed"
+        assert message in clip["render_error"] and name in clip["render_error"]
+        queue, = _job_queue_rows(runner.repo, job_id)
+        assert queue["status"] == "failed"
+        assert queue["error_message"] == clip["render_error"]
+
+    asyncio.run(run())
+
+
+def test_patch_and_followup_during_inflight_rerender(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    url = f"/api/jobs/{job_id}/clips/clip_01"
+
+    async def run():
+        started = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        presets = []
+
+        async def render(block_names, ctx, registry, storage, **kwargs):
+            index = len(presets)
+            presets.append(ctx.clip_overrides.subtitle_preset)
+            started[index].set()
+            await release[index].wait()
+            storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+
+        monkeypatch.setattr(runner.compute, "execute_media_batch", render)
+        events = runner.subscribe(job_id)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.post(f"{url}/rerender", json={})).status_code == 202
+            await asyncio.wait_for(started[0].wait(), 5)
+            edit = await client.patch(url, json={"subtitle_preset": "clean_karaoke"})
+            assert edit.status_code == 200
+            assert (await client.post(f"{url}/rerender", json={})).status_code == 202
+            assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["claimed", "queued"]
+            release[0].set()
+            await asyncio.wait_for(started[1].wait(), 5)
+            assert presets == ["viral_pop", "clean_karaoke"]
+            while not events.empty():
+                assert events.get_nowait()["clips"][0]["render_status"] == "rendering"
+            assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["completed", "claimed"]
+            # Commit one last editor PATCH after the worker has built its manifest summary.
+            upsert = runner.repo.upsert_job_clip
+
+            def patch_before_upsert(*args, **kwargs):
+                response = TestClient(app).patch(url, json={"framing_mode": "fit_blur"})
+                assert response.status_code == 200
+                return upsert(*args, **kwargs)
+
+            monkeypatch.setattr(runner.repo, "upsert_job_clip", patch_before_upsert)
+            release[1].set()
+            await asyncio.gather(*runner._active_tasks)
+        clip = runner.repo.get_job_clip(job_id, "clip_01")
+        assert clip["render_status"] == "ready"
+        assert clip["overrides"]["subtitle_preset"] == "clean_karaoke"
+        assert clip["overrides"]["framing_mode"] == "fit_blur"
+        assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["completed", "completed"]
+
+    asyncio.run(run())
+
+
+def test_missing_block_prerequisite_sync_and_queued(tmp_path):
+    app = _make_app(tmp_path)
+    runner = app.state.runner
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            created = await client.post("/api/jobs", json={
+                "source_type": "youtube_url", "source_uri": "https://youtu.be/missing_transcript",
+            })
+            assert created.status_code == 201
+            job_id = created.json()["job_id"]
+            url = f"/api/jobs/{job_id}/run/curator"
+            original = runner.repo.get_job(job_id)
+            assert original["status"] == "created"
+            response = await client.post(url)
+            assert response.status_code == 400 and "02_transcript.json" in response.text
+            assert runner.repo.get_job(job_id) == original
+            assert _job_queue_rows(runner.repo, job_id) == []
+
+            assert (await client.post(url, params={"async_mode": "true"})).status_code == 202
+            await asyncio.gather(*runner._active_tasks)
+            job = runner.repo.get_job(job_id)
+            block = next(b for b in job["blocks"] if b["block_name"] == "curator")
+            queue, = _job_queue_rows(runner.repo, job_id)
+            assert (queue["status"], block["status"], job["status"]) == ("failed", "failed", "failed")
+            assert "02_transcript.json" in queue["error_message"]
+            assert queue["error_message"] == block["error_message"]
+            assert (await client.delete(f"/api/jobs/{job_id}")).status_code == 200
+
+    try:
+        asyncio.run(run())
+    finally:
+        runner.repo.close()
+
+
+@pytest.mark.parametrize("method", ["run_all", "run_block"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_sync_execution_wakes_dispatcher_after_unlock(atomic_api_job, monkeypatch, method, fail):
+    _, runner, job_id = atomic_api_job
+    other = "job_sync"
+    runner.repo.create_job(job_id=other, source_type="uploaded_media", source_uri="other.mp4",
+                           title="Sync", block_defaults=runner.registry.list_blocks())
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def compute(blocks, ctx, registry, storage, **kwargs):
+            if ctx.job_id == other:
+                started.set()
+                await release.wait()
+                if fail:
+                    raise RuntimeError("sync compute failed")
+            else:
+                assert not runner._lock.locked()
+                assert other not in runner._live_job_counts
+                storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+
+        monkeypatch.setattr(runner.compute, "execute_media_batch", compute)
+        monkeypatch.setattr(runner.compute, "execute_block", compute)
+        work = runner.run_block(other, "ingestor") if method == "run_block" else runner.run_all(other)
+        task = asyncio.create_task(work)
+        await asyncio.wait_for(started.wait(), 5)
+        runner.request_clip_rerender(job_id, "clip_01", lambda job, clip: (clip["overrides"], "renderer"))
+        assert await runner._dispatcher_task == 0
+        with pytest.raises(WorkerBusyError):
+            await runner.run_block(job_id, "ingestor")
+        with pytest.raises(WorkerBusyError):
+            await runner.run_all(job_id)
+        with pytest.raises(JobNotFoundError):
+            await runner.run_all("missing_job")
+        with pytest.raises(UnknownBlockError):
+            await runner.run_block(job_id, "unknown")
+        with monkeypatch.context() as patch:
+            patch.setattr(runner, "_enforce_user_active_limit", Mock(side_effect=UserActiveJobLimitError()))
+            with pytest.raises(UserActiveJobLimitError):
+                await runner.run_all(job_id)
+        assert runner._live_job_counts == {other: 1}
+        assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["queued"]
+        release.set()
+        if fail:
+            with pytest.raises(RuntimeError, match="sync compute failed"):
+                await task
+        else:
+            await task
+        await runner._dispatcher_task
+        await asyncio.gather(*runner._active_tasks)
+        assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["completed"]
+        assert runner._live_job_counts == {}
+
+    try:
+        asyncio.run(run())
+    finally:
+        runner.repo.delete_job(other)
+
+
+@pytest.mark.parametrize("capacity,external,locked", [
+    (1, 0, False), (2, 0, False), (2, 1, False), (2, 0, True), (1, 0, True),
+])
+def test_queue_reservations_track_backlog_and_compute_entry(tmp_path, monkeypatch, capacity, external, locked):
+    repo = Mock()
+    jobs = {f"job_{i}": {
+        "job_id": f"job_{i}", "status": "queued", "title": "queued job",
+        "source_type": "uploaded_media", "source_uri": "input.mp4", "blocks": [],
+    } for i in range(4)}
+    backlog = [{"job_id": jid, "queue_id": f"q_{jid}"} for jid in jobs]
+    repo.claim_next_queue_item.side_effect = lambda: backlog.pop(0) if backlog else None
+    repo.get_job.side_effect = jobs.get
+    compute = SimpleNamespace(backend_name="test", max_sandboxes=capacity, active_sandboxes=external)
+    runner = JobRunner(repo, create_default_registry(), tmp_path, compute=compute)
+    wake = Mock()
+    monkeypatch.setattr(runner, "_ensure_dispatcher_awake", wake)
+
+    async def run():
+        finish = asyncio.Event()
+
+        async def compute_batch(*args, **kwargs):
+            compute.active_sandboxes += 1
+            try:
+                await finish.wait()
+            finally:
+                compute.active_sandboxes -= 1
+
+        compute.execute_media_batch = compute_batch
+        if locked:
+            await runner._lock.acquire()
+        free = capacity - external - int(locked)
+        assert await runner.drain_queue_once() == free
+        assert repo.claim_next_queue_item.call_count == free
+        assert runner._reserved_slots == runner._pending_compute_slots == free
+        assert runner.is_busy
+        assert await runner.drain_queue_once() == 0
+        await asyncio.sleep(0)
+        assert compute.active_sandboxes == external + free
+        assert runner._pending_compute_slots == 0
+        assert runner._occupied_slots == capacity
+
+        if locked:
+            runner._lock.release()
+        compute.active_sandboxes -= external
+        assert await runner.drain_queue_once() == capacity - free
+        assert runner._occupied_slots == capacity
+        assert len(backlog) == 4 - capacity
+        finish.set()
+        await asyncio.gather(*runner._active_tasks)
+        assert runner._reserved_slots == runner._pending_compute_slots == 0
+        assert not runner.is_busy
+        assert wake.call_count == capacity
+        assert repo.complete_queue_item.call_count == capacity
+        assert all(call.kwargs == {"status": "completed"} for call in repo.complete_queue_item.call_args_list)
+
+    asyncio.run(run())
+
+
+def test_queue_reservations_release_on_empty_claim_error_and_task_creation_error(tmp_path, monkeypatch):
+    repo = Mock()
+    runner = JobRunner(repo, create_default_registry(), tmp_path)
+
+    def claim_error():
+        assert runner.is_busy
+        raise RuntimeError("claim failed")
+
+    async def run():
+        repo.claim_next_queue_item.return_value = None
+        assert await runner.drain_queue_once() == 0
+        assert (runner._reserved_slots, runner._pending_compute_slots) == (0, 0)
+        repo.claim_next_queue_item.side_effect = claim_error
+        with pytest.raises(RuntimeError, match="claim failed"):
+            await runner.drain_queue_once()
+        assert (runner._reserved_slots, runner._pending_compute_slots) == (0, 0)
+        repo.claim_next_queue_item.side_effect = None
+        repo.claim_next_queue_item.return_value = {"queue_id": "q1", "job_id": "job_1"}
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", Mock(side_effect=RuntimeError("spawn failed")))
+            with pytest.raises(RuntimeError, match="spawn failed"):
+                await runner.drain_queue_once()
+        assert (runner._reserved_slots, runner._pending_compute_slots) == (0, 0)
+        assert not runner.is_busy and not runner._active_tasks
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("before_start", [False, True])
+def test_queue_task_cancellation_releases_reserved_slot(tmp_path, monkeypatch, before_start):
+    repo = Mock()
+    repo.claim_next_queue_item.return_value = {"job_id": "job_cancel", "queue_id": "q_cancel"}
+    runner = JobRunner(repo, create_default_registry(), tmp_path)
+    monkeypatch.setattr(runner, "_broadcast", Mock())
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def pipeline(job_id, *, start_from, on_compute_enter):
+            on_compute_enter()
+            on_compute_enter()
+            entered.set()
+            await asyncio.Event().wait()
+
+        wake_states = []
+        monkeypatch.setattr(runner, "_run_pipeline_internal", pipeline)
+        monkeypatch.setattr(runner, "_ensure_dispatcher_awake", lambda: wake_states.append(runner.is_busy))
+        assert await runner.drain_queue_once() == 1
+        task, = runner._active_tasks
+        if not before_start:
+            await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not runner._active_tasks
+        assert runner._reserved_slots == runner._pending_compute_slots == 0
+        assert not runner._live_job_counts
+        assert not runner.is_busy
+        if not before_start:
+            repo.complete_queue_item.assert_called_once_with("q_cancel", status="cancelled")
+            assert wake_states == [False]
+
+    asyncio.run(run())

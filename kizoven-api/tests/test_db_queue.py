@@ -330,6 +330,7 @@ def _wait_for_postgres_blocker(repo, blocker_pid):
     poll = threading.Event()
     with repo._connect() as conn:
         while monotonic() < deadline:
+            conn.execute("SELECT pg_stat_clear_snapshot()")
             blocked = conn.execute(
                 """
                 SELECT EXISTS (
@@ -577,3 +578,112 @@ def test_rerender_rejects_invalid_requests_without_mutation(atomic_job, failure)
         repo.enqueue_clip_rerender_atomic(target_job, target_clip, prepare)
     assert repo.get_job_clip(job_id, "clip_01") == original
     assert _queue_items(repo, job_id) == []
+
+
+def test_upsert_preserves_overrides_committed_while_waiting_for_clip(atomic_job):
+    repo, job_id = atomic_job
+    summary = {"clip_id": "clip_01", "video_key": "new.mp4", "subtitle_key": "new.ass"}
+    with ExitStack() as threads:
+        with repo._connect() as conn:
+            conn.execute(
+                """UPDATE job_clips SET overrides = '{"framing_mode":"fit_blur"}'::jsonb
+                   WHERE job_id = %s AND clip_id = 'clip_01'""",
+                (job_id,),
+            )
+            upsert = threads.enter_context(_in_thread(lambda: repo.upsert_job_clip(job_id, None, summary)))
+            _wait_for_postgres_blocker(repo, conn.info.backend_pid)
+        clip = upsert.result(timeout=10)
+    assert clip["video_key"] == "new.mp4"
+    assert clip["overrides"] == {"framing_mode": "fit_blur"}
+    assert repo.upsert_job_clip(job_id, None, {**summary, "overrides": None})["overrides"] == clip["overrides"]
+    assert repo.upsert_job_clip(job_id, None, {**summary, "overrides": {}})["overrides"] == {}
+
+
+@pytest.mark.parametrize("method", ["upsert", "update"])
+def test_clip_completion_preserves_rendering_only_for_exact_queued_clip(atomic_job, method):
+    repo, job_id = atomic_job
+    queue = repo.enqueue_job(job_id, "rerender_clip:clip_01:renderer")
+    for sibling in ("clip_010", "clipX01"):
+        repo.enqueue_job(job_id, f"rerender_clip:{sibling}:renderer")
+
+    def finish():
+        if method == "upsert":
+            return repo.upsert_job_clip(job_id, None, {
+                "clip_id": "clip_01", "video_key": "new.mp4", "subtitle_key": "new.ass",
+            }, preserve_rendering_if_queued=True)
+        return repo.update_job_clip_render_state(
+            job_id, "clip_01", render_status="failed", render_error="render failed",
+            preserve_rendering_if_queued=True,
+        )
+
+    clip = finish()
+    assert (clip["render_status"], clip["render_error"]) == ("rendering", None)
+    repo.complete_queue_item(queue["queue_id"], status="claimed")
+    clip = finish()
+    expected = ("ready", None) if method == "upsert" else ("failed", "render failed")
+    assert (clip["render_status"], clip["render_error"]) == expected
+
+
+def test_claim_skips_locked_and_claimed_jobs_then_dispatches_followup(atomic_job):
+    repo, job_id = atomic_job
+    other = f"job_{uuid4().hex}"
+    repo.create_job(job_id=other, source_type="uploaded_media", source_uri="other.mp4",
+                    title="Other", block_defaults=[])
+    try:
+        def enqueue():
+            return repo.enqueue_clip_rerender_atomic(
+                job_id, "clip_01", lambda job, clip: (clip["overrides"], "renderer"),
+            )[1]["queue_id"]
+
+        first = enqueue()
+        with repo._connect() as conn:
+            conn.execute("SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+            with _in_thread(repo.claim_next_queue_item) as claim:
+                assert claim.result(timeout=5) is None
+        assert repo.claim_next_queue_item()["queue_id"] == first
+        followup = enqueue()
+        assert followup != first
+        assert enqueue() == followup
+        other_item = repo.enqueue_job(other)
+        assert repo.claim_next_queue_item()["queue_id"] == other_item["queue_id"]
+        assert repo.claim_next_queue_item() is None
+        repo.complete_queue_item(first)
+        assert repo.claim_next_queue_item()["queue_id"] == followup
+    finally:
+        repo.delete_job(other)
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_recovery_of_completed_job_with_interrupted_clip_work(atomic_job, startup):
+    repo, job_id = atomic_job
+    # Startup recovery is database-wide. Recover any prior fixtures before measuring this job.
+    repo.recover_orphaned_jobs()
+    reason = "interrupted clip"
+    pending = repo.enqueue_job(job_id, "rerender_clip:clip_010:renderer")
+    for clip_id in ("clip_01", "clip_010"):
+        repo.upsert_job_clip(job_id, None, {
+            "clip_id": clip_id, "video_key": "old.mp4", "subtitle_key": "old.ass",
+            "render_status": "rendering", "updated_at": "2000-01-01T00:00:00+00:00",
+        })
+
+    def recover():
+        if startup:
+            return repo.recover_orphaned_jobs(reason)
+        return repo.reconcile_stale_jobs(stale_after_sec=60, reason=reason)
+
+    assert recover() == (1 if startup else [job_id])
+    failed = repo.get_job_clip(job_id, "clip_01")
+    assert (failed["render_status"], failed["render_error"]) == ("failed", reason)
+    pending_clip = repo.get_job_clip(job_id, "clip_010")
+    assert (pending_clip["render_status"], pending_clip["render_error"]) == ("rendering", None)
+    assert recover() == (0 if startup else [])
+
+    # A claimed item alone also counts, even if the completed parent and clip are ready.
+    repo.update_job_clip_render_state(job_id, "clip_010", render_status="ready")
+    repo.complete_queue_item(pending["queue_id"], status="claimed")
+    with repo._connect() as conn:
+        conn.execute("UPDATE job_queue SET updated_at = %s WHERE queue_id = %s",
+                     ("2000-01-01T00:00:00+00:00", pending["queue_id"]))
+    assert recover() == (1 if startup else [job_id])
+    assert _queue_items(repo, job_id)[0]["status"] == "failed"
+    assert repo.get_job(job_id)["status"] == "completed"

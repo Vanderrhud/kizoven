@@ -72,6 +72,8 @@ class JobRunner:
         self.compute = compute or LocalComputeAdapter(max_concurrent=1)
         self._stale_after_sec = max(60, int(stale_after_sec))
         self._lock = asyncio.Lock()
+        self._reserved_slots: int = 0
+        self._pending_compute_slots: int = 0
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._dispatcher_task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
@@ -109,11 +111,16 @@ class JobRunner:
         return reconciled
 
     @property
-    def is_busy(self) -> bool:
-        """Return True while the synchronous execution lock is held or active sandboxes are saturated."""
-        return self._lock.locked() or (
-            self.compute.active_sandboxes >= self.compute.max_sandboxes
+    def _occupied_slots(self) -> int:
+        sync_slot = 1 if self._lock.locked() else 0
+        return max(
+            self.compute.active_sandboxes + self._pending_compute_slots,
+            self._reserved_slots + sync_slot,
         )
+
+    @property
+    def is_busy(self) -> bool:
+        return self._lock.locked() or self._occupied_slots >= self.compute.max_sandboxes
 
     def _build_workspace(self, job_id: str) -> JobWorkspace:
         ws = JobWorkspace(self.jobs_dir, job_id)
@@ -409,20 +416,63 @@ class JobRunner:
         if self._dispatcher_task is None or self._dispatcher_task.done():
             self._dispatcher_task = loop.create_task(self.drain_queue_once())
 
+    def _reserve_slot(self) -> tuple[Callable[[], None], Callable[..., None]]:
+        self._reserved_slots += 1
+        self._pending_compute_slots += 1
+        entered_compute = False
+        released = False
+
+        def on_compute_enter() -> None:
+            nonlocal entered_compute
+            if not entered_compute and not released:
+                entered_compute = True
+                self._pending_compute_slots = max(0, self._pending_compute_slots - 1)
+
+        def on_slot_release(_t: Any = None) -> None:
+            nonlocal released
+            if not released:
+                on_compute_enter()
+                released = True
+                self._reserved_slots = max(0, self._reserved_slots - 1)
+
+        return on_compute_enter, on_slot_release
+
     async def drain_queue_once(self) -> int:
         """Claim and execute queued items up to `compute.max_sandboxes` concurrency."""
         dispatched = 0
-        while self.compute.active_sandboxes < self.compute.max_sandboxes:
-            item = self.repo.claim_next_queue_item()
+        while self._occupied_slots < self.compute.max_sandboxes:
+            on_compute_enter, on_slot_release = self._reserve_slot()
+            try:
+                item = self.repo.claim_next_queue_item()
+            except BaseException:
+                on_slot_release()
+                raise
             if item is None:
+                on_slot_release()
                 break
-            dispatched += 1
-            task = asyncio.create_task(self._process_queue_item(item))
+
+            work = self._process_queue_item(
+                item, on_compute_enter=on_compute_enter, on_slot_release=on_slot_release
+            )
+            try:
+                task = asyncio.create_task(work)
+            except BaseException:
+                on_slot_release()
+                work.close()
+                raise
             self._active_tasks.add(task)
             task.add_done_callback(self._active_tasks.discard)
+            task.add_done_callback(on_slot_release)
+            dispatched += 1
         return dispatched
 
-    async def _process_queue_item(self, item: dict[str, Any]) -> None:
+    async def _process_queue_item(
+        self,
+        item: dict[str, Any],
+        *,
+        on_compute_enter: Callable[[], None] | None = None,
+        on_slot_release: Callable[[], None] | None = None,
+    ) -> None:
         queue_id = item["queue_id"]
         job_id = item["job_id"]
         action = str(item.get("action") or "run_all")
@@ -435,19 +485,30 @@ class JobRunner:
 
             if action.startswith("run_block:"):
                 block_name = action.split(":", 1)[1]
-                await self._run_block_internal(job_id, block_name)
+                await self._run_block_internal(
+                    job_id, block_name, on_compute_enter=on_compute_enter
+                )
             elif action.startswith("rerender_clip:"):
                 _, clip_id, start_block = action.split(":", 2)
-                await self._run_single_clip_rerender(job_id, clip_id, start_block)
+                await self._run_single_clip_rerender(
+                    job_id, clip_id, start_block, on_compute_enter=on_compute_enter
+                )
             elif action == "resume_from_clip_fetcher":
-                await self._run_pipeline_internal(job_id, start_from="clip_fetcher")
+                await self._run_pipeline_internal(
+                    job_id, start_from="clip_fetcher", on_compute_enter=on_compute_enter
+                )
             else:
-                await self._run_pipeline_internal(job_id, start_from="ingestor")
+                await self._run_pipeline_internal(
+                    job_id, start_from="ingestor", on_compute_enter=on_compute_enter
+                )
 
             if self._is_cancelled(job_id):
                 self.repo.complete_queue_item(queue_id, status="cancelled")
             else:
                 self.repo.complete_queue_item(queue_id, status="completed")
+        except asyncio.CancelledError:
+            self.repo.complete_queue_item(queue_id, status="cancelled")
+            raise
         except Exception as exc:
             if self._is_cancelled(job_id) or isinstance(exc, JobCancelledError):
                 self.repo.complete_queue_item(queue_id, status="cancelled")
@@ -455,10 +516,38 @@ class JobRunner:
                 self.repo.complete_queue_item(
                     queue_id, status="failed", error_message=str(exc)
                 )
+                if not action.startswith("rerender_clip:"):
+                    if action.startswith("run_block:"):
+                        self._fail_queued_block(job_id, action.split(":", 1)[1], str(exc))
+                    job = self.repo.get_job(job_id)
+                    if job is not None and job.get("status") in ("queued", "running"):
+                        self.repo.update_job_status(job_id, "failed")
         finally:
             self._unmark_job_live(job_id)
+            if on_slot_release is not None:
+                on_slot_release()
             self._broadcast(job_id)
             self._ensure_dispatcher_awake()
+
+    def _fail_queued_block(self, job_id: str, block_name: str, error: str) -> None:
+        if block_name not in BLOCK_ORDER:
+            return
+        job = self.repo.get_job(job_id)
+        if job is None:
+            return
+        block = next((b for b in job["blocks"] if b["block_name"] == block_name), {})
+        if block.get("status") in ("failed", "cancelled"):
+            return
+        adapter = self.registry.get_active(block_name)
+        self.repo.update_block_state(
+            job_id=job_id,
+            block_name=block_name,
+            status="failed",
+            adapter_name=adapter.adapter_name,
+            mode=adapter.mode,
+            output_artifact=adapter.output_artifact,
+            error_message=error,
+        )
 
     async def run_block(self, job_id: str, block_name: str) -> dict[str, Any]:
         """Run a single block synchronously under the worker lock."""
@@ -470,15 +559,18 @@ class JobRunner:
             raise JobNotFoundError(f"Job not found: {job_id}")
         self._enforce_user_active_limit(job)
 
-        if self._lock.locked():
+        if self.is_busy:
             raise WorkerBusyError("Worker is currently busy running another block")
 
-        async with self._lock:
-            self._mark_job_live(job_id)
-            try:
-                return await self._run_block_internal(job_id, block_name)
-            finally:
-                self._unmark_job_live(job_id)
+        try:
+            async with self._lock:
+                self._mark_job_live(job_id)
+                try:
+                    return await self._run_block_internal(job_id, block_name)
+                finally:
+                    self._unmark_job_live(job_id)
+        finally:
+            self._ensure_dispatcher_awake()
 
     async def run_all(
         self, job_id: str, *, start_from: str = "ingestor"
@@ -489,23 +581,30 @@ class JobRunner:
             raise JobNotFoundError(f"Job not found: {job_id}")
         self._enforce_user_active_limit(job)
 
-        if self._lock.locked():
+        if self.is_busy:
             raise WorkerBusyError("Worker is currently busy running another block")
 
-        async with self._lock:
-            self._mark_job_live(job_id)
-            try:
-                return await self._run_pipeline_internal(job_id, start_from=start_from)
-            finally:
-                self._unmark_job_live(job_id)
+        try:
+            async with self._lock:
+                self._mark_job_live(job_id)
+                try:
+                    return await self._run_pipeline_internal(job_id, start_from=start_from)
+                finally:
+                    self._unmark_job_live(job_id)
+        finally:
+            self._ensure_dispatcher_awake()
 
     async def _run_block_internal(
-        self, job_id: str, block_name: str
+        self,
+        job_id: str,
+        block_name: str,
+        *,
+        on_compute_enter: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         job = self.repo.get_job(job_id)
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
-        await self._execute_single_block(job, block_name)
+        await self._execute_single_block(job, block_name, on_compute_enter=on_compute_enter)
         refreshed = self.repo.get_job(job_id)
         assert refreshed is not None
         self._recompute_job_status(refreshed)
@@ -514,7 +613,11 @@ class JobRunner:
         return snapshot
 
     async def _run_pipeline_internal(
-        self, job_id: str, *, start_from: str = "ingestor"
+        self,
+        job_id: str,
+        *,
+        start_from: str = "ingestor",
+        on_compute_enter: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         job = self.repo.get_job(job_id)
         if job is None:
@@ -528,11 +631,13 @@ class JobRunner:
         self._broadcast(job_id)
 
         if start_from == "clip_fetcher":
-            await self._execute_media_batch_blocks(job, SANDBOX_MEDIA_BATCH_BLOCKS)
+            await self._execute_media_batch_blocks(
+                job, SANDBOX_MEDIA_BATCH_BLOCKS, on_compute_enter=on_compute_enter
+            )
         elif start_from == "ingestor" and cfg.process_mode == "review":
             # Review Mode: execute Blocks 1..3 in 1 session, then release sandbox & pause
             await self._execute_media_batch_blocks(
-                job, ("ingestor", "transcriber", "curator")
+                job, ("ingestor", "transcriber", "curator"), on_compute_enter=on_compute_enter
             )
             if not self._is_cancelled(job_id):
                 self.repo.update_job_status(job_id, "awaiting_selection")
@@ -541,10 +646,14 @@ class JobRunner:
                 return snapshot
         elif start_from == "ingestor":
             # Auto Mode: 1 Job = 1 VM Sandbox across all 6 blocks
-            await self._execute_media_batch_blocks(job, BLOCK_ORDER)
+            await self._execute_media_batch_blocks(
+                job, BLOCK_ORDER, on_compute_enter=on_compute_enter
+            )
         else:
             start_idx = BLOCK_ORDER.index(start_from) if start_from in BLOCK_ORDER else 0
-            await self._execute_media_batch_blocks(job, BLOCK_ORDER[start_idx:])
+            await self._execute_media_batch_blocks(
+                job, BLOCK_ORDER[start_idx:], on_compute_enter=on_compute_enter
+            )
 
         refreshed = self.repo.get_job(job_id)
         assert refreshed is not None
@@ -629,12 +738,20 @@ class JobRunner:
     ) -> None:
         job_id = job["job_id"]
         if not self.storage.exists(job_id, "06_render_manifest.json"):
+            if target_clip_id is not None:
+                raise RuntimeError(
+                    f"Render manifest '06_render_manifest.json' missing after rerendering clip '{target_clip_id}'"
+                )
             return
         try:
             manifest = RenderManifestArtifact.model_validate(
                 self.storage.read_json(job_id, "06_render_manifest.json")
             )
-        except Exception:
+        except Exception as exc:
+            if target_clip_id is not None:
+                raise RuntimeError(
+                    f"Invalid render manifest '06_render_manifest.json' for clip '{target_clip_id}': {exc}"
+                ) from exc
             return
 
         plan_by_id: dict[str, Any] = {}
@@ -705,24 +822,36 @@ class JobRunner:
                 "social_caption": cand.social_caption if cand else existing.get("social_caption"),
                 "hashtags": cand.hashtags if cand else list(existing.get("hashtags") or []),
                 "file_size_bytes": out.file_size_bytes,
-                "overrides": existing.get("overrides") or {},
                 "render_status": "ready",
                 "render_error": None,
             }
+            if target_clip_id is None:
+                row["overrides"] = existing.get("overrides") or {}
             if existing.get("created_at"):
                 row["created_at"] = existing["created_at"]
             rows.append(row)
 
         if not rows:
+            if target_clip_id is not None:
+                raise RuntimeError(
+                    f"Render manifest '06_render_manifest.json' missing output entry for clip '{target_clip_id}'"
+                )
             return
         if target_clip_id is not None:
             for row in rows:
-                self.repo.upsert_job_clip(job_id, job.get("user_id"), row)
+                self.repo.upsert_job_clip(
+                    job_id, job.get("user_id"), row, preserve_rendering_if_queued=True
+                )
         else:
             self.repo.save_job_clips(job_id, job.get("user_id"), rows)
 
     async def _run_single_clip_rerender(
-        self, job_id: str, clip_id: str, start_block: str
+        self,
+        job_id: str,
+        clip_id: str,
+        start_block: str,
+        *,
+        on_compute_enter: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run minimal downstream blocks for one clip while keeping `jobs.status == 'completed'`."""
         block_map: dict[str, tuple[str, ...]] = {
@@ -750,6 +879,8 @@ class JobRunner:
         )
         block_names = block_map[start_block]
         try:
+            if on_compute_enter is not None:
+                on_compute_enter()
             await self.compute.execute_media_batch(
                 block_names,
                 ctx,
@@ -764,13 +895,18 @@ class JobRunner:
             return snapshot
         except Exception as exc:
             self.repo.update_job_clip_render_state(
-                job_id, clip_id, render_status="failed", render_error=str(exc)
+                job_id, clip_id, render_status="failed", render_error=str(exc),
+                preserve_rendering_if_queued=True,
             )
             self._broadcast(job_id)
             raise
 
     async def _execute_single_block(
-        self, job: dict[str, Any], block_name: str
+        self,
+        job: dict[str, Any],
+        block_name: str,
+        *,
+        on_compute_enter: Callable[[], None] | None = None,
     ) -> None:
         job_id = job["job_id"]
         adapter = self.registry.get_active(block_name)
@@ -815,6 +951,8 @@ class JobRunner:
             self._broadcast(job_id)
 
         try:
+            if on_compute_enter is not None:
+                on_compute_enter()
             await self.compute.execute_block(
                 block_name,
                 ctx,
@@ -842,7 +980,11 @@ class JobRunner:
             raise
 
     async def _execute_media_batch_blocks(
-        self, job: dict[str, Any], block_names: tuple[str, ...]
+        self,
+        job: dict[str, Any],
+        block_names: tuple[str, ...],
+        *,
+        on_compute_enter: Callable[[], None] | None = None,
     ) -> None:
         job_id = job["job_id"]
         workspace = self._build_workspace(job_id)
@@ -888,6 +1030,8 @@ class JobRunner:
             self._broadcast(job_id)
 
         try:
+            if on_compute_enter is not None:
+                on_compute_enter()
             await self.compute.execute_media_batch(
                 block_names,
                 ctx,

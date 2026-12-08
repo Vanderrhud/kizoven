@@ -1,0 +1,91 @@
+# job-runner-resilience Specification
+
+## Purpose
+
+Defines concurrency, slot reservation, queue dispatch, single-clip re-render serialization, failure state transition, and orphan recovery guarantees for the Kizoven Job Orchestrator and PostgreSQL queue.
+
+## Requirements
+
+### Requirement: Concurrent Single-Clip Rerender Override and Queue Serialization
+
+The system MUST preserve committed `job_clips.overrides` atomically when persisting single-clip render summaries, deduplicate `rerender_clip` queue entries only against unclaimed `queued` rows, serialize claimed queue execution per `job_id`, and keep `render_status = 'rendering'` while another `queued` re-render for the same clip remains pending.
+
+#### Scenario: Concurrent clip PATCH overrides survive rerender completion
+- **WHEN** a `PATCH` request updates and commits `job_clips.overrides` while a single-clip re-render is already running on an earlier override snapshot
+- **THEN** persisting the completed single-clip render summary updates media metadata and status without overwriting the newer committed `overrides`
+
+#### Scenario: Follow-up rerender enqueues while identical action is claimed
+- **WHEN** an earlier `rerender_clip:<clip_id>:<start_block>` queue entry is already `claimed` and a follow-up re-render with the same action is submitted
+- **THEN** the system inserts a new `queued` entry for the follow-up request, while duplicate submissions against an unclaimed `queued` entry with the same action continue to deduplicate
+
+#### Scenario: Per-job queue serialization prevents concurrent claims on one job
+- **WHEN** a job already has a `claimed` item in `job_queue` and another `queued` item exists for the same `job_id` alongside queued items for other jobs
+- **THEN** queue claiming skips the second item for the busy `job_id` until its `claimed` item completes while claiming items for other jobs up to `max_sandboxes`
+
+#### Scenario: Pending queued rerender keeps clip in rendering state until final run finishes
+- **WHEN** an in-flight single-clip re-render finishes or fails while a newer `queued` re-render item for the same `(job_id, clip_id)` remains pending in `job_queue`
+- **THEN** the clip row remains `render_status = 'rendering'` with `render_error = NULL` until the final queued re-render completes or fails
+
+### Requirement: Queue Dispatcher Wake-Up After Synchronous Execution
+
+The orchestrator MUST wake the background queue dispatcher after releasing its synchronous execution lock and unmarking the active job on both successful and failing synchronous `run_all` and `run_block` executions, while rejected calls that never acquire the lock MUST raise without mutating queue state.
+
+#### Scenario: Queued job dispatches automatically after synchronous run_all completes
+- **WHEN** a background job is enqueued while synchronous `run_all` holds the execution lock
+- **THEN** releasing the lock upon `run_all` completion wakes the queue dispatcher so the queued job starts executing without waiting for another API call
+
+#### Scenario: Queued job dispatches automatically after synchronous run_block completes or fails
+- **WHEN** synchronous `run_block` completes or raises an error while another job is waiting in `job_queue`
+- **THEN** the orchestrator unmarks the synchronous job, releases the lock, and wakes the queue dispatcher so the queued job is drained automatically
+
+#### Scenario: Rejected synchronous execution calls raise immediately without queue corruption
+- **WHEN** synchronous `run_all` or `run_block` is rejected before acquiring the lock due to `WorkerBusyError`, `UnknownBlockError`, `JobNotFoundError`, or `UserActiveJobLimitError`
+- **THEN** the call raises the expected exception immediately without triggering queue claims or mutating queued items
+
+### Requirement: Terminal Failure Handling for Queued Block Prerequisite Errors
+
+When a queued non-rerender action fails before block execution begins—including queued `run_block` missing prerequisites—the orchestrator MUST mark the queue item `failed`, transition any targeted block and still-`queued` or `running` parent job to `failed`, and broadcast the updated snapshot, while preserving HTTP 400 non-mutating validation on synchronous `run_block`.
+
+#### Scenario: Queued run_block prerequisite failure transitions job and block to failed
+- **WHEN** a queued `run_block:curator` item runs without required `02_transcript.json` in storage
+- **THEN** the queue item is marked `failed`, the `curator` block is marked `failed` with the missing-artifact error message, the parent job transitions from `queued` to `failed`, an updated snapshot is broadcast to SSE subscribers, and deletion or new user job submission is no longer blocked
+
+#### Scenario: Queued unknown block or pre-execution error never leaves job stuck queued
+- **WHEN** a queued `run_block:<unknown>` or other non-rerender queued action fails before entering block execution
+- **THEN** the queue item is marked `failed` and any parent job still in `queued` or `running` transitions to `failed` and broadcasts via SSE
+
+#### Scenario: Synchronous run_block missing prerequisites stays non-mutating HTTP 400
+- **WHEN** `POST /api/jobs/{job_id}/run/curator` runs synchronously on a `created` job missing `02_transcript.json`
+- **THEN** the endpoint returns HTTP 400 with the missing prerequisite detail and leaves the job status unchanged as `created`
+
+### Requirement: Slot Reservation in Queue Drain Before Claiming
+
+The queue dispatcher MUST synchronously reserve concurrency capacity before claiming each queue item, bounding claimed in-flight items plus synchronous runs and external compute sandboxes to `max_sandboxes` without double-counting active runner tasks or leaking reservations on empty queues, errors, or task cancellation.
+
+#### Scenario: Backlog larger than max_sandboxes never over-claims queued items
+- **WHEN** more jobs than `max_sandboxes` are queued and queue draining executes
+- **THEN** only the available capacity up to `max_sandboxes` is claimed while excess items remain `queued` with preserved queue ordering and positions
+
+#### Scenario: Reserved slots hand off to compute without double-counting and respect external capacity
+- **WHEN** a claimed queue task enters compute execution, or external `active_sandboxes` / synchronous lock runs occupy capacity
+- **THEN** an active runner task transitions its reservation into compute execution without counting twice against `max_sandboxes`, while external active sandboxes and locked synchronous runs reduce remaining drainable capacity accurately
+
+#### Scenario: Reservations release cleanly on empty queues, claim errors, task completion, or pre-start cancellation
+- **WHEN** `claim_next_queue_item` returns `None` or raises an exception, a dispatched task finishes or fails, or a spawned task is cancelled before entering compute
+- **THEN** reserved slots release immediately without leaking capacity, and `is_busy` reflects reserved capacity accurately
+
+### Requirement: Explicit Manifest Validation and Orphan Recovery for Rendering Clips
+
+Single-clip re-render persistence MUST raise a descriptive error when `06_render_manifest.json` is missing, invalid, or omits the target clip, marking the clip `failed` (unless another re-render is queued) and failing the queue item; orphan crash recovery and stale reconciliation MUST also fail orphaned `rendering` clip rows that lack a pending `queued` re-render.
+
+#### Scenario: Missing or invalid manifest during single-clip rerender marks clip and queue failed
+- **WHEN** single-clip re-render finishes without a valid `06_render_manifest.json` or without an output entry for `target_clip_id`
+- **THEN** persistence raises a descriptive error instead of silently succeeding, `job_clips.render_status` transitions to `failed` with `render_error` populated (unless a newer `queued` re-render exists), SSE broadcasts the updated failure snapshot, and the `job_queue` item is marked `failed`
+
+#### Scenario: Crash recovery and stale reconciliation fail orphaned rendering clips
+- **WHEN** `recover_orphaned_jobs` or `reconcile_stale_jobs` inspects jobs containing `job_clips` stuck in `render_status = 'rendering'` whose worker process died or timed out without a pending `queued` re-render for that clip
+- **THEN** those orphaned `rendering` clip rows transition to `render_status = 'failed'` with a recovery `render_error` and stale reconciliation includes and broadcasts completed parent jobs whose stale `rendering` clips or `claimed` queue items were reconciled
+
+#### Scenario: Recovery preserves rendering status when a newer queued rerender exists
+- **WHEN** `recover_orphaned_jobs` or `reconcile_stale_jobs` encounters a `rendering` clip row that still has a matching pending `queued` `rerender_clip` item in `job_queue`
+- **THEN** recovery preserves `render_status = 'rendering'` on that clip so the pending re-render can execute normally
