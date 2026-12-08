@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { JetBrains_Mono, Poppins, Syne } from "next/font/google";
+import { Inter, JetBrains_Mono, Syne } from "next/font/google";
 import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages, getTranslations } from "next-intl/server";
 import { NuqsAdapter } from "nuqs/adapters/next/app";
@@ -15,9 +15,10 @@ const syne = Syne({
   variable: "--font-syne",
 });
 
-const poppins = Poppins({
+// Preserve the existing CSS token for compatibility with globals.css.
+const inter = Inter({
   subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  display: "swap",
   variable: "--font-poppins",
 });
 
@@ -57,15 +58,15 @@ export default async function RootLayout({
       className={cn(
         "h-full antialiased",
         syne.variable,
-        poppins.variable,
+        inter.variable,
         jetbrainsMono.variable
       )}
     >
-      <body className="min-h-full overflow-x-clip bg-background font-sans text-foreground selection:bg-primary/20 selection:text-foreground">
+      <body className="min-h-full overflow-x-clip bg-background font-sans text-foreground selection:bg-primary/20 selection:text-foreground dark:bg-[radial-gradient(ellipse_at_top,color-mix(in_srgb,var(--primary)_6%,transparent),transparent_65%)] dark:bg-no-repeat">
         <NextIntlClientProvider messages={messages}>
           <ThemeProvider
             attribute="class"
-            defaultTheme="light"
+            defaultTheme="dark"
             enableSystem={false}
             disableTransitionOnChange
           >
