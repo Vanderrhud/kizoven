@@ -10,11 +10,9 @@ import {
 import { Scissors, Sparkles } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
-import { BorderBeam } from "@/components/ui/border-beam";
 import { buttonVariants } from "@/components/ui/button";
 import { DotPattern } from "@/components/ui/dot-pattern";
-import { ShimmerButton } from "@/components/ui/shimmer-button";
-import { Spotlight } from "@/components/ui/spotlight";
+import { Button } from "@/components/ui/button";
 import { TextLoop } from "@/components/ui/text-loop";
 import { cn } from "@/lib/utils";
 
@@ -25,7 +23,7 @@ export function WorkspaceHomeStage() {
   const router = useRouter();
 
   return (
-    <div className="relative mx-auto max-w-5xl space-y-12 overflow-x-clip px-4 py-10 sm:px-8 sm:py-12">
+    <div className="relative mx-auto max-w-6xl space-y-8 overflow-x-clip px-4 py-10 sm:px-8 sm:py-14">
       {/* Subtle Ambient DotPattern + Top Light */}
       <div
         aria-hidden="true"
@@ -35,7 +33,7 @@ export function WorkspaceHomeStage() {
           width={22}
           height={22}
           cr={1}
-          className="text-primary/25 dark:text-primary/30"
+          className="text-primary/10 dark:text-primary/15"
         />
       </div>
 
@@ -55,48 +53,32 @@ export function WorkspaceHomeStage() {
           </p>
         </div>
 
-        <ShimmerButton
+        <Button
           type="button"
           onClick={() => router.push("/clipper")}
-          background="#3B82F6"
-          shimmerColor="#dbeafe"
-          borderRadius="9999px"
-          shimmerDuration="2.8s"
-          className="h-11 w-fit shrink-0 px-7 text-sm font-semibold shadow-[0_10px_28px_-8px_rgba(59,130,246,0.65)]"
+          className="h-11 w-fit shrink-0 px-6 text-sm font-semibold"
         >
           <span>{t("primaryAction")}</span>
-        </ShimmerButton>
+        </Button>
       </motion.section>
 
       <div className="luminous-divider" />
 
       {/* Seamless Edge-to-Edge Tool Cards with MagicUI BorderBeam + Motion Primitives Spotlight & TextLoop */}
-      <section className="grid gap-8 md:grid-cols-2">
+      <section className="grid gap-5 md:grid-cols-2 lg:gap-6">
         <motion.article
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.42, delay: 0.06, ease }}
-          className="studio-surface studio-surface-interactive group relative flex flex-col overflow-hidden hover:-translate-y-1"
+          className="group relative flex flex-col overflow-hidden rounded-xl border border-border bg-card/85 shadow-elevated backdrop-blur-sm transition-[border-color,box-shadow] duration-200 hover:border-primary/35 hover:shadow-[0_0_18px_-10px_var(--primary)]"
         >
-          <Spotlight
-            size={240}
-            className="from-primary/20 via-primary/10 to-transparent"
-          />
-          <BorderBeam
-            size={150}
-            duration={8}
-            borderWidth={1.5}
-            colorFrom="#3B82F6"
-            colorTo="#93C5FD"
-          />
-
           <Link
             href="/clipper"
-            className="relative flex aspect-[16/10] w-full flex-col justify-between overflow-hidden border-b border-border/60 bg-slate-950 p-5 text-white"
+            className="relative flex aspect-[16/9] w-full flex-col justify-between overflow-hidden border-b border-border/60 bg-[#0b1018] p-5 text-white"
           >
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_75%_25%,rgba(59,130,246,0.34),transparent_62%)]"
+              className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_75%_25%,color-mix(in_srgb,var(--primary)_18%,transparent),transparent_62%)]"
             />
             <div className="relative flex items-center justify-between text-xs text-slate-300">
               <span className="inline-flex items-center gap-1.5 font-medium">
@@ -110,7 +92,7 @@ export function WorkspaceHomeStage() {
               </span>
             </div>
 
-            <div className="relative mx-auto flex h-28 w-24 flex-col items-center justify-between rounded-xl border border-primary/65 bg-white/5 p-2 shadow-[0_0_26px_-4px_rgba(59,130,246,0.55)]">
+            <div className="relative mx-auto flex h-28 w-24 flex-col items-center justify-between rounded-xl border border-primary/65 bg-white/5 p-2 shadow-[0_0_26px_-4px_color-mix(in_srgb,var(--primary)_25%,transparent)]">
               <div className="flex items-end gap-1 pt-2">
                 {[0.5, 1, 0.65, 0.9, 0.55].map((h, i) => (
                   <motion.span
@@ -125,7 +107,7 @@ export function WorkspaceHomeStage() {
                   />
                 ))}
               </div>
-              <div className="w-full overflow-hidden rounded-full bg-primary px-2 py-0.5 text-center text-[9px] font-semibold text-white">
+              <div className="w-full overflow-hidden rounded-full bg-primary px-2 py-0.5 text-center font-mono text-[9px] font-semibold text-primary-foreground">
                 <TextLoop interval={2.2}>
                   <span>{t("clipperStageCaption")}</span>
                   <span>{t("clipperStageCaption2")}</span>
@@ -138,12 +120,12 @@ export function WorkspaceHomeStage() {
               <motion.div
                 animate={{ x: ["-40%", "140%"] }}
                 transition={{ duration: 3.2, repeat: Infinity, ease: "linear" }}
-                className="h-full w-1/2 rounded-full bg-gradient-to-r from-transparent via-primary to-sky-300"
+                className="h-full w-1/2 rounded-full bg-gradient-to-r from-transparent via-primary to-primary-hover"
               />
             </div>
           </Link>
 
-          <div className="relative z-10 flex flex-1 flex-col gap-3 p-6">
+          <div className="relative z-10 flex flex-1 flex-col gap-4 p-5 sm:p-6">
             <div className="flex items-center justify-between gap-3">
               <h2 className="font-heading text-xl font-bold tracking-[-0.02em] text-foreground">
                 {t("clipperTitle")}
@@ -152,7 +134,7 @@ export function WorkspaceHomeStage() {
                 href="/clipper"
                 className={cn(
                   buttonVariants({ variant: "default", size: "sm" }),
-                  "cta-pill h-9 px-4 text-xs font-semibold hover:bg-[var(--primary-hover)]"
+                  "h-9 px-4 text-xs font-semibold hover:bg-[var(--primary-hover)]"
                 )}
               >
                 {t("clipperAction")}
@@ -168,24 +150,11 @@ export function WorkspaceHomeStage() {
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.42, delay: 0.14, ease }}
-          className="studio-surface studio-surface-interactive group relative flex flex-col overflow-hidden hover:-translate-y-1"
+          className="group relative flex flex-col overflow-hidden rounded-xl border border-border bg-card/85 shadow-elevated backdrop-blur-sm transition-[border-color,box-shadow] duration-200 hover:border-primary/35 hover:shadow-[0_0_18px_-10px_var(--primary)]"
         >
-          <Spotlight
-            size={240}
-            className="from-primary/20 via-primary/10 to-transparent"
-          />
-          <BorderBeam
-            size={150}
-            duration={8}
-            delay={4}
-            borderWidth={1.5}
-            colorFrom="#3B82F6"
-            colorTo="#93C5FD"
-          />
-
           <Link
             href="/upscaler"
-            className="relative grid aspect-[16/10] w-full grid-cols-2 overflow-hidden border-b border-border/60 bg-slate-950 text-white"
+            className="relative grid aspect-[16/9] w-full grid-cols-2 overflow-hidden border-b border-border/60 bg-[#0b1018] text-white"
           >
             {/* Animated 4x Scan Beam */}
             <motion.div
@@ -196,10 +165,10 @@ export function WorkspaceHomeStage() {
                 repeat: Infinity,
                 ease: "easeInOut",
               }}
-              className="pointer-events-none absolute inset-y-0 z-10 w-px bg-primary shadow-[0_0_16px_2px_rgba(59,130,246,0.9)]"
+              className="pointer-events-none absolute inset-y-0 z-10 w-px bg-primary shadow-[0_0_16px_2px_color-mix(in_srgb,var(--primary)_40%,transparent)]"
             />
 
-            <div className="flex flex-col justify-between bg-slate-900/80 p-5">
+            <div className="flex flex-col justify-between bg-[#192535]/80 p-5">
               <span className="font-tabular text-[11px] font-medium text-slate-400 uppercase">
                 {t("upscalerBefore")}
               </span>
@@ -209,10 +178,10 @@ export function WorkspaceHomeStage() {
               </span>
             </div>
 
-            <div className="relative flex flex-col justify-between bg-slate-950 p-5">
+            <div className="relative flex flex-col justify-between bg-[#0b1018] p-5">
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(59,130,246,0.32),transparent_65%)]"
+                className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,color-mix(in_srgb,var(--primary)_16%,transparent),transparent_65%)]"
               />
               <span className="font-tabular relative inline-flex items-center gap-1 text-[11px] font-semibold text-primary uppercase">
                 <Sparkles className="size-3" />
@@ -225,7 +194,7 @@ export function WorkspaceHomeStage() {
             </div>
           </Link>
 
-          <div className="relative z-10 flex flex-1 flex-col gap-3 p-6">
+          <div className="relative z-10 flex flex-1 flex-col gap-4 p-5 sm:p-6">
             <div className="flex items-center justify-between gap-3">
               <h2 className="font-heading text-xl font-bold tracking-[-0.02em] text-foreground">
                 {t("upscalerTitle")}
@@ -234,7 +203,7 @@ export function WorkspaceHomeStage() {
                 href="/upscaler"
                 className={cn(
                   buttonVariants({ variant: "outline", size: "sm" }),
-                  "h-9 rounded-full border-border/80 px-4 text-xs font-semibold hover:border-primary/40"
+                  "h-9 rounded-lg border-border/80 px-4 text-xs font-semibold hover:border-primary/40"
                 )}
               >
                 {t("upscalerAction")}
@@ -250,7 +219,7 @@ export function WorkspaceHomeStage() {
       <div className="luminous-divider" />
 
       {/* Open Hairline Assets Strip */}
-      <section className="flex flex-wrap items-center justify-between gap-4">
+      <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-card/85 p-5 backdrop-blur-sm">
         <div className="flex flex-wrap items-baseline gap-3">
           <span className="text-xs font-semibold tracking-wider text-primary uppercase">
             {t("assetsLabel")}
@@ -264,7 +233,7 @@ export function WorkspaceHomeStage() {
           href="/assets"
           className={cn(
             buttonVariants({ variant: "outline", size: "sm" }),
-            "h-9 rounded-full border-border/80 px-5 text-xs font-semibold hover:border-primary/40"
+            "h-9 rounded-lg border-border/80 px-5 text-xs font-semibold hover:border-primary/40"
           )}
         >
           {t("assetsBrowse")}
