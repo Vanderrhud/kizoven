@@ -7,7 +7,6 @@
 ### P0 — Security & Data-Loss Prevention
 
 - 2026-12-08 — [P0-1] Security: path & SSRF hardening (kizoven-api/app/api/routes.py, app/blocks/ingestor.py): restrict uploaded_media path resolution to job upload namespace, isolate local PUT /upload from generated artifacts, and block/validate caption HTTP redirects against SSRF.
-- 2026-12-08 — [P0-2] Clipper UI edit & rerender safety (kizoven-app/src/components/clipper/): handle deduplicated createJob responses before upload/enqueue/delete, send single rerenderClip request instead of PATCH-then-rerender so required_blocks delta is preserved, preserve saved word_edits outside active trim window, stabilize ClipQuickEditDrawer onClose callback to prevent SSE reloads wiping drafts, serialize SSE vs fallback polling with stale-response cancellation, and surface retryable errors when 03_clips_plan.json fails to load in review pause.
 - 2026-12-08 — [P0-3] Artifact overwrite protection on refetch/rerender (kizoven-api/app/compute/adapter.py, app/blocks/clip_fetcher.py, app/blocks/renderer.py): fetch existing 04_clips_raw.json before VPS single-clip rerender to avoid overwriting other clips, stage targeted refetch in temp dir before replacing published raw MP4, and stage rerender MP4/ASS before switching manifest.
 
 ### P1 — State Integrity, Concurrency & Resource Leaks
@@ -20,6 +19,10 @@
 
 - 2026-12-08 — [P2-1] Ingestor, transcriber & curator edge cases (kizoven-api/app/blocks/ingestor.py, transcriber.py, curator.py): wrap json3 caption parsing so null timestamps do not abort ingestion, reject untimed Deepgram channel alternatives instead of compressing into 0..0.1s, isolate _raw_audio.* downloads in per-attempt temp dirs, compute curator anti-overlap on actual span unions instead of outer envelopes, and merge overlapping/duplicate candidate spans before duration checks.
 - 2026-12-08 — [P2-2] Fetcher, reframer & renderer edge cases (kizoven-api/app/blocks/clip_fetcher.py, reframer.py, renderer.py): fail instead of fetching all clips when selected_clip_ids matches nothing, allow video-only multi-span concat before Tier 2 audio repair, intersect words/speaker intervals per span instead of clamping unmapped ends to 0/clip_dur, and validate per-part physical duration on multi-span stitches.
+
+### Parked — Frontend / UI
+
+- 2026-12-08 — [UI / P0-2] Clipper UI edit & rerender safety (kizoven-app/src/components/clipper/): handle deduplicated createJob responses before upload/enqueue/delete, send single rerenderClip request instead of PATCH-then-rerender so required_blocks delta is preserved, preserve saved word_edits outside active trim window, stabilize ClipQuickEditDrawer onClose callback to prevent SSE reloads wiping drafts, serialize SSE vs fallback polling with stale-response cancellation, and surface retryable errors when 03_clips_plan.json fails to load in review pause.
 
 ### Parked — Product, Auth & Infrastructure
 
