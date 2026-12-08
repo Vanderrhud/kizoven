@@ -179,8 +179,9 @@ class JobWorkspace:
             return []
         files: list[str] = []
         for path in sorted(self.job_dir.rglob("*")):
-            if path.is_file() and not path.name.startswith(".tmp_"):
-                files.append(path.relative_to(self.job_dir).as_posix())
+            rel = path.relative_to(self.job_dir)
+            if path.is_file() and not any(part.startswith(".tmp_") for part in rel.parts):
+                files.append(rel.as_posix())
         return files
 
     def cleanup(self) -> None:

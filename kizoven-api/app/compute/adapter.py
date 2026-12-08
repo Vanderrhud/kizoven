@@ -81,12 +81,13 @@ def _parse_worker_result(stdout: str) -> dict[str, Any] | None:
 
 
 def _sync_workspace_artifacts_to_storage(
-    ctx: BlockContext, storage: StorageAdapter
+    ctx: BlockContext, storage: StorageAdapter, *, skip_files: set[str] | None = None
 ) -> list[str]:
     """Ensure newly written workspace artifacts are synced to StorageAdapter."""
     synced: list[str] = []
-    for rel in ctx.workspace.list_artifacts():
-        if rel.startswith("_raw_audio."):
+    skipped = skip_files or set()
+    for rel in sorted(ctx.workspace.list_artifacts(), key=lambda rel: (rel.endswith(".json"), rel)):
+        if rel.startswith("_raw_audio.") or rel in skipped:
             continue
         local_file = ctx.workspace.resolve_artifact_path(rel)
         if local_file.is_file():
@@ -552,9 +553,19 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
             try:
                 tmp_ws = JobWorkspace(tmp_root, ctx.job_id)
                 tmp_ws.ensure_dirs()
+                fetched_inputs: set[str] = set()
                 for req in adapter.required_artifacts:
                     if storage.exists(ctx.job_id, req):
                         storage.fetch_file(ctx.job_id, req, tmp_ws.resolve_artifact_path(req))
+                        fetched_inputs.add(req)
+                if (
+                    block_name == "clip_fetcher"
+                    and ctx.target_clip_id
+                    and storage.exists(ctx.job_id, "04_clips_raw.json")
+                ):
+                    storage.fetch_file(
+                        ctx.job_id, "04_clips_raw.json", tmp_ws.resolve_artifact_path("04_clips_raw.json")
+                    )
 
                 tmp_ctx = BlockContext(
                     job_id=ctx.job_id,
@@ -571,7 +582,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     cancel_check=ctx.cancel_check,
                 )
                 adapter.run(tmp_ctx)
-                synced = _sync_workspace_artifacts_to_storage(tmp_ctx, storage)
+                synced = _sync_workspace_artifacts_to_storage(tmp_ctx, storage, skip_files=fetched_inputs)
                 if isinstance(storage, R2StorageAdapter):
                     storage.update_artifact_cache(ctx.job_id, synced)
                 return synced

@@ -10,6 +10,7 @@ import pytest
 
 from app.blocks.base import BlockContext
 from app.blocks.clip_fetcher import LiveClipFetcherAdapter, compute_buffered_window
+from app.blocks.stubs import StubClipFetcherAdapter
 from app.config import Settings
 from app.contracts.schemas import (
     ClipCandidate,
@@ -18,6 +19,7 @@ from app.contracts.schemas import (
     JobConfig,
     MetaArtifact,
     RawClipsArtifact,
+    SkippedClipItem,
 )
 from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 
@@ -483,6 +485,78 @@ def _make_plan_clips(count: int) -> list[ClipCandidate]:
         )
         for i in range(1, count + 1)
     ]
+
+
+@pytest.mark.parametrize("valid_slice", [False, True], ids=["invalid-slice", "valid-slice"])
+def test_targeted_refetch_stages_until_validated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_slice: bool
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_refetch")
+    ws.ensure_dirs()
+    ctx = BlockContext(
+        job_id=ws.job_id,
+        source_type="uploaded_media",
+        source_uri="uploads/input.mp4",
+        title="Refetch",
+        workspace=ws,
+        target_clip_id="clip_01",
+    )
+    ws.resolve_upload_path("input.mp4").touch()
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id=ws.job_id, source_type=ctx.source_type, source_uri=ctx.source_uri,
+            title="Refetch", duration_sec=200, ingest_mode="audio_first",
+        ),
+    )
+    ws.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(provider="gemini", model="test", clips=_make_plan_clips(2)),
+    )
+    before = StubClipFetcherAdapter().run(ctx)
+    before.skipped_clips = [
+        SkippedClipItem(clip_id="clip_01", reason="Stale failure"),
+        SkippedClipItem(clip_id="clip_03", reason="Unrelated failure"),
+    ]
+    manifest_path = ws.write_json_artifact("04_clips_raw.json", before)
+    old_manifest = manifest_path.read_bytes()
+    published = ws.resolve_artifact_path(before.clips[0].raw_path)
+    other_clip = ws.resolve_artifact_path(before.clips[1].raw_path)
+    published.write_bytes(b"old video")
+    other_clip.write_bytes(b"other video")
+
+    def slice_clip(*, target_mp4: Path, **kwargs: Any) -> None:
+        assert target_mp4.parent.parent == ws.clips_raw_dir
+        assert target_mp4.parent.name.startswith(".tmp_fetch_clip_01_")
+        target_mp4.write_bytes(b"new video")
+
+    def probe_clip(staged_mp4: Path) -> dict[str, Any]:
+        assert staged_mp4.read_bytes() == b"new video"
+        assert published.read_bytes() == b"old video"
+        assert manifest_path.read_bytes() == old_manifest
+        return {"has_video": valid_slice, "has_audio": False, "duration_sec": 20.0}
+
+    adapter = LiveClipFetcherAdapter(settings_provider=Settings)
+    monkeypatch.setattr(adapter, "_slice_uploaded_segment", slice_clip)
+    monkeypatch.setattr(adapter, "_probe_clip_streams", probe_clip)
+    if valid_slice:
+        with published.open("rb") as previous_video:
+            result = adapter.run(ctx)
+            assert previous_video.read() == b"old video"
+        assert published.read_bytes() == b"new video"
+        assert result.clips[0].raw_path == before.clips[0].raw_path
+        assert result.clips[0].trim_end_sec == 70.0
+        assert result.clips[1:] == before.clips[1:]
+        assert result.skipped_clips == before.skipped_clips[1:]
+        assert ws.read_json_artifact("04_clips_raw.json", RawClipsArtifact) == result
+    else:
+        with pytest.raises(RuntimeError, match="Tier 1 repair failed"):
+            adapter.run(ctx)
+        assert published.read_bytes() == b"old video"
+        assert manifest_path.read_bytes() == old_manifest
+
+    assert other_clip.read_bytes() == b"other video"
+    assert not list(ws.clips_raw_dir.glob(".tmp_fetch_*"))
 
 
 def test_smart_source_cache_e2b_adaptive_height_and_out_of_workspace_cleanup(

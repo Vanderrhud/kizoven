@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from app.blocks.base import BlockContext
 from app.blocks.renderer import (
     LiveRendererAdapter,
@@ -25,6 +27,7 @@ from app.contracts.schemas import (
     RawClipItem,
     RawClipsArtifact,
     RenderManifestArtifact,
+    RenderedClipItem,
     TranscriptArtifact,
     TranscriptSegment,
     WordTimestamp,
@@ -493,3 +496,137 @@ def test_live_renderer_poster_extraction_failure_is_non_fatal(tmp_path: Path) ->
     assert manifest.outputs[0].poster_path is None
     assert ws.resolve_artifact_path("output/clip_01.mp4").is_file()
     assert not ws.resolve_artifact_path("output/clip_01.jpg").exists()
+
+
+@pytest.mark.parametrize(
+    ("target_clip_id", "fail_clip", "returncode", "error"),
+    [
+        ("clip_01", "clip_01", 1, "ffmpeg render failed for clip_01"),
+        ("clip_01", "clip_01", 0, "missing or empty"),
+        (None, "clip_02", 1, "ffmpeg render failed for clip_02"),
+        ("clip_01", None, 0, None),
+    ],
+    ids=["single-ffmpeg-failure", "single-empty-mp4", "multi-late-failure", "poster-failure"],
+)
+def test_live_renderer_stages_all_outputs_before_publication(
+    tmp_path: Path,
+    target_clip_id: str | None,
+    fail_clip: str | None,
+    returncode: int,
+    error: str | None,
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_render_staging")
+    ws.ensure_dirs()
+    clip_ids = ["clip_01", "clip_02"]
+    ws.write_json_artifact(
+        "02_transcript.json",
+        TranscriptArtifact(
+            provider="deepgram",
+            language="en",
+            stage="word_precise",
+            segments=[TranscriptSegment(id="S001", start=0.0, end=1.5, text="Test")],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_clips_raw.json",
+        RawClipsArtifact(
+            fetcher_adapter="test",
+            clips=[
+                RawClipItem(
+                    clip_id=clip_id, raw_path=f"clips_raw/{clip_id}.mp4",
+                    buffer_start_sec=0.0, buffer_end_sec=1.5,
+                    trim_start_sec=0.0, trim_end_sec=1.5,
+                )
+                for clip_id in clip_ids
+            ],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_crop_plan.json",
+        CropPlanArtifact(
+            reframer_adapter="test",
+            plans=[
+                ClipCropPlan(
+                    clip_id=clip_id, source_width=640, source_height=360,
+                    shots=[
+                        CropShot(
+                            start=0.0, end=1.5, layout="single_face",
+                            regions=[CropRegion(x=0.1, y=0.0, width=0.3164, height=1.0)],
+                        )
+                    ],
+                )
+                for clip_id in clip_ids
+            ],
+        ),
+    )
+    old_outputs = [
+        RenderedClipItem(
+            clip_id=clip_id,
+            subtitle_path=f"output/{clip_id}.ass",
+            output_path=f"output/{clip_id}.mp4",
+            poster_path=f"output/{clip_id}.jpg",
+            duration_sec=1.5,
+            file_size_bytes=3,
+        )
+        for clip_id in clip_ids
+    ]
+    for clip_id in clip_ids:
+        for ext in ("ass", "mp4", "jpg"):
+            ws.resolve_artifact_path(f"output/{clip_id}.{ext}").write_bytes(b"old")
+    manifest_path = ws.write_json_artifact(
+        "06_render_manifest.json",
+        RenderManifestArtifact(renderer_adapter="test", outputs=old_outputs),
+    )
+    prior_files = {
+        path: path.read_bytes() for path in [*ws.output_dir.iterdir(), manifest_path]
+    }
+    rendered: list[str] = []
+
+    def cmd_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"streams": []}', stderr="")
+        assert Path(kwargs["cwd"]) == ws.job_dir
+        rel = Path(cmd[-1])
+        assert rel.parts[0] == "output"
+        assert rel.parts[1].startswith(".tmp_render_")
+        path = ws.job_dir / rel
+        assert {file: file.read_bytes() for file in prior_files} == prior_files
+        if rel.suffix == ".jpg":
+            path.write_bytes(b"partial poster")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="poster failed")
+
+        assert rel.suffix == ".mp4"
+        assert path.with_suffix(".ass").is_file()
+        rendered.append(rel.stem)
+        if rel.stem == fail_clip:
+            path.write_bytes(b"partial video" if returncode else b"")
+            return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="render failed")
+        path.write_bytes(b"new video")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    ctx = BlockContext(
+        job_id=ws.job_id,
+        source_type="uploaded_media",
+        source_uri="uploads/input.mp4",
+        title="Rerender",
+        workspace=ws,
+        target_clip_id=target_clip_id,
+    )
+    adapter = LiveRendererAdapter(cmd_runner=cmd_runner, settings_provider=Settings)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            adapter.run(ctx)
+        assert {path: path.read_bytes() for path in prior_files} == prior_files
+    else:
+        manifest = adapter.run(ctx)
+        assert ws.resolve_artifact_path("output/clip_01.mp4").read_bytes() == b"new video"
+        assert ws.resolve_artifact_path("output/clip_01.ass").read_text().startswith("[Script Info]")
+        assert not ws.has_artifact("output/clip_01.jpg")
+        assert manifest.outputs[0].subtitle_path == "output/clip_01.ass"
+        assert manifest.outputs[0].output_path == "output/clip_01.mp4"
+        assert manifest.outputs[0].poster_path is None
+        assert manifest.outputs[1:] == old_outputs[1:]
+        assert RenderManifestArtifact.model_validate_json(manifest_path.read_bytes()) == manifest
+
+    assert rendered == ([target_clip_id] if target_clip_id else clip_ids)
+    assert not list(ws.output_dir.glob(".tmp_render_*"))

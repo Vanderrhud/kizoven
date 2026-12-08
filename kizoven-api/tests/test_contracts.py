@@ -199,6 +199,23 @@ def test_workspace_blocks_traversal_and_writes_atomically(tmp_path: Path) -> Non
     assert not ws.job_dir.exists()
 
 
+def test_workspace_list_artifacts_excludes_staged_files(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path, "job_staging")
+    ws.ensure_dirs()
+    published = ["04_clips_raw.json", "clips_raw/clip_01.mp4", "output/clip_01.mp4"]
+    staged = [
+        ".tmp_manifest",
+        "clips_raw/.tmp_fetch_clip_01_test/clip_01.mp4",
+        "output/.tmp_render_test/nested/clip_01.jpg",
+    ]
+    for rel in published + staged:
+        path = ws.resolve_artifact_path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert ws.list_artifacts() == published
+
+
 @pytest.mark.parametrize("filename", ["episode_terbaru.mp4", "my video (1).mp4"])
 def test_validate_upload_filename_preserves_valid_names(filename: str) -> None:
     assert validate_upload_filename(filename) == filename

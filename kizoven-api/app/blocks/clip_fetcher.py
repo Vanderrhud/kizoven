@@ -212,6 +212,11 @@ class LiveClipFetcherAdapter(BlockAdapter):
         return chosen
 
     def run(self, ctx: BlockContext) -> RawClipsArtifact:
+        existing_raw_artifact = (
+            ctx.workspace.read_json_artifact(self.output_artifact, RawClipsArtifact)
+            if ctx.target_clip_id and ctx.workspace.has_artifact(self.output_artifact)
+            else None
+        )
         cfg = self.settings_provider()
         meta = ctx.workspace.read_json_artifact("01_meta.json", MetaArtifact)
         plan = ctx.workspace.read_json_artifact("03_clips_plan.json", ClipsPlanArtifact)
@@ -306,34 +311,37 @@ class LiveClipFetcherAdapter(BlockAdapter):
                 rel_path = f"clips_raw/{clip.clip_id}.mp4"
                 out_path = ctx.workspace.resolve_artifact_path(rel_path)
                 try:
-                    physical_dur = self._fetch_and_heal_clip(
-                        ctx=ctx,
-                        meta=meta,
-                        clip=clip,
-                        spans=clamped_spans,
-                        target_mp4=out_path,
-                        cfg=cfg,
-                        resolved_streams=resolved_streams,
-                        cached_source_path=cached_source_path,
-                        max_height=eff_max_height,
-                        ffmpeg_threads=ffmpeg_threads,
-                    )
-                    # Lock duration to physical ffprobe duration when shorter than requested
-                    requested_dur = total_spans_duration(clamped_spans)
-                    eff_spans = self._clamp_spans_to_physical_duration(
-                        clamped_spans, physical_dur
-                    )
-                    eff_start = eff_spans[0].start
-                    eff_end = (
-                        eff_spans[-1].end
-                        if len(eff_spans) > 1
-                        else round(eff_start + min(requested_dur, physical_dur), 3)
-                    )
-                    if eff_end <= eff_start:
-                        eff_end = round(eff_start + max(0.5, physical_dur), 3)
+                    with tempfile.TemporaryDirectory(
+                        dir=ctx.workspace.clips_raw_dir, prefix=f".tmp_fetch_{clip.clip_id}_"
+                    ) as stage_dir_str:
+                        staged_mp4 = Path(stage_dir_str) / f"{clip.clip_id}.mp4"
+                        physical_dur = self._fetch_and_heal_clip(
+                            ctx=ctx,
+                            meta=meta,
+                            clip=clip,
+                            spans=clamped_spans,
+                            target_mp4=staged_mp4,
+                            cfg=cfg,
+                            resolved_streams=resolved_streams,
+                            cached_source_path=cached_source_path,
+                            max_height=eff_max_height,
+                            ffmpeg_threads=ffmpeg_threads,
+                        )
+                        # Lock duration to physical ffprobe duration when shorter than requested
+                        requested_dur = total_spans_duration(clamped_spans)
+                        eff_spans = self._clamp_spans_to_physical_duration(
+                            clamped_spans, physical_dur
+                        )
+                        eff_start = eff_spans[0].start
+                        eff_end = (
+                            eff_spans[-1].end
+                            if len(eff_spans) > 1
+                            else round(eff_start + min(requested_dur, physical_dur), 3)
+                        )
+                        if eff_end <= eff_start:
+                            eff_end = round(eff_start + max(0.5, physical_dur), 3)
 
-                    return (
-                        RawClipItem(
+                        item = RawClipItem(
                             clip_id=clip.clip_id,
                             raw_path=rel_path,
                             buffer_start_sec=eff_start,
@@ -341,12 +349,13 @@ class LiveClipFetcherAdapter(BlockAdapter):
                             trim_start_sec=eff_start,
                             trim_end_sec=eff_end,
                             spans=eff_spans,
-                        ),
-                        None,
-                    )
+                        )
+                        os.replace(staged_mp4, out_path)
+                    return item, None
                 except Exception as exc:
                     # Tier 3: Isolate failed clip without failing remaining healthy clips
-                    out_path.unlink(missing_ok=True)
+                    if ctx.target_clip_id is None:
+                        out_path.unlink(missing_ok=True)
                     return None, SkippedClipItem(clip_id=clip.clip_id, reason=str(exc))
 
             if len(primary_clips) > 1 and self.cmd_runner is subprocess.run:
@@ -379,18 +388,17 @@ class LiveClipFetcherAdapter(BlockAdapter):
             reasons = "; ".join(f"{s.clip_id}: {s.reason}" for s in skipped)
             raise RuntimeError(f"All clips failed during Block 4 clip_fetcher: {reasons}")
 
-        if ctx.target_clip_id and ctx.workspace.has_artifact(self.output_artifact):
-            existing = ctx.workspace.read_json_artifact(self.output_artifact, RawClipsArtifact)
+        if existing_raw_artifact is not None:
             updated_by_id = {it.clip_id: it for it in items}
             merged_clips = [
-                updated_by_id.get(c.clip_id, c) for c in existing.clips
+                updated_by_id.get(c.clip_id, c) for c in existing_raw_artifact.clips
             ]
             seen_ids = {c.clip_id for c in merged_clips}
             for it in items:
                 if it.clip_id not in seen_ids:
                     merged_clips.append(it)
             merged_skipped = [
-                s for s in existing.skipped_clips if s.clip_id not in updated_by_id
+                s for s in existing_raw_artifact.skipped_clips if s.clip_id not in updated_by_id
             ]
             artifact = RawClipsArtifact(
                 fetcher_adapter=self.adapter_name,
@@ -514,6 +522,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
         max_height: int | None = None,
         ffmpeg_threads: int = 2,
     ) -> None:
+        work_dir = target_mp4.parent
         if cached_source_path is not None and not fallback_format:
             source_input = str(cached_source_path)
             if len(spans) == 1:
@@ -529,7 +538,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                 part_files: list[Path] = []
                 try:
                     for idx, sp in enumerate(spans):
-                        part_path = ctx.workspace.clips_raw_dir / f"{clip_id}_span_{idx}.mp4"
+                        part_path = work_dir / f"{clip_id}_span_{idx}.mp4"
                         self._slice_uploaded_segment(
                             source_input=source_input,
                             start_sec=sp.start,
@@ -561,7 +570,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                         clip_id=clip_id,
                         start_sec=spans[0].start,
                         end_sec=spans[0].end,
-                        clips_dir=ctx.workspace.clips_raw_dir,
+                        clips_dir=work_dir,
                         target_mp4=target_mp4,
                         cfg=cfg,
                         fallback_format=fallback_format,
@@ -571,7 +580,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                 part_files = []
                 try:
                     for idx, sp in enumerate(spans):
-                        part_path = ctx.workspace.clips_raw_dir / f"{clip_id}_span_{idx}.mp4"
+                        part_path = work_dir / f"{clip_id}_span_{idx}.mp4"
                         if resolved_streams and not fallback_format:
                             self._slice_remote_streams(
                                 stream_urls=resolved_streams,
@@ -586,7 +595,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                                 clip_id=f"{clip_id}_span_{idx}",
                                 start_sec=sp.start,
                                 end_sec=sp.end,
-                                clips_dir=ctx.workspace.clips_raw_dir,
+                                clips_dir=work_dir,
                                 target_mp4=part_path,
                                 cfg=cfg,
                                 fallback_format=fallback_format,
@@ -612,7 +621,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                 part_files = []
                 try:
                     for idx, sp in enumerate(spans):
-                        part_path = ctx.workspace.clips_raw_dir / f"{clip_id}_span_{idx}.mp4"
+                        part_path = work_dir / f"{clip_id}_span_{idx}.mp4"
                         self._slice_uploaded_segment(
                             source_input=source_input,
                             start_sec=sp.start,

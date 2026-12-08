@@ -125,7 +125,7 @@ def _dirty_sync_to_storage(
     synced_artifacts: list[str] = []
     skipped = skip_files or set()
 
-    for rel in workspace.list_artifacts():
+    for rel in sorted(workspace.list_artifacts(), key=lambda rel: (rel.endswith(".json"), rel)):
         if rel.startswith("_raw_audio.") or rel in skipped:
             continue
         local_file = workspace.resolve_artifact_path(rel)

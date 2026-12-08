@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from app.blocks.base import BlockContext
+from app.blocks.clip_fetcher import LiveClipFetcherAdapter
 from app.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
@@ -27,9 +28,14 @@ from app.compute.adapter import (
     build_app_code_bundle,
     create_compute_adapter,
 )
-from app.compute.sandbox_worker import RESULT_MARKER, _pull_missing_prerequisites, execute_sandbox_probe
+from app.compute.sandbox_worker import (
+    RESULT_MARKER,
+    _dirty_sync_to_storage,
+    _pull_missing_prerequisites,
+    execute_sandbox_probe,
+)
 from app.config import Settings
-from app.contracts.schemas import BLOCK_ORDER
+from app.contracts.schemas import BLOCK_ORDER, RawClipsArtifact
 from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 from app.storage.adapter import LocalStorageAdapter
 
@@ -209,6 +215,103 @@ async def test_e2b_fetcher_execution_mode_auto_falls_back_to_vps_on_bot_block(
     await adapter.execute_block("ingestor", ctx, reg, storage)
     assert storage.exists("job_bot_fb", "01_meta.json")
     assert not list(Path("/tmp").glob("autoclipper_fetch_job_bot_fb_*"))
+
+
+@pytest.mark.parametrize("scenario", ["existing-manifest", "no-manifest", "fetch-fails"])
+def test_ephemeral_vps_targeted_refetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_vps_refetch")
+    ws.ensure_dirs()
+    ctx = BlockContext(
+        job_id=ws.job_id,
+        source_type="youtube_url",
+        source_uri="https://youtu.be/demo",
+        title="VPS refetch",
+        workspace=ws,
+        target_clip_id="clip_01",
+    )
+    registry = _build_stub_registry()
+    for block_name in ("ingestor", "transcriber", "curator"):
+        registry.get_active(block_name).run(ctx)
+    manifest_rel = "04_clips_raw.json"
+    media_rel = "clips_raw/clip_01.mp4"
+    if scenario != "no-manifest":
+        prior = registry.get_active("clip_fetcher").run(ctx)
+        other_clip = prior.clips[0].model_copy(
+            update={"clip_id": "clip_02", "raw_path": "clips_raw/clip_02.mp4"}
+        )
+        prior.clips.append(other_clip)
+        ws.write_json_artifact(manifest_rel, prior)
+        ws.resolve_artifact_path(media_rel).write_bytes(b"old video")
+        ws.resolve_artifact_path(other_clip.raw_path).write_bytes(b"other video")
+
+    storage = LocalStorageAdapter(tmp_path)
+    save_file = storage.save_file
+    uploads: list[str] = []
+
+    def record_upload(job_id: str, rel_path: str, local_path: Path) -> str:
+        uploads.append(rel_path)
+        return save_file(job_id, rel_path, local_path)
+
+    monkeypatch.setattr(storage, "save_file", record_upload)
+    fetcher = LiveClipFetcherAdapter(settings_provider=Settings)
+    registry.register(fetcher, activate=True)
+    monkeypatch.setattr(fetcher, "_resolve_external_stream_urls", lambda *args, **kwargs: [])
+    staged_roots: list[Path] = []
+
+    def fetch_clip(*, ctx: BlockContext, target_mp4: Path, **kwargs: Any) -> float:
+        staged_roots.append(ctx.workspace.job_dir.parent)
+        assert ctx.workspace.has_artifact(manifest_rel) == (scenario != "no-manifest")
+        target_mp4.write_bytes(b"replacement video")
+        if scenario == "fetch-fails":
+            raise RuntimeError("simulated fetch failure")
+        return 5.0
+
+    monkeypatch.setattr(fetcher, "_fetch_and_heal_clip", fetch_clip)
+    compute = E2BSandboxComputeAdapter(api_key="", sandbox_factory=lambda: None)
+    if scenario == "fetch-fails":
+        before = {rel: ws.resolve_artifact_path(rel).read_bytes() for rel in ws.list_artifacts()}
+        with pytest.raises(RuntimeError, match="simulated fetch failure"):
+            compute._run_ephemeral_vps_fetch("clip_fetcher", ctx, registry, storage)
+        assert uploads == []
+        assert {rel: ws.resolve_artifact_path(rel).read_bytes() for rel in ws.list_artifacts()} == before
+    else:
+        assert compute._run_ephemeral_vps_fetch("clip_fetcher", ctx, registry, storage) == [
+            media_rel, manifest_rel,
+        ]
+        assert uploads == [media_rel, manifest_rel]
+        assert ws.resolve_artifact_path(media_rel).read_bytes() == b"replacement video"
+        manifest = ws.read_json_artifact(manifest_rel, RawClipsArtifact)
+        assert manifest.clips[0].clip_id == ctx.target_clip_id
+        if scenario == "existing-manifest":
+            assert manifest.clips[1:] == [other_clip]
+            assert ws.resolve_artifact_path(other_clip.raw_path).read_bytes() == b"other video"
+        else:
+            assert len(manifest.clips) == 1
+
+    assert len(staged_roots) == 1
+    assert not staged_roots[0].exists()
+
+
+def test_sandbox_worker_uploads_media_before_manifests(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path, "job_upload_order")
+    ws.ensure_dirs()
+    expected = ["clips_raw/clip_01.mp4", "output/clip_01.ass", "04_clips_raw.json"]
+    for rel in expected:
+        ws.resolve_artifact_path(rel).write_bytes(b"test artifact")
+    uploads: list[str] = []
+    storage = SimpleNamespace(
+        backend_name="r2", save_file=lambda job_id, rel, path: uploads.append(rel)
+    )
+    synced = _dirty_sync_to_storage(
+        job_id=ws.job_id,
+        block_name="clip_fetcher",
+        workspace=ws,
+        storage=storage,
+        manifest_path=tmp_path / "sync.json",
+    )
+    assert uploads == synced == expected
 
 
 @pytest.mark.anyio

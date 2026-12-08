@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -475,6 +477,11 @@ class LiveRendererAdapter(BlockAdapter):
             return False
 
     def run(self, ctx: BlockContext) -> RenderManifestArtifact:
+        existing_manifest = (
+            ctx.workspace.read_json_artifact(self.output_artifact, RenderManifestArtifact)
+            if ctx.target_clip_id and ctx.workspace.has_artifact(self.output_artifact)
+            else None
+        )
         cfg = self.settings_provider()
         transcript = ctx.workspace.read_json_artifact(
             "02_transcript.json", TranscriptArtifact
@@ -498,38 +505,50 @@ class LiveRendererAdapter(BlockAdapter):
                 f"Target clip_id '{ctx.target_clip_id}' not found in 04_clips_raw.json"
             )
 
-        outputs: list[RenderedClipItem] = []
-        for item in target_raw:
-            plan = plans_by_id.get(item.clip_id)
-            if plan is None:
-                continue
-            outputs.append(
-                self._render_single_clip(ctx, item, plan, transcript, cfg)
-            )
+        with tempfile.TemporaryDirectory(
+            dir=ctx.workspace.output_dir, prefix=".tmp_render_"
+        ) as stage_dir_str:
+            stage_dir = Path(stage_dir_str)
+            stage_rel_dir = stage_dir.relative_to(ctx.workspace.job_dir).as_posix()
+            outputs: list[RenderedClipItem] = []
+            for item in target_raw:
+                plan = plans_by_id.get(item.clip_id)
+                if plan is None:
+                    continue
+                outputs.append(
+                    self._render_single_clip(ctx, item, plan, transcript, cfg, stage_rel_dir)
+                )
 
-        if not outputs:
-            raise RuntimeError("No matching clips found between 04_clips_raw.json and 04_crop_plan.json")
+            if not outputs:
+                raise RuntimeError("No matching clips found between 04_clips_raw.json and 04_crop_plan.json")
 
-        if ctx.target_clip_id and ctx.workspace.has_artifact(self.output_artifact):
-            existing = ctx.workspace.read_json_artifact(
-                self.output_artifact, RenderManifestArtifact
-            )
-            updated_by_id = {o.clip_id: o for o in outputs}
-            merged_outputs = [updated_by_id.get(o.clip_id, o) for o in existing.outputs]
-            seen_ids = {o.clip_id for o in merged_outputs}
-            for o in outputs:
-                if o.clip_id not in seen_ids:
-                    merged_outputs.append(o)
+            merged_outputs = outputs
+            if existing_manifest is not None:
+                updated_by_id = {o.clip_id: o for o in outputs}
+                merged_outputs = [
+                    updated_by_id.get(o.clip_id, o) for o in existing_manifest.outputs
+                ]
+                seen_ids = {o.clip_id for o in merged_outputs}
+                merged_outputs.extend(o for o in outputs if o.clip_id not in seen_ids)
             manifest = RenderManifestArtifact(
                 renderer_adapter=self.adapter_name,
                 outputs=merged_outputs,
             )
-        else:
-            manifest = RenderManifestArtifact(
-                renderer_adapter=self.adapter_name,
-                outputs=outputs,
-            )
-        ctx.workspace.write_json_artifact(self.output_artifact, manifest)
+
+            for output in outputs:
+                clip_id = output.clip_id
+                for rel_path in (output.subtitle_path, output.output_path):
+                    os.replace(
+                        stage_dir / Path(rel_path).relative_to("output"),
+                        ctx.workspace.resolve_artifact_path(rel_path),
+                    )
+                target_poster = ctx.workspace.resolve_artifact_path(f"output/{clip_id}.jpg")
+                if output.poster_path is None:
+                    target_poster.unlink(missing_ok=True)
+                else:
+                    os.replace(stage_dir / f"{clip_id}.jpg", target_poster)
+
+            ctx.workspace.write_json_artifact(self.output_artifact, manifest)
         return manifest
 
     def _render_single_clip(
@@ -539,6 +558,7 @@ class LiveRendererAdapter(BlockAdapter):
         plan: ClipCropPlan,
         transcript: TranscriptArtifact,
         cfg: Settings,
+        stage_rel_dir: str,
     ) -> RenderedClipItem:
         out_w = _even(cfg.renderer_output_width)
         out_h = _even(cfg.renderer_output_height)
@@ -550,8 +570,8 @@ class LiveRendererAdapter(BlockAdapter):
         if eff_res == "1080p" and out_w == 720 and out_h == 1280:
             out_w, out_h = 1080, 1920
 
-        ass_rel = f"output/{item.clip_id}.ass"
-        mp4_rel = f"output/{item.clip_id}.mp4"
+        ass_rel = f"{stage_rel_dir}/{item.clip_id}.ass"
+        mp4_rel = f"{stage_rel_dir}/{item.clip_id}.mp4"
         ass_abs = ctx.workspace.resolve_artifact_path(ass_rel)
         mp4_abs = ctx.workspace.resolve_artifact_path(mp4_rel)
         raw_abs = ctx.workspace.resolve_artifact_path(item.raw_path)
@@ -682,7 +702,7 @@ class LiveRendererAdapter(BlockAdapter):
                 f"ffmpeg finished for {item.clip_id} but '{mp4_rel}' is missing or empty"
             )
 
-        poster_rel = f"output/{item.clip_id}.jpg"
+        poster_rel = f"{stage_rel_dir}/{item.clip_id}.jpg"
         poster_path = self._extract_poster(
             ctx=ctx,
             mp4_rel=mp4_rel,
@@ -693,9 +713,9 @@ class LiveRendererAdapter(BlockAdapter):
 
         return RenderedClipItem(
             clip_id=item.clip_id,
-            subtitle_path=ass_rel,
-            output_path=mp4_rel,
-            poster_path=poster_path,
+            subtitle_path=f"output/{item.clip_id}.ass",
+            output_path=f"output/{item.clip_id}.mp4",
+            poster_path=f"output/{item.clip_id}.jpg" if poster_path is not None else None,
             duration_sec=clip_dur,
             file_size_bytes=mp4_abs.stat().st_size,
         )
