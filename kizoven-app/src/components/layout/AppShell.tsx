@@ -101,7 +101,7 @@ function SidebarContent({
         href={item.href}
         onClick={onNavigate}
         className={cn(
-          "relative flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors",
+          "relative flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
           active
             ? "text-sidebar-accent-foreground"
             : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
@@ -111,7 +111,7 @@ function SidebarContent({
           <motion.span
             layoutId={`${layoutNamespace}-active-nav`}
             transition={{ type: "spring", stiffness: 420, damping: 32 }}
-            className="absolute inset-0 rounded-xl border border-primary/25 bg-sidebar-accent shadow-[0_0_14px_-6px_rgba(59,130,246,0.35)]"
+            className="absolute inset-0 rounded-lg border border-primary/25 bg-sidebar-accent shadow-[0_0_14px_-6px_color-mix(in_srgb,var(--primary)_35%,transparent)]"
           />
         )}
         <Icon
@@ -197,7 +197,7 @@ function SidebarContent({
           </div>
           <div className="h-1 w-full overflow-hidden rounded-full bg-border">
             <div
-              className="h-full rounded-full bg-primary shadow-[0_0_10px_rgba(59,130,246,0.65)] transition-all"
+              className="h-full rounded-full bg-primary shadow-[0_0_10px_color-mix(in_srgb,var(--primary)_45%,transparent)] transition-all"
               style={{ width: `${creditPct}%` }}
             />
           </div>
@@ -241,14 +241,14 @@ export function AppShell({ children }: AppShellProps) {
   const summary = React.useMemo(() => getWorkspaceSummaryPlaceholder(), []);
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      {/* Desktop Collapsible Sidebar with subtle Azure edge glow */}
+    <div className="flex min-h-screen text-foreground">
+      {/* Desktop Collapsible Sidebar with theme-driven edge glow */}
       <aside
         aria-hidden={!sidebarOpen}
         className={cn(
           "sticky top-0 hidden h-screen shrink-0 overflow-hidden bg-sidebar transition-[width,opacity] duration-200 ease-out lg:block",
           sidebarOpen
-            ? "w-64 border-r border-sidebar-border opacity-100 shadow-[1px_0_20px_-10px_rgba(59,130,246,0.2)]"
+            ? "w-64 border-r border-sidebar-border opacity-100 shadow-[1px_0_20px_-10px_color-mix(in_srgb,var(--primary)_20%,transparent)]"
             : "pointer-events-none w-0 border-r-0 opacity-0"
         )}
       >
@@ -264,7 +264,7 @@ export function AppShell({ children }: AppShellProps) {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Desktop Re-Expand Bar: Logo alone on Left, Avatar + Sidebar Toggle on Far Right */}
         {!sidebarOpen && (
-          <header className="sticky top-0 z-30 hidden h-14 items-center justify-between border-b border-border/80 bg-background/90 px-6 shadow-[0_1px_18px_-10px_rgba(59,130,246,0.2)] backdrop-blur-md lg:flex">
+          <header className="sticky top-0 z-30 hidden h-14 items-center justify-between border-b border-border/80 bg-background/90 px-6 shadow-[0_1px_18px_-10px_color-mix(in_srgb,var(--primary)_20%,transparent)] backdrop-blur-md lg:flex">
             <Link href="/">
               <KizovenLogo size="sm" />
             </Link>
@@ -286,7 +286,7 @@ export function AppShell({ children }: AppShellProps) {
         )}
 
         {/* Mobile Top Bar: Logo alone on Left, Avatar + Slide-Out Drawer Trigger on Far Right */}
-        <header className="sticky top-0 z-40 flex h-14 items-center justify-between gap-2 border-b border-border/80 bg-background/90 px-4 shadow-[0_1px_18px_-10px_rgba(59,130,246,0.2)] backdrop-blur-md lg:hidden">
+        <header className="sticky top-0 z-40 flex h-14 items-center justify-between gap-2 border-b border-border/80 bg-background/90 px-4 shadow-[0_1px_18px_-10px_color-mix(in_srgb,var(--primary)_20%,transparent)] backdrop-blur-md lg:hidden">
           <Link href="/">
             <KizovenLogo size="sm" />
           </Link>
