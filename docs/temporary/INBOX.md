@@ -6,7 +6,6 @@
 
 ### P1 — State Integrity, Concurrency & Resource Leaks
 
-- 2026-12-08 — [P1-1] API & DB atomicity (kizoven-api/app/api/routes.py, app/storage/db.py): serialize DELETE vs enqueue on job row, lock/narrow clip PATCH so concurrent edits do not overwrite fields or revert render_status, and commit rerender state + queue enqueue atomically.
 - 2026-12-08 — [P1-2] JobRunner resilience (kizoven-api/app/orchestrator/runner.py): fix concurrent single-clip rerender override race, add missing dispatcher wake-up after sync run_all/run_block, prevent stranded queued job on run_block prerequisite failure, prevent drain_queue_once backlog over-claiming before sandbox slot reservation, handle silent manifest errors leaving rerendered clips stuck in rendering, and scope multi-worker startup_recover leases (deferrable while single-worker).
 - 2026-12-08 — [P1-3] Compute & LLM adapter resilience (kizoven-api/app/compute/adapter.py, app/llm/adapter.py): shield E2B sandbox factory against cancellation leaks, retain LocalComputeAdapter semaphore until worker thread exits on cancel, surface sandbox kill() failures in cancel_job, parse JSON before markdown-fence regex in extract_json_dict, and validate non-dict LLM response envelopes as ValueError for failover.
 

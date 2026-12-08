@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
 from app.blocks.ingestor import JobCancelledError
@@ -29,7 +29,7 @@ from app.contracts.schemas import (
 )
 from app.contracts.workspace import JobWorkspace
 from app.storage.adapter import LocalStorageAdapter, StorageAdapter, build_object_key
-from app.storage.db import JobRepository
+from app.storage.db import JobRecordNotFoundError, JobRepository
 
 
 class WorkerBusyError(RuntimeError):
@@ -211,9 +211,13 @@ class JobRunner:
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
         self._enforce_user_active_limit(job)
-        self.repo.enqueue_job(job_id, action=action)
+        try:
+            self.repo.enqueue_job(job_id, action=action)
+        except JobRecordNotFoundError as exc:
+            raise JobNotFoundError(str(exc)) from exc
         snapshot = self._broadcast(job_id)
-        assert snapshot is not None
+        if snapshot is None:
+            raise JobNotFoundError(f"Job not found: {job_id}")
         self._ensure_dispatcher_awake()
         return snapshot
 
@@ -226,13 +230,34 @@ class JobRunner:
         job = self.repo.get_job(job_id)
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
-        self.repo.enqueue_job(
-            job_id,
-            action=f"rerender_clip:{clip_id}:{start_block}",
-            preserve_job_status=True,
-        )
+        try:
+            self.repo.enqueue_job(
+                job_id,
+                action=f"rerender_clip:{clip_id}:{start_block}",
+                preserve_job_status=True,
+            )
+        except JobRecordNotFoundError as exc:
+            raise JobNotFoundError(str(exc)) from exc
         snapshot = self._broadcast(job_id)
-        assert snapshot is not None
+        if snapshot is None:
+            raise JobNotFoundError(f"Job not found: {job_id}")
+        self._ensure_dispatcher_awake()
+        return snapshot
+
+    def request_clip_rerender(
+        self,
+        job_id: str,
+        clip_id: str,
+        prepare_rerender: Callable[[dict[str, Any], dict[str, Any]], tuple[dict[str, Any], str]],
+    ) -> dict[str, Any]:
+        """Atomically update and enqueue a clip, then publish the committed state."""
+        try:
+            self.repo.enqueue_clip_rerender_atomic(job_id, clip_id, prepare_rerender)
+        except JobRecordNotFoundError as exc:
+            raise JobNotFoundError(str(exc)) from exc
+        snapshot = self._broadcast(job_id)
+        if snapshot is None:
+            raise JobNotFoundError(f"Job not found: {job_id}")
         self._ensure_dispatcher_awake()
         return snapshot
 
@@ -245,12 +270,19 @@ class JobRunner:
         prev_overrides: ClipOverrides | None = None,
     ) -> list[str]:
         """Compute minimal downstream blocks required for `new_overrides` on `clip_id`."""
-        if not self.storage.exists(job_id, f"clips_raw/{clip_id}.mp4"):
-            return ["clip_fetcher", "reframer", "renderer"]
+        artifacts = self.load_clip_rerender_artifacts(job_id, clip_id)
+        job = (self.repo.get_job(job_id) or {}) if artifacts["raw_exists"] else {}
+        return self.compute_clip_required_blocks_from_artifacts(
+            job_config=job.get("job_config") or {},
+            clip_id=clip_id,
+            new_overrides=new_overrides,
+            prev_overrides=prev_overrides,
+            artifacts=artifacts,
+        )
 
-        job = self.repo.get_job(job_id) or {}
-        cfg = JobConfig.model_validate(job.get("job_config") or {})
-
+    def load_clip_rerender_artifacts(self, job_id: str, clip_id: str) -> dict[str, Any]:
+        """Load the storage inputs for evaluating a clip rerender."""
+        raw_exists = self.storage.exists(job_id, f"clips_raw/{clip_id}.mp4")
         source_duration_sec = 0.0
         if self.storage.exists(job_id, "01_meta.json"):
             try:
@@ -279,6 +311,41 @@ class JobRunner:
             except Exception:
                 raw_item = None
 
+        crop_plan_item = None
+        if self.storage.exists(job_id, "04_crop_plan.json"):
+            try:
+                crop_art = CropPlanArtifact.model_validate(
+                    self.storage.read_json(job_id, "04_crop_plan.json")
+                )
+                crop_plan_item = next((p for p in crop_art.plans if p.clip_id == clip_id), None)
+            except Exception:
+                crop_plan_item = None
+
+        return {
+            "raw_exists": raw_exists,
+            "source_duration_sec": source_duration_sec,
+            "plan_clip": cand,
+            "raw_item": raw_item,
+            "crop_plan_item": crop_plan_item,
+        }
+
+    def compute_clip_required_blocks_from_artifacts(
+        self,
+        *,
+        job_config: dict[str, Any] | JobConfig,
+        clip_id: str,
+        new_overrides: ClipOverrides,
+        prev_overrides: ClipOverrides | None = None,
+        artifacts: dict[str, Any],
+    ) -> list[str]:
+        """Compute the required blocks from already-loaded inputs for this clip."""
+        if not artifacts["raw_exists"]:
+            return ["clip_fetcher", "reframer", "renderer"]
+
+        cfg = JobConfig.model_validate(job_config)
+        source_duration_sec = artifacts["source_duration_sec"]
+        cand = artifacts["plan_clip"]
+        raw_item = artifacts["raw_item"]
         if raw_item is None:
             return ["clip_fetcher", "reframer", "renderer"]
 
@@ -300,16 +367,7 @@ class JobRunner:
         ):
             return ["clip_fetcher", "reframer", "renderer"]
 
-        crop_plan_item = None
-        if self.storage.exists(job_id, "04_crop_plan.json"):
-            try:
-                crop_art = CropPlanArtifact.model_validate(
-                    self.storage.read_json(job_id, "04_crop_plan.json")
-                )
-                crop_plan_item = next((p for p in crop_art.plans if p.clip_id == clip_id), None)
-            except Exception:
-                crop_plan_item = None
-
+        crop_plan_item = artifacts["crop_plan_item"]
         if crop_plan_item is None:
             return ["reframer", "renderer"]
 

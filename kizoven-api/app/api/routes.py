@@ -52,6 +52,7 @@ from app.orchestrator.runner import (
     UserActiveJobLimitError,
     WorkerBusyError,
 )
+from app.storage.db import ClipRecordNotFoundError, JobActiveError, JobStateConflictError
 
 router = APIRouter(prefix="/api", tags=["autoclipper"])
 
@@ -798,37 +799,52 @@ def patch_clip_overrides(
 ) -> dict[str, Any]:
     """Validate and persist per-clip `ClipOverrides` and return `required_blocks`."""
     runner = _get_runner(request)
-    ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
-    clip_row = ctx_data["clip_row"]
-    plan_clip = ctx_data["plan_clip"]
-    meta = ctx_data["meta"]
-    saved_overrides: ClipOverrides = ctx_data["saved_overrides"]
+    try:
+        ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
+        artifacts = runner.load_clip_rerender_artifacts(job_id, clip_id)
+        plan_clip = ctx_data["plan_clip"]
+        meta = ctx_data["meta"]
+        source_duration_sec = float(meta.duration_sec) if meta else 0.0
+        # Use the same plan and duration for trim validation and block selection.
+        artifacts.update(plan_clip=plan_clip, source_duration_sec=source_duration_sec)
 
-    merged = _merge_clip_overrides(saved_overrides, payload)
-    source_duration_sec = float(meta.duration_sec) if meta else 0.0
-    if plan_clip is not None:
-        try:
-            apply_clip_trim_overrides(
-                plan_clip.spans, merged, source_duration_sec=source_duration_sec
+        def _merge_and_validate(locked_clip: dict[str, Any]) -> dict[str, Any]:
+            prev = ClipOverrides.model_validate(locked_clip.get("overrides") or {})
+            merged = _merge_clip_overrides(prev, payload)
+            if plan_clip is not None:
+                apply_clip_trim_overrides(
+                    plan_clip.spans, merged, source_duration_sec=source_duration_sec
+                )
+            return merged.model_dump()
+
+        job = ctx_data["job"]
+        if ctx_data["clip_row"] is not None:
+            prev_overrides, updated_clip = runner.repo.patch_job_clip_overrides(
+                job_id, clip_id, _merge_and_validate
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            overrides = updated_clip["overrides"]
+        else:
+            job = runner.repo.get_job(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+            prev_overrides = {}
+            overrides = _merge_and_validate({})
 
-    required_blocks = runner.compute_clip_required_blocks(
-        job_id, clip_id, merged, prev_overrides=saved_overrides
-    )
-    if clip_row is not None:
-        runner.repo.update_job_clip_render_state(
-            job_id,
-            clip_id,
-            render_status=str(clip_row.get("render_status") or "ready"),
-            render_error=clip_row.get("render_error"),
-            overrides=merged.model_dump(),
+        required_blocks = runner.compute_clip_required_blocks_from_artifacts(
+            job_config=job.get("job_config") or {},
+            clip_id=clip_id,
+            new_overrides=ClipOverrides.model_validate(overrides),
+            prev_overrides=ClipOverrides.model_validate(prev_overrides),
+            artifacts=artifacts,
         )
+    except ClipRecordNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "job_id": job_id,
         "clip_id": clip_id,
-        "overrides": merged.model_dump(),
+        "overrides": overrides,
         "required_blocks": required_blocks,
     }
 
@@ -842,44 +858,37 @@ async def rerender_clip(
 ) -> JSONResponse:
     """Persist optional overrides, mark only this clip `rendering`, and enqueue minimal blocks."""
     runner = _get_runner(request)
-    ctx_data = _load_clip_editor_context(runner, job_id, clip_id)
-    job = ctx_data["job"]
-    clip_row = ctx_data["clip_row"]
-    plan_clip = ctx_data["plan_clip"]
-    meta = ctx_data["meta"]
-    saved_overrides: ClipOverrides = ctx_data["saved_overrides"]
+    if runner.repo.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    artifacts = runner.load_clip_rerender_artifacts(job_id, clip_id)
 
-    if job.get("status") != "completed":
-        raise HTTPException(
-            status_code=409,
-            detail="Single-clip re-render requires the parent job to be completed",
-        )
-    if clip_row is None:
-        raise HTTPException(
-            status_code=404, detail=f"Clip '{clip_id}' has no persisted clip record"
-        )
-
-    merged = _merge_clip_overrides(saved_overrides, payload)
-    source_duration_sec = float(meta.duration_sec) if meta else 0.0
-    if plan_clip is not None:
-        try:
+    def _prepare_rerender(
+        locked_job: dict[str, Any], locked_clip: dict[str, Any]
+    ) -> tuple[dict[str, Any], str]:
+        prev = ClipOverrides.model_validate(locked_clip.get("overrides") or {})
+        merged = _merge_clip_overrides(prev, payload)
+        plan_clip = artifacts["plan_clip"]
+        if plan_clip is not None:
             apply_clip_trim_overrides(
-                plan_clip.spans, merged, source_duration_sec=source_duration_sec
+                plan_clip.spans, merged, source_duration_sec=artifacts["source_duration_sec"]
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        required_blocks = runner.compute_clip_required_blocks_from_artifacts(
+            job_config=locked_job["job_config"],
+            clip_id=clip_id,
+            new_overrides=merged,
+            prev_overrides=prev,
+            artifacts=artifacts,
+        )
+        return merged.model_dump(), required_blocks[0]
 
-    required_blocks = runner.compute_clip_required_blocks(
-        job_id, clip_id, merged, prev_overrides=saved_overrides
-    )
-    runner.repo.update_job_clip_render_state(
-        job_id,
-        clip_id,
-        render_status="rendering",
-        render_error=None,
-        overrides=merged.model_dump(),
-    )
-    snapshot = runner.enqueue_clip_rerender(job_id, clip_id, required_blocks[0])
+    try:
+        snapshot = runner.request_clip_rerender(job_id, clip_id, _prepare_rerender)
+    except (JobNotFoundError, ClipRecordNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except JobStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     await runner.drain_queue_once()
     refreshed = runner.repo.get_job(job_id)
     body = runner.enrich_job(refreshed) if refreshed else snapshot
@@ -888,21 +897,22 @@ async def rerender_clip(
 
 @router.delete("/jobs/{job_id}")
 def delete_job(job_id: str, request: Request) -> dict[str, Any]:
-    """Delete a job's storage artifacts and remove its database record."""
-    runner = _get_runner(request)
-    job = runner.repo.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-    if runner._lock.locked() or job.get("status") in ("queued", "running"):
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete an active (queued or running) job; cancel it first.",
-        )
-
+    """Remove an inactive job's database record, then delete its artifacts."""
     try:
-        runner.storage.delete_job_storage(job_id)
+        validate_job_id(job_id)
     except InvalidJobIdError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    runner.repo.delete_job(job_id)
+    runner = _get_runner(request)
+    try:
+        deleted = runner.repo.delete_job_if_inactive(
+            job_id,
+            in_memory_active=runner._lock.locked() or (job_id in runner._live_job_counts),
+        )
+    except JobActiveError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+
+    runner.storage.delete_job_storage(job_id)
     return {"deleted": True, "job_id": job_id}

@@ -1,11 +1,17 @@
 """API, zero-disk R2 artifact serving, `1 User = 1 Active Job`, `job_clips`, SSE, Review Mode, and workbench UI tests."""
 
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.routes import router
 from app.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
@@ -1633,3 +1639,337 @@ def test_probe_endpoint_delegates_to_compute_adapter_and_handles_ssrf_and_errors
     finally:
         app.state.repo.close()
 
+
+@pytest.fixture
+def atomic_api_job(tmp_path):
+    app = _make_app(tmp_path)
+    repo = app.state.repo
+    runner = app.state.runner
+    job_id = "job_api_atomic"
+    try:
+        repo.create_job(
+            job_id=job_id,
+            source_type="uploaded_media",
+            source_uri="input.mp4",
+            title="Atomic API Job",
+            block_defaults=[],
+        )
+        repo.update_job_status(job_id, "completed")
+        repo.save_job_clips(job_id, None, [{
+            "clip_id": "clip_01",
+            "video_key": "clips_out/clip_01.mp4",
+            "subtitle_key": "clips_out/clip_01.ass",
+            "overrides": {"subtitle_preset": "viral_pop", "trim_end_sec": 14.0},
+        }])
+        runner.storage.write_json(job_id, "01_meta.json", {
+            "job_id": job_id,
+            "source_type": "uploaded_media",
+            "source_uri": "input.mp4",
+            "title": "Atomic API Job",
+            "duration_sec": 60.0,
+            "ingest_mode": "audio_first",
+        })
+        runner.storage.write_json(job_id, "03_clips_plan.json", {
+            "provider": "test",
+            "model": "test",
+            "clips": [
+                {
+                    "clip_id": clip_id,
+                    "title": clip_id,
+                    "hook": "A clip",
+                    "virality_score": 80,
+                    "start": 10.0,
+                    "end": 20.0,
+                    "segment_ids": ["S001"],
+                }
+                for clip_id in ("clip_01", "clip_02")
+            ],
+        })
+        yield app, runner, job_id
+    finally:
+        try:
+            repo.delete_job(job_id)
+        finally:
+            repo.close()
+
+
+def test_delete_rejects_invalid_id_before_database_or_storage():
+    app = FastAPI()
+    repo, storage = Mock(), Mock()
+    app.state.runner = SimpleNamespace(repo=repo, storage=storage)
+    app.include_router(router)
+    response = TestClient(app).delete("/api/jobs/job.invalid")
+    assert response.status_code == 400
+    assert "Invalid job_id" in response.json()["detail"]
+    assert repo.mock_calls == storage.mock_calls == []
+
+
+@pytest.mark.parametrize("activity", ["queue", "rendering", "in_memory"])
+def test_delete_rejects_active_work_without_deleting_storage(atomic_api_job, monkeypatch, activity):
+    app, runner, job_id = atomic_api_job
+    if activity == "queue":
+        runner.repo.enqueue_job(job_id, preserve_job_status=True)
+    elif activity == "rendering":
+        runner.repo.update_job_clip_render_state(job_id, "clip_01", render_status="rendering")
+    else:
+        runner._live_job_counts[job_id] = 1
+
+    delete_storage = Mock()
+    monkeypatch.setattr(runner.storage, "delete_job_storage", delete_storage)
+    response = TestClient(app).delete(f"/api/jobs/{job_id}")
+    assert response.status_code == 409
+    assert "cancel it first" in response.json()["detail"]
+    assert runner.repo.get_job(job_id)["status"] == "completed"
+    assert runner.storage.exists(job_id, "01_meta.json")
+    delete_storage.assert_not_called()
+
+
+def test_delete_commits_before_storage_and_racing_enqueue_returns_404(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    passed_enqueue_precheck = threading.Event()
+    allow_enqueue_lock = threading.Event()
+    enqueue_job = runner.repo.enqueue_job
+    delete_job_storage = runner.storage.delete_job_storage
+
+    def pause_enqueue(*args, **kwargs):
+        passed_enqueue_precheck.set()
+        assert allow_enqueue_lock.wait(10)
+        return enqueue_job(*args, **kwargs)
+
+    def check_delete_committed(deleted_id):
+        assert deleted_id == job_id
+        assert runner.repo.get_job(job_id) is None
+        assert runner.repo.get_job_clip(job_id, "clip_01") is None
+        assert runner.storage.exists(job_id, "01_meta.json")
+        return delete_job_storage(deleted_id)
+
+    monkeypatch.setattr(runner.repo, "enqueue_job", pause_enqueue)
+    monkeypatch.setattr(runner.storage, "delete_job_storage", check_delete_committed)
+    url = f"/api/jobs/{job_id}"
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        enqueue = requests.submit(TestClient(app).post, f"{url}/enqueue")
+        try:
+            assert passed_enqueue_precheck.wait(10)
+            delete = TestClient(app).delete(url)
+            assert delete.status_code == 200
+            assert delete.json() == {"deleted": True, "job_id": job_id}
+        finally:
+            allow_enqueue_lock.set()
+        response = enqueue.result(timeout=10)
+    assert response.status_code == 404
+    assert "Job not found" in response.json()["detail"]
+    assert not runner.storage.exists(job_id, "01_meta.json")
+
+
+def test_patch_preserves_disjoint_concurrent_edits(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    loaded_context = threading.Barrier(2, timeout=10)
+    load_artifacts = runner.load_clip_rerender_artifacts
+
+    def load_together(*args):
+        artifacts = load_artifacts(*args)
+        loaded_context.wait()
+        return artifacts
+
+    monkeypatch.setattr(runner, "load_clip_rerender_artifacts", load_together)
+    url = f"/api/jobs/{job_id}/clips/clip_01"
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        subtitle = requests.submit(TestClient(app).patch, url, json={"subtitle_preset": "clean_karaoke"})
+        framing = requests.submit(TestClient(app).patch, url, json={"framing_mode": "fit_blur"})
+        assert subtitle.result(timeout=15).status_code == 200
+        assert framing.result(timeout=15).status_code == 200
+
+    overrides = runner.repo.get_job_clip(job_id, "clip_01")["overrides"]
+    assert overrides["subtitle_preset"] == "clean_karaoke"
+    assert overrides["framing_mode"] == "fit_blur"
+    assert overrides["trim_end_sec"] == 14.0
+
+
+def test_patch_preserves_render_error_updated_after_editor_context(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    context_loaded = threading.Event()
+    allow_patch = threading.Event()
+    load_artifacts = runner.load_clip_rerender_artifacts
+
+    def pause_after_context(*args):
+        artifacts = load_artifacts(*args)
+        context_loaded.set()
+        assert allow_patch.wait(10)
+        return artifacts
+
+    monkeypatch.setattr(runner, "load_clip_rerender_artifacts", pause_after_context)
+    url = f"/api/jobs/{job_id}/clips/clip_01"
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        patch = requests.submit(TestClient(app).patch, url, json={"framing_mode": "fit_blur"})
+        try:
+            assert context_loaded.wait(10)
+            runner.repo.update_job_clip_render_state(
+                job_id, "clip_01", render_status="failed", render_error="worker failed",
+            )
+        finally:
+            allow_patch.set()
+        assert patch.result(timeout=10).status_code == 200
+    clip = runner.repo.get_job_clip(job_id, "clip_01")
+    assert clip["render_status"] == "failed"
+    assert clip["render_error"] == "worker failed"
+    assert clip["overrides"]["framing_mode"] == "fit_blur"
+
+
+@pytest.mark.parametrize("trim_start,detail", [(15.0, "strictly greater"), (13.5, "at least 1.0s")])
+def test_patch_invalid_merged_trim_does_not_change_row(atomic_api_job, trim_start, detail):
+    app, runner, job_id = atomic_api_job
+    original = runner.repo.get_job_clip(job_id, "clip_01")
+    response = TestClient(app).patch(
+        f"/api/jobs/{job_id}/clips/clip_01", json={"trim_start_sec": trim_start},
+    )
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    assert runner.repo.get_job_clip(job_id, "clip_01") == original
+
+
+def test_patch_supports_plan_only_clip(atomic_api_job):
+    app, runner, job_id = atomic_api_job
+    response = TestClient(app).patch(
+        f"/api/jobs/{job_id}/clips/clip_02", json={"trim_start_sec": 11.0},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["job_id"] == job_id
+    assert body["clip_id"] == "clip_02"
+    assert body["overrides"]["trim_start_sec"] == 11.0
+    assert body["required_blocks"] == ["clip_fetcher", "reframer", "renderer"]
+    assert runner.repo.get_job_clip(job_id, "clip_02") is None
+
+
+@pytest.mark.parametrize("clip_id", ["clip_01", "clip_02"])
+def test_patch_returns_404_if_job_deleted_after_loading_context(atomic_api_job, monkeypatch, clip_id):
+    app, runner, job_id = atomic_api_job
+    load_artifacts = runner.load_clip_rerender_artifacts
+
+    def delete_after_loading(*args):
+        artifacts = load_artifacts(*args)
+        assert runner.repo.delete_job_if_inactive(job_id)
+        return artifacts
+
+    monkeypatch.setattr(runner, "load_clip_rerender_artifacts", delete_after_loading)
+    response = TestClient(app).patch(
+        f"/api/jobs/{job_id}/clips/{clip_id}", json={"framing_mode": "fit_blur"},
+    )
+    assert response.status_code == 404
+    assert ("no persisted clip record" if clip_id == "clip_01" else "Job not found") in response.json()["detail"]
+
+
+def test_rerender_rolls_back_when_enqueue_fails(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    repo = runner.repo
+    repo.update_job_clip_render_state(job_id, "clip_01", render_status="failed", render_error="old error")
+    original = repo.get_job_clip(job_id, "clip_01")
+    enqueue = repo._enqueue_in_tx
+
+    def fail_enqueue(conn, **kwargs):
+        enqueue(conn, **kwargs)
+        raise RuntimeError("queue insert failed")
+
+    monkeypatch.setattr(repo, "_enqueue_in_tx", fail_enqueue)
+    with pytest.raises(RuntimeError, match="queue insert failed"):
+        TestClient(app).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
+    assert repo.get_job_clip(job_id, "clip_01") == original
+    assert repo.get_job(job_id)["status"] == "completed"
+    assert repo.count_queue_metrics() == {"queued_jobs": 0, "active_jobs": 0}
+
+
+def test_rerender_rechecks_completed_status_after_locking_job(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    precheck_done = threading.Event()
+    original = runner.repo.get_job_clip(job_id, "clip_01")
+    enqueue = runner.repo.enqueue_clip_rerender_atomic
+
+    def notify_before_lock(*args):
+        precheck_done.set()
+        return enqueue(*args)
+
+    monkeypatch.setattr(runner.repo, "enqueue_clip_rerender_atomic", notify_before_lock)
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        with runner.repo._connect() as conn:
+            conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (job_id,))
+            rerender = requests.submit(TestClient(app).post, f"/api/jobs/{job_id}/clips/clip_01/rerender")
+            assert precheck_done.wait(10)
+        response = rerender.result(timeout=10)
+    assert response.status_code == 409
+    assert "requires the parent job to be completed" in response.json()["detail"]
+    assert runner.repo.get_job_clip(job_id, "clip_01") == original
+    assert runner.repo.count_queue_metrics() == {"queued_jobs": 0, "active_jobs": 0}
+
+
+@pytest.mark.parametrize("missing", ["job", "clip", "job_after_precheck"])
+def test_rerender_returns_404_for_missing_job_or_clip(atomic_api_job, monkeypatch, missing):
+    app, runner, job_id = atomic_api_job
+    clip_id = "clip_02" if missing == "clip" else "clip_01"
+    if missing == "job":
+        job_id = f"{job_id}_missing"
+        load = Mock()
+        monkeypatch.setattr(runner, "load_clip_rerender_artifacts", load)
+    elif missing == "job_after_precheck":
+        load_artifacts = runner.load_clip_rerender_artifacts
+
+        def delete_after_loading(*args):
+            artifacts = load_artifacts(*args)
+            assert runner.repo.delete_job_if_inactive(job_id)
+            return artifacts
+
+        monkeypatch.setattr(runner, "load_clip_rerender_artifacts", delete_after_loading)
+
+    response = TestClient(app).post(f"/api/jobs/{job_id}/clips/{clip_id}/rerender")
+    assert response.status_code == 404
+    assert ("no persisted clip record" if missing == "clip" else "Job not found") in response.json()["detail"]
+    if missing == "job":
+        load.assert_not_called()
+
+
+def test_rerender_loads_artifacts_before_transaction_and_drains_after_commit(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    accessed = set()
+    in_transaction = False
+    exists = runner.storage.exists
+    read_json = runner.storage.read_json
+    enqueue = runner.repo.enqueue_clip_rerender_atomic
+
+    def check_exists(jid, name):
+        assert not in_transaction
+        accessed.add(name)
+        return exists(jid, name)
+
+    def check_read(jid, name):
+        assert not in_transaction
+        return read_json(jid, name)
+
+    def check_enqueue(*args):
+        nonlocal in_transaction
+        assert accessed == {
+            "clips_raw/clip_01.mp4", "01_meta.json", "03_clips_plan.json", "04_clips_raw.json", "04_crop_plan.json",
+        }
+        in_transaction = True
+        try:
+            return enqueue(*args)
+        finally:
+            in_transaction = False
+
+    drained = Mock()
+
+    async def check_drained():
+        assert not in_transaction
+        assert runner.repo.get_job_clip(job_id, "clip_01")["render_status"] == "rendering"
+        assert runner.repo.count_queue_metrics()["queued_jobs"] == 1
+        drained()
+
+    monkeypatch.setattr(runner.storage, "exists", check_exists)
+    monkeypatch.setattr(runner.storage, "read_json", check_read)
+    monkeypatch.setattr(runner.repo, "enqueue_clip_rerender_atomic", check_enqueue)
+    monkeypatch.setattr(runner, "_ensure_dispatcher_awake", Mock())
+    monkeypatch.setattr(runner, "drain_queue_once", check_drained)
+    response = TestClient(app).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
+    assert response.status_code == 202
+    assert response.json()["status"] == "completed"
+    assert response.json()["clips"][0]["render_status"] == "rendering"
+    assert response.json()["clips"][0]["overrides"]["framing_mode"] == "fit_blur"
+    drained.assert_called_once_with()

@@ -17,6 +17,22 @@ from app.config import DEFAULT_POSTGRES_URL
 from app.contracts.schemas import BLOCK_ORDER, BlockRunStatus, JobConfig, SourceType
 
 
+class JobRecordNotFoundError(KeyError):
+    """The job row no longer exists."""
+
+
+class ClipRecordNotFoundError(KeyError):
+    """The clip has no persisted row."""
+
+
+class JobActiveError(RuntimeError):
+    """The job has active work and cannot be deleted."""
+
+
+class JobStateConflictError(RuntimeError):
+    """The job status prevents the requested operation."""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -149,6 +165,7 @@ class _PostgresConnectionPool:
 class JobRepository:
     """Pure PostgreSQL repository for Auto-Clipper jobs, block states, clip summaries, and transactional queue."""
 
+    # Acquire parent job locks before child locks, and clip locks before queue locks.
     backend_name = "postgres"
 
     def __init__(
@@ -568,6 +585,10 @@ class JobRepository:
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
+                "UPDATE jobs SET updated_at = %s WHERE job_id = %s",
+                (now, job_id),
+            )
+            conn.execute(
                 """
                 UPDATE job_blocks
                 SET status = %s,
@@ -590,10 +611,6 @@ class JobRepository:
                     job_id,
                     block_name,
                 ),
-            )
-            conn.execute(
-                "UPDATE jobs SET updated_at = %s WHERE job_id = %s",
-                (now, job_id),
             )
 
     def update_job_status(self, job_id: str, status: str) -> None:
@@ -633,6 +650,7 @@ class JobRepository:
         """Persist fast-history summary rows in `job_clips` for `job_id`."""
         now = _utc_now()
         with self._connect() as conn:
+            conn.execute("SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
             conn.execute("DELETE FROM job_clips WHERE job_id = %s", (job_id,))
             for clip in clips:
                 hashtags = clip.get("hashtags") or []
@@ -697,6 +715,7 @@ class JobRepository:
         created_at = str(clip.get("created_at") or now)
         updated_at = str(clip.get("updated_at") or now)
         with self._connect() as conn:
+            conn.execute("SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
             conn.execute(
                 """
                 INSERT INTO job_clips (
@@ -764,6 +783,11 @@ class JobRepository:
         """Update `render_status`, `render_error`, and optionally `overrides` on a single clip."""
         now = _utc_now()
         with self._connect() as conn:
+            row = conn.execute(
+                "SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
             if overrides is not None:
                 conn.execute(
                     """
@@ -788,6 +812,33 @@ class JobRepository:
                     (render_status, render_error, now, job_id, clip_id),
                 )
         return self.get_job_clip(job_id, clip_id)
+
+    def patch_job_clip_overrides(
+        self,
+        job_id: str,
+        clip_id: str,
+        merge_and_validate: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Merge overrides under the clip lock, leaving render state to the worker."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s FOR UPDATE",
+                (job_id, clip_id),
+            ).fetchone()
+            if row is None:
+                raise ClipRecordNotFoundError(f"Clip '{clip_id}' has no persisted clip record")
+            normalized = self._normalize_clip_row(dict(row))
+            prev_overrides = dict(normalized.get("overrides") or {})
+            merged_overrides = merge_and_validate(normalized)
+            updated = conn.execute(
+                """
+                UPDATE job_clips SET overrides = %s::jsonb, updated_at = %s
+                WHERE job_id = %s AND clip_id = %s RETURNING *
+                """,
+                (json.dumps(merged_overrides), _utc_now(), job_id, clip_id),
+            ).fetchone()
+            assert updated is not None
+            return prev_overrides, self._normalize_clip_row(dict(updated))
 
     def list_job_clips(
         self, *, job_id: str | None = None, user_id: str | None = None
@@ -818,21 +869,59 @@ class JobRepository:
             )
             return (cur.rowcount or 0) > 0
 
+    def delete_job_if_inactive(self, job_id: str, *, in_memory_active: bool = False) -> bool:
+        """Delete only if there is no active work after acquiring the job lock."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if (
+                in_memory_active
+                or row["status"] in ("queued", "running")
+                or conn.execute(
+                    "SELECT 1 FROM job_clips WHERE job_id = %s AND render_status = 'rendering' LIMIT 1",
+                    (job_id,),
+                ).fetchone() is not None
+                or conn.execute(
+                    "SELECT 1 FROM job_queue WHERE job_id = %s AND status IN ('queued', 'claimed') LIMIT 1",
+                    (job_id,),
+                ).fetchone() is not None
+            ):
+                raise JobActiveError(
+                    "Cannot delete an active (queued or running) job; cancel it first."
+                )
+            cur = conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
+            return (cur.rowcount or 0) > 0
+
     def recover_orphaned_jobs(
         self, reason: str = "Interrupted by server restart"
     ) -> int:
         """Reset any orphaned `running` jobs, blocks, and claimed queue items on startup."""
         now = _utc_now()
         with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT job_id FROM jobs
+                WHERE status = 'running'
+                   OR job_id IN (SELECT job_id FROM job_blocks WHERE status = 'running')
+                   OR job_id IN (SELECT job_id FROM job_queue WHERE status = 'claimed')
+                ORDER BY job_id FOR UPDATE
+                """
+            ).fetchall()
+            job_ids = [row["job_id"] for row in rows]
+            if not job_ids:
+                return 0
             conn.execute(
                 """
                 UPDATE job_blocks
                 SET status = 'failed',
                     error_message = COALESCE(error_message, %s),
                     updated_at = %s
-                WHERE status = 'running'
+                WHERE status = 'running' AND job_id = ANY(%s)
                 """,
-                (reason, now),
+                (reason, now, job_ids),
             )
             conn.execute(
                 """
@@ -840,18 +929,18 @@ class JobRepository:
                 SET status = 'failed',
                     error_message = COALESCE(error_message, %s),
                     updated_at = %s
-                WHERE status = 'claimed'
+                WHERE status = 'claimed' AND job_id = ANY(%s)
                 """,
-                (reason, now),
+                (reason, now, job_ids),
             )
             cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'failed',
                     updated_at = %s
-                WHERE status = 'running'
+                WHERE status = 'running' AND job_id = ANY(%s)
                 """,
-                (now,),
+                (now, job_ids),
             )
             return int(cur.rowcount or 0)
 
@@ -890,6 +979,11 @@ class JobRepository:
             }
             for jid in sorted(candidate_ids):
                 if jid in excluded:
+                    continue
+                row = conn.execute(
+                    "SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (jid,)
+                ).fetchone()
+                if row is None:
                     continue
                 conn.execute(
                     """
@@ -932,53 +1026,129 @@ class JobRepository:
         preserve_job_status: bool = False,
     ) -> dict[str, Any]:
         """Enqueue a job action into `job_queue`, marking `jobs.status='queued'` unless preserved."""
-        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT job_id, status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobRecordNotFoundError(f"Job not found: {job_id}")
+            return self._enqueue_in_tx(
+                conn,
+                job_id=job_id,
+                action=action,
+                preserve_job_status=preserve_job_status,
+                now=_utc_now(),
+            )
+
+    def _enqueue_in_tx(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        job_id: str,
+        action: str,
+        preserve_job_status: bool,
+        now: str,
+    ) -> dict[str, Any]:
+        """Enqueue using the caller's transaction and its lock on the parent job."""
         queue_id = f"q_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         is_clip_rerender = action.startswith("rerender_clip:")
         should_preserve = preserve_job_status or is_clip_rerender
-        with self._connect() as conn:
-            if is_clip_rerender:
-                existing = conn.execute(
-                    """
-                    SELECT * FROM job_queue
-                    WHERE job_id = %s AND action = %s AND status IN ('queued', 'claimed')
-                    ORDER BY created_at DESC LIMIT 1
-                    """,
-                    (job_id, action),
-                ).fetchone()
-            else:
-                existing = conn.execute(
-                    """
-                    SELECT * FROM job_queue
-                    WHERE job_id = %s AND status IN ('queued', 'claimed')
-                    ORDER BY created_at DESC LIMIT 1
-                    """,
-                    (job_id,),
-                ).fetchone()
-            if existing is not None:
-                return dict(existing)
-
-            conn.execute(
+        if is_clip_rerender:
+            existing = conn.execute(
                 """
-                INSERT INTO job_queue (
-                    queue_id, job_id, action, status, worker_id,
-                    error_message, heartbeat_at, created_at, updated_at
-                )
-                VALUES (%s, %s, %s, 'queued', NULL, NULL, %s, %s, %s)
+                SELECT * FROM job_queue
+                WHERE job_id = %s AND action = %s AND status IN ('queued', 'claimed')
+                ORDER BY created_at DESC LIMIT 1
                 """,
-                (queue_id, job_id, action, now, now, now),
-            )
-            if not should_preserve:
-                conn.execute(
-                    "UPDATE jobs SET status = 'queued', updated_at = %s WHERE job_id = %s AND status != 'running'",
-                    (now, job_id),
-                )
-            row = conn.execute(
-                "SELECT * FROM job_queue WHERE queue_id = %s",
-                (queue_id,),
+                (job_id, action),
             ).fetchone()
-            assert row is not None
-            return dict(row)
+        else:
+            existing = conn.execute(
+                """
+                SELECT * FROM job_queue
+                WHERE job_id = %s AND status IN ('queued', 'claimed')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+        if existing is not None:
+            return dict(existing)
+
+        conn.execute(
+            """
+            INSERT INTO job_queue (
+                queue_id, job_id, action, status, worker_id,
+                error_message, heartbeat_at, created_at, updated_at
+            )
+            VALUES (%s, %s, %s, 'queued', NULL, NULL, %s, %s, %s)
+            """,
+            (queue_id, job_id, action, now, now, now),
+        )
+        if not should_preserve:
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', updated_at = %s WHERE job_id = %s AND status != 'running'",
+                (now, job_id),
+            )
+        row = conn.execute(
+            "SELECT * FROM job_queue WHERE queue_id = %s",
+            (queue_id,),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def enqueue_clip_rerender_atomic(
+        self,
+        job_id: str,
+        clip_id: str,
+        prepare_rerender: Callable[[dict[str, Any], dict[str, Any]], tuple[dict[str, Any], str]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Commit the clip's rendering state and its queue item together."""
+        with self._connect() as conn:
+            job_row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if job_row is None:
+                raise JobRecordNotFoundError(f"Job not found: {job_id}")
+            if job_row.get("status") != "completed":
+                raise JobStateConflictError("Single-clip re-render requires the parent job to be completed")
+
+            clip_row = conn.execute(
+                "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s FOR UPDATE",
+                (job_id, clip_id),
+            ).fetchone()
+            if clip_row is None:
+                raise ClipRecordNotFoundError(f"Clip '{clip_id}' has no persisted clip record")
+
+            job_dict = dict(job_row)
+            job_dict["job_config"] = _parse_job_config(
+                job_dict.get("job_config"),
+                min_sec=float(job_dict.get("min_clip_sec") or 30.0),
+                max_sec=float(job_dict.get("max_clip_sec") or 75.0),
+            )
+            job_dict["telemetry"] = _parse_json_obj(job_dict.get("telemetry"), {})
+            normalized_clip = self._normalize_clip_row(dict(clip_row))
+            merged_overrides, start_block = prepare_rerender(job_dict, normalized_clip)
+            if start_block not in ("clip_fetcher", "reframer", "renderer"):
+                raise ValueError(f"Unsupported clip rerender start block: {start_block}")
+
+            now = _utc_now()
+            updated_clip = conn.execute(
+                """
+                UPDATE job_clips
+                SET render_status = 'rendering', render_error = NULL, overrides = %s::jsonb, updated_at = %s
+                WHERE job_id = %s AND clip_id = %s RETURNING *
+                """,
+                (json.dumps(merged_overrides), now, job_id, clip_id),
+            ).fetchone()
+            assert updated_clip is not None
+            q_item = self._enqueue_in_tx(
+                conn,
+                job_id=job_id,
+                action=f"rerender_clip:{clip_id}:{start_block}",
+                preserve_job_status=True,
+                now=now,
+            )
+            return self._normalize_clip_row(dict(updated_clip)), q_item
 
     def claim_next_queue_item(
         self, worker_id: str = "worker-main"
@@ -1030,7 +1200,7 @@ class JobRepository:
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM jobs WHERE job_id = %s", (job_id,)
+                "SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
             ).fetchone()
             if row is None:
                 return None

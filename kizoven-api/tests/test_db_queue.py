@@ -1,10 +1,22 @@
 """Unit tests for pure PostgreSQL JobRepository: pooling, indexes, `job_clips`, `user_id` isolation, and queue."""
 
+import threading
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from time import monotonic
+from uuid import uuid4
+
 import pytest
 
 from app.blocks.stubs import create_default_registry
 from app.contracts.schemas import JobConfig
-from app.storage.db import JobRepository
+from app.storage.db import (
+    ClipRecordNotFoundError,
+    JobActiveError,
+    JobRecordNotFoundError,
+    JobRepository,
+    JobStateConflictError,
+)
 
 TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper_test"
 
@@ -259,3 +271,309 @@ def test_reconcile_stale_jobs_marks_aged_orphans_failed_and_skips_live_jobs() ->
         assert metrics["active_jobs"] == 2
     finally:
         repo.close()
+
+
+@pytest.fixture
+def atomic_job():
+    repo = JobRepository(database_url=TEST_POSTGRES_URL, pool_max=4)
+    job_id = f"job_{uuid4().hex}"
+    try:
+        repo.create_job(
+            job_id=job_id,
+            source_type="youtube_url",
+            source_uri="https://youtu.be/atomic",
+            title="Atomic Job",
+            block_defaults=[],
+            job_config=JobConfig(framing_mode="fit_blur"),
+        )
+        repo.update_job_status(job_id, "completed")
+        repo.save_job_clips(job_id, None, [{
+            "clip_id": "clip_01",
+            "video_key": "clip_01.mp4",
+            "subtitle_key": "clip_01.ass",
+            "overrides": {"subtitle_preset": "viral_pop"},
+            "render_status": "failed",
+            "render_error": "previous failure",
+        }])
+        yield repo, job_id
+    finally:
+        try:
+            repo.delete_job(job_id)
+        finally:
+            repo.close()
+
+
+@contextmanager
+def _in_thread(call):
+    result = Future()
+    started = threading.Event()
+
+    def run():
+        started.set()
+        try:
+            result.set_result(call())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(10)
+        yield result
+    finally:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+
+def _wait_for_postgres_blocker(repo, blocker_pid):
+    deadline = monotonic() + 5
+    poll = threading.Event()
+    with repo._connect() as conn:
+        while monotonic() < deadline:
+            blocked = conn.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))
+                ) AS blocked
+                """,
+                (blocker_pid,),
+            ).fetchone()
+            if blocked["blocked"]:
+                return
+            poll.wait(0.01)
+    pytest.fail(f"No transaction waited on PostgreSQL backend {blocker_pid}")
+
+
+def _queue_items(repo, job_id):
+    with repo._connect() as conn:
+        return conn.execute("SELECT * FROM job_queue WHERE job_id = %s", (job_id,)).fetchall()
+
+
+def test_delete_waits_for_enqueue_to_commit(atomic_job):
+    repo, job_id = atomic_job
+    with ExitStack() as threads:
+        with repo._connect() as conn:
+            conn.execute("SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+            deletion = threads.enter_context(_in_thread(lambda: repo.delete_job_if_inactive(job_id)))
+            _wait_for_postgres_blocker(repo, conn.info.backend_pid)
+            assert not deletion.done()
+            repo._enqueue_in_tx(
+                conn, job_id=job_id, action="run_all", preserve_job_status=False,
+                now="2026-01-01T00:00:00+00:00",
+            )
+        with pytest.raises(JobActiveError, match="cancel it first"):
+            deletion.result(timeout=10)
+    assert repo.get_job(job_id)["status"] == "queued"
+    assert _queue_items(repo, job_id)[0]["status"] == "queued"
+
+
+def test_enqueue_reports_missing_job_after_committed_delete(atomic_job):
+    repo, job_id = atomic_job
+    delete_committed = threading.Event()
+
+    def enqueue_after_delete():
+        assert delete_committed.wait(10)
+        return repo.enqueue_job(job_id)
+
+    with _in_thread(enqueue_after_delete) as enqueue:
+        try:
+            assert repo.delete_job_if_inactive(job_id) is True
+        finally:
+            delete_committed.set()
+        with pytest.raises(JobRecordNotFoundError, match=job_id):
+            enqueue.result(timeout=10)
+    assert _queue_items(repo, job_id) == []
+    assert repo.delete_job_if_inactive(job_id, in_memory_active=True) is False
+
+
+@pytest.mark.parametrize("activity", ["queued", "claimed", "rendering", "in_memory", "running_job"])
+def test_delete_rejects_activity(atomic_job, activity):
+    repo, job_id = atomic_job
+    if activity in ("queued", "claimed"):
+        item = repo.enqueue_job(job_id, preserve_job_status=True)
+        if activity == "claimed":
+            repo.complete_queue_item(item["queue_id"], status="claimed")
+        assert repo.get_job(job_id)["status"] == "completed"
+    elif activity == "rendering":
+        repo.update_job_clip_render_state(job_id, "clip_01", render_status="rendering")
+    elif activity == "running_job":
+        repo.update_job_status(job_id, "running")
+
+    with pytest.raises(JobActiveError, match="cancel it first"):
+        repo.delete_job_if_inactive(job_id, in_memory_active=activity == "in_memory")
+    assert repo.get_job(job_id) is not None
+
+
+def test_patch_serializes_disjoint_edits(atomic_job, monkeypatch):
+    repo, job_id = atomic_job
+    first_locked = threading.Event()
+    allow_first_commit = threading.Event()
+    first_pid = None
+    connect = repo._connect
+
+    @contextmanager
+    def record_connection():
+        nonlocal first_pid
+        with connect() as conn:
+            if threading.current_thread().name == "first-clip-patch":
+                first_pid = conn.info.backend_pid
+            yield conn
+
+    def patch_subtitles():
+        threading.current_thread().name = "first-clip-patch"
+
+        def merge(clip):
+            first_locked.set()
+            assert allow_first_commit.wait(10)
+            return {**clip["overrides"], "subtitle_preset": "clean_karaoke"}
+
+        return repo.patch_job_clip_overrides(job_id, "clip_01", merge)
+
+    def patch_framing():
+        return repo.patch_job_clip_overrides(
+            job_id, "clip_01", lambda clip: {**clip["overrides"], "framing_mode": "fit_blur"},
+        )
+
+    monkeypatch.setattr(repo, "_connect", record_connection)
+    with ExitStack() as threads:
+        first = threads.enter_context(_in_thread(patch_subtitles))
+        try:
+            assert first_locked.wait(10)
+            second = threads.enter_context(_in_thread(patch_framing))
+            _wait_for_postgres_blocker(repo, first_pid)
+        finally:
+            allow_first_commit.set()
+        first_prev, _ = first.result(timeout=10)
+        second_prev, second_clip = second.result(timeout=10)
+
+    assert first_prev == {"subtitle_preset": "viral_pop"}
+    assert second_prev == {"subtitle_preset": "clean_karaoke"}
+    assert second_clip["overrides"] == {"subtitle_preset": "clean_karaoke", "framing_mode": "fit_blur"}
+    assert repo.get_job_clip(job_id, "clip_01") == second_clip
+
+
+def test_patch_preserves_render_transition_that_precedes_clip_lock(atomic_job):
+    repo, job_id = atomic_job
+    with ExitStack() as threads:
+        with repo._connect() as conn:
+            conn.execute(
+                """
+                UPDATE job_clips SET render_status = 'ready', render_error = NULL
+                WHERE job_id = %s AND clip_id = 'clip_01'
+                """,
+                (job_id,),
+            )
+            patch = threads.enter_context(_in_thread(lambda: repo.patch_job_clip_overrides(
+                job_id, "clip_01", lambda clip: {**clip["overrides"], "framing_mode": "fit_blur"},
+            )))
+            _wait_for_postgres_blocker(repo, conn.info.backend_pid)
+        _, updated = patch.result(timeout=10)
+    assert updated["render_status"] == "ready"
+    assert updated["render_error"] is None
+    assert updated["overrides"]["framing_mode"] == "fit_blur"
+    assert repo.get_job_clip(job_id, "clip_01") == updated
+
+
+def test_patch_rolls_back_after_invalid_overrides(atomic_job):
+    repo, job_id = atomic_job
+    original = repo.get_job_clip(job_id, "clip_01")
+
+    def reject(clip):
+        clip["overrides"]["trim_start_sec"] = 10
+        raise ValueError("invalid trim")
+
+    with pytest.raises(ValueError, match="invalid trim"):
+        repo.patch_job_clip_overrides(job_id, "clip_01", reject)
+    assert repo.get_job_clip(job_id, "clip_01") == original
+
+
+@pytest.mark.parametrize("fail_after_insert", [False, True])
+def test_rerender_publishes_or_rolls_back_clip_and_queue_together(atomic_job, monkeypatch, fail_after_insert):
+    repo, job_id = atomic_job
+    original = repo.get_job_clip(job_id, "clip_01")
+    enqueue_in_tx = repo._enqueue_in_tx
+    inserted = threading.Event()
+    release = threading.Event()
+
+    def pause_after_insert(conn, **kwargs):
+        item = enqueue_in_tx(conn, **kwargs)
+        assert conn.execute(
+            "SELECT render_status FROM job_clips WHERE job_id = %s AND clip_id = 'clip_01'",
+            (job_id,),
+        ).fetchone()["render_status"] == "rendering"
+        inserted.set()
+        assert release.wait(10)
+        if fail_after_insert:
+            raise RuntimeError("queue write failed")
+        return item
+
+    def prepare(job, clip):
+        assert job["status"] == "completed"
+        assert job["job_config"]["framing_mode"] == "fit_blur"
+        assert clip == original
+        return {**clip["overrides"], "subtitle_preset": "boxed_highlight"}, "renderer"
+
+    monkeypatch.setattr(repo, "_enqueue_in_tx", pause_after_insert)
+    with _in_thread(lambda: repo.enqueue_clip_rerender_atomic(job_id, "clip_01", prepare)) as rerender:
+        try:
+            assert inserted.wait(10)
+            assert repo.get_job_clip(job_id, "clip_01") == original
+            assert _queue_items(repo, job_id) == []
+        finally:
+            release.set()
+        if fail_after_insert:
+            with pytest.raises(RuntimeError, match="queue write failed"):
+                rerender.result(timeout=10)
+            assert repo.get_job_clip(job_id, "clip_01") == original
+            assert _queue_items(repo, job_id) == []
+        else:
+            clip, item = rerender.result(timeout=10)
+            assert clip["render_status"] == "rendering"
+            assert clip["render_error"] is None
+            assert clip["overrides"] == {"subtitle_preset": "boxed_highlight"}
+            assert item["action"] == "rerender_clip:clip_01:renderer"
+            assert item["status"] == "queued"
+            assert repo.get_job_clip(job_id, "clip_01") == clip
+            assert _queue_items(repo, job_id) == [item]
+    assert repo.get_job(job_id)["status"] == "completed"
+
+
+def test_rerender_deduplicates_only_the_same_active_clip_action(atomic_job):
+    repo, job_id = atomic_job
+
+    def renderer(job, clip):
+        return clip["overrides"], "renderer"
+
+    _, first = repo.enqueue_clip_rerender_atomic(job_id, "clip_01", renderer)
+    _, same = repo.enqueue_clip_rerender_atomic(job_id, "clip_01", renderer)
+    _, other = repo.enqueue_clip_rerender_atomic(
+        job_id, "clip_01", lambda job, clip: (clip["overrides"], "reframer"),
+    )
+    assert same == first
+    assert other["queue_id"] != first["queue_id"]
+    assert len(_queue_items(repo, job_id)) == 2
+
+
+@pytest.mark.parametrize("failure", ["invalid_start", "job_state", "missing_clip", "missing_job"])
+def test_rerender_rejects_invalid_requests_without_mutation(atomic_job, failure):
+    repo, job_id = atomic_job
+    original = repo.get_job_clip(job_id, "clip_01")
+    if failure == "job_state":
+        repo.update_job_status(job_id, "running")
+    target_job = f"{job_id}_missing" if failure == "missing_job" else job_id
+    target_clip = "clip_missing" if failure == "missing_clip" else "clip_01"
+    error = {
+        "invalid_start": ValueError,
+        "job_state": JobStateConflictError,
+        "missing_clip": ClipRecordNotFoundError,
+        "missing_job": JobRecordNotFoundError,
+    }[failure]
+
+    def prepare(job, clip):
+        assert failure == "invalid_start"
+        return {"subtitle_preset": "boxed_highlight"}, "curator"
+
+    with pytest.raises(error):
+        repo.enqueue_clip_rerender_atomic(target_job, target_clip, prepare)
+    assert repo.get_job_clip(job_id, "clip_01") == original
+    assert _queue_items(repo, job_id) == []
