@@ -21,6 +21,10 @@ import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { ClipQuickEditDrawer } from "@/components/clipper/ClipQuickEditDrawer";
 import { ProjectProcessingStage } from "@/components/clipper/ProjectProcessingStage";
+import {
+  startJobLiveSync,
+  type JobLiveSyncHandle,
+} from "@/components/clipper/clipper-helpers";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
@@ -76,11 +80,28 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
   const [editingClipId, setEditingClipId] = React.useState<string | null>(null);
   const [deleting, setDeleting] = React.useState(false);
 
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
+  const liveSyncRef = React.useRef<JobLiveSyncHandle | null>(null);
+
+  const handleCloseQuickEdit = React.useCallback(() => {
+    setEditingClipId(null);
+  }, []);
+
+  const handleJobUpdated = React.useCallback((snap: JobSnapshot) => {
+    liveSyncRef.current?.invalidateInFlight();
+    setJob(snap);
+  }, []);
+
   React.useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
 
     clipperApi
-      .getJob(projectId)
+      .getJob(projectId, { signal: controller.signal })
       .then((snap) => {
         if (cancelled) return;
         setJob(snap);
@@ -88,14 +109,16 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
         setLoadError(null);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         if (err instanceof ClipperApiError && err.status === 404) {
           setNotFound(true);
           setLoadError(null);
         } else {
           setNotFound(false);
           setLoadError(
-            err instanceof ClipperApiError ? err.detail : t("loadErrorTitle")
+            err instanceof ClipperApiError
+              ? err.detail
+              : tRef.current("loadErrorTitle")
           );
         }
       })
@@ -105,8 +128,9 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [projectId, reloadTick, t]);
+  }, [projectId, reloadTick]);
 
   const hasUpdatingClip = React.useMemo(
     () =>
@@ -119,28 +143,19 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
 
   React.useEffect(() => {
     if (!shouldListen) return;
-    let pollTimer: number | null = null;
-
-    const unsubscribe = clipperApi.subscribeJobEvents(
-      projectId,
-      (snap) => setJob(snap),
-      () => {
-        if (pollTimer !== null) return;
-        pollTimer = window.setInterval(() => {
-          clipperApi
-            .getJob(projectId)
-            .then((snap) => setJob(snap))
-            .catch(() => {
-              // ignore transient poll failure
-            });
-        }, 5000);
-      }
-    );
+    const sync = startJobLiveSync({
+      jobId: projectId,
+      subscribeJobEvents: clipperApi.subscribeJobEvents,
+      getJob: clipperApi.getJob,
+      onSnapshot: (snap) => setJob(snap),
+      pollIntervalMs: 5000,
+    });
+    liveSyncRef.current = sync;
 
     return () => {
-      unsubscribe();
-      if (pollTimer !== null) {
-        window.clearInterval(pollTimer);
+      sync.dispose();
+      if (liveSyncRef.current === sync) {
+        liveSyncRef.current = null;
       }
     };
   }, [projectId, shouldListen]);
@@ -149,7 +164,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
     setStartingDraft(true);
     try {
       const updated = await clipperApi.enqueueJob(projectId, "run_all");
-      setJob(updated);
+      handleJobUpdated(updated);
     } catch (err) {
       toast.error(
         err instanceof ClipperApiError ? err.detail : t("failedTitle")
@@ -421,10 +436,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
 
       {/* Phase A: Processing or Awaiting Selection */}
       {PROCESSING_STATUSES.has(job.status) ? (
-        <ProjectProcessingStage
-          job={job}
-          onJobUpdated={(snap) => setJob(snap)}
-        />
+        <ProjectProcessingStage job={job} onJobUpdated={handleJobUpdated} />
       ) : (
         /* Phase B: Completed Clips Gallery */
         <div className="space-y-8">
@@ -615,8 +627,8 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
       <ClipQuickEditDrawer
         jobId={job.job_id}
         clipId={editingClipId}
-        onClose={() => setEditingClipId(null)}
-        onUpdated={(snap) => setJob(snap)}
+        onClose={handleCloseQuickEdit}
+        onUpdated={handleJobUpdated}
       />
     </div>
   );

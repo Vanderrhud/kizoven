@@ -1,13 +1,21 @@
 "use client";
 
 import * as React from "react";
-import { Check, Loader2, Sparkles, X } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
+import { toast } from "sonner";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { Button } from "@/components/ui/button";
 import { TextShimmer } from "@/components/ui/text-shimmer";
-import { clipperApi } from "@/lib/clipper-api";
+import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
 import { cn } from "@/lib/utils";
 import type {
   ClipsPlanArtifact,
@@ -40,27 +48,67 @@ export function ProjectProcessingStage({
   );
   const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
   const [confirming, setConfirming] = React.useState(false);
+  const [planLoading, setPlanLoading] = React.useState(false);
+  const [planError, setPlanError] = React.useState<string | null>(null);
+  const [planReloadTick, setPlanReloadTick] = React.useState(0);
 
   const isReviewPause = job.status === "awaiting_selection";
+
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   React.useEffect(() => {
     if (!isReviewPause) return;
     let cancelled = false;
+    const controller = new AbortController();
+
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        setPlanLoading(true);
+        setPlanError(null);
+      }
+    });
+
     clipperApi
-      .getArtifactJson<ClipsPlanArtifact>(job.job_id, "03_clips_plan.json")
+      .getArtifactJson<ClipsPlanArtifact>(job.job_id, "03_clips_plan.json", {
+        signal: controller.signal,
+      })
       .then((plan) => {
         if (cancelled) return;
-        const list = plan.clips ?? [];
+        const list = Array.isArray(plan?.clips) ? plan.clips : [];
         setCandidates(list);
         setSelectedIds(list.map((c) => c.clip_id));
+        setPlanError(null);
       })
-      .catch(() => {
-        // fallback empty if plan artifact not ready
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        setCandidates([]);
+        setSelectedIds([]);
+        setPlanError(
+          err instanceof ClipperApiError
+            ? err.detail
+            : tRef.current("planLoadError")
+        );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPlanLoading(false);
+        }
       });
+
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [isReviewPause, job.job_id]);
+  }, [isReviewPause, job.job_id, planReloadTick]);
+
+  function handleRetryPlanLoad() {
+    setPlanError(null);
+    setPlanLoading(true);
+    setPlanReloadTick((n) => n + 1);
+  }
 
   const completedCount = job.blocks.filter(
     (b) => b.status === "completed"
@@ -80,6 +128,10 @@ export function ProjectProcessingStage({
     try {
       const updated = await clipperApi.cancelJob(job.job_id);
       onJobUpdated(updated);
+    } catch (err) {
+      toast.error(
+        err instanceof ClipperApiError ? err.detail : t("failedTitle")
+      );
     } finally {
       setCancelling(false);
     }
@@ -91,6 +143,10 @@ export function ProjectProcessingStage({
     try {
       const updated = await clipperApi.selectClips(job.job_id, selectedIds);
       onJobUpdated(updated);
+    } catch (err) {
+      toast.error(
+        err instanceof ClipperApiError ? err.detail : t("failedTitle")
+      );
     } finally {
       setConfirming(false);
     }
@@ -112,59 +168,100 @@ export function ProjectProcessingStage({
           </p>
         </div>
 
-        <div className="space-y-3">
-          {candidates.map((cand) => {
-            const checked = selectedIds.includes(cand.clip_id);
-            return (
-              <button
-                key={cand.clip_id}
-                type="button"
-                onClick={() => {
-                  setSelectedIds((prev) =>
-                    prev.includes(cand.clip_id)
-                      ? prev.filter((id) => id !== cand.clip_id)
-                      : [...prev, cand.clip_id]
-                  );
-                }}
-                className={cn(
-                  "flex w-full items-start justify-between gap-4 rounded-xl border p-4 text-left transition-all",
-                  checked
-                    ? "border-primary bg-accent/60 shadow-[0_0_18px_-6px_rgba(59,130,246,0.45)]"
-                    : "border-primary/20 bg-background/60 hover:border-primary/45"
-                )}
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-semibold text-foreground">
-                      {cand.title}
-                    </span>
-                    <span className="font-tabular text-xs font-semibold text-primary">
-                      {cand.virality_score}
-                    </span>
-                  </div>
-                  <p className="text-sm text-muted-foreground">{cand.hook}</p>
-                </div>
-
-                <span
+        {planLoading ? (
+          <div className="flex items-center justify-center gap-2.5 py-10 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-primary" />
+            <span>{t("loadingMoments")}</span>
+          </div>
+        ) : planError ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3.5 text-sm text-destructive"
+          >
+            <span className="flex items-center gap-2">
+              <AlertCircle className="size-4 shrink-0" />
+              <span>{planError}</span>
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleRetryPlanLoad}
+              className="h-9 rounded-full border-destructive/30 bg-background/80 px-4 text-xs font-semibold text-foreground hover:border-destructive/60"
+            >
+              <RefreshCw className="size-3.5" />
+              <span>{t("retryLoad")}</span>
+            </Button>
+          </div>
+        ) : candidates.length === 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border/80 bg-background/60 px-4 py-3.5 text-sm text-muted-foreground">
+            <span>{t("planEmptyError")}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleRetryPlanLoad}
+              className="h-9 rounded-full border-border/80 px-4 text-xs font-semibold text-foreground"
+            >
+              <RefreshCw className="size-3.5" />
+              <span>{t("retryLoad")}</span>
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {candidates.map((cand) => {
+              const checked = selectedIds.includes(cand.clip_id);
+              return (
+                <button
+                  key={cand.clip_id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedIds((prev) =>
+                      prev.includes(cand.clip_id)
+                        ? prev.filter((id) => id !== cand.clip_id)
+                        : [...prev, cand.clip_id]
+                    );
+                  }}
                   className={cn(
-                    "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border",
+                    "flex w-full items-start justify-between gap-4 rounded-xl border p-4 text-left transition-all",
                     checked
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : "border-primary/30 bg-background"
+                      ? "border-primary bg-accent/60 shadow-[0_0_18px_-6px_rgba(59,130,246,0.45)]"
+                      : "border-primary/20 bg-background/60 hover:border-primary/45"
                   )}
                 >
-                  {checked && <Check className="size-3.5" />}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-semibold text-foreground">
+                        {cand.title}
+                      </span>
+                      <span className="font-tabular text-xs font-semibold text-primary">
+                        {cand.virality_score}
+                      </span>
+                    </div>
+                    <p className="text-sm text-muted-foreground">{cand.hook}</p>
+                  </div>
+
+                  <span
+                    className={cn(
+                      "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border",
+                      checked
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-primary/30 bg-background"
+                    )}
+                  >
+                    {checked && <Check className="size-3.5" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-3">
           <Button
             type="button"
             size="lg"
-            disabled={confirming || selectedIds.length === 0}
+            disabled={planLoading || confirming || selectedIds.length === 0}
             onClick={() => void handleConfirmSelection()}
             className="cta-pill h-11 px-7 font-semibold hover:bg-[var(--primary-hover)]"
           >
