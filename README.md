@@ -49,6 +49,7 @@ Use the `.env.example` file provided in each component.
 | --- | --- |
 | Database | `DATABASE_URL` |
 | API configuration | `APP_HOST`, `APP_PORT`, `CORS_ALLOW_ORIGINS` |
+| Authentication & Google OAuth | `AUTH_SESSION_TTL_DAYS`, `AUTH_COOKIE_NAME`, `AUTH_HINT_COOKIE_NAME`, `AUTH_COOKIE_DOMAIN`, `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, `AUTH_APP_BASE_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI` |
 | Backend selection | `COMPUTE_BACKEND`, `STORAGE_BACKEND` |
 | Transcription | `DEEPGRAM_API_KEY` |
 | Clip curation | `GEMINI_API_KEY` |
@@ -58,6 +59,8 @@ Use the `.env.example` file provided in each component.
 For local development without remote compute or object storage, select `local` for both `COMPUTE_BACKEND` and `STORAGE_BACKEND`. Deepgram and Gemini credentials are still required for the normal video processing pipeline.
 
 E2B and R2 configuration is required only when their respective adapters are selected.
+
+Google OAuth login is enabled automatically when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. For cookie-authenticated local development across ports, keep the frontend and API on the same hostname (such as `localhost` or `10.7.0.1`) and list exact frontend origins in `CORS_ALLOW_ORIGINS` rather than `*`.
 
 **App — `kizoven-app/.env.local`**
 

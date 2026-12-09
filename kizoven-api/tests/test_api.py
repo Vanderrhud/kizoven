@@ -14,6 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes import router
+from app.auth.dependencies import get_current_user
+from app.auth.passwords import hash_password
+from app.auth.store import AuthenticatedUser
 from app.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
@@ -97,7 +100,34 @@ def _make_app(tmp_path: Path):
     )
     app = create_app(settings)
     app.state.repo.clear_all()
+    app.state.auth_repo.clear_all()
     return app
+
+
+def _issue_auth_cookies(
+    app: FastAPI,
+    *,
+    email: str = "owner@example.com",
+    name: str = "Test Owner",
+) -> tuple[dict[str, str], AuthenticatedUser]:
+    user = app.state.auth_repo.create_email_user(
+        email=email,
+        name=name,
+        password_hash=hash_password("strongpass123"),
+    )
+    raw_token, _session = app.state.auth_repo.create_session(user.user_id)
+    cookie_name = app.state.settings.auth_cookie_name
+    return {cookie_name: raw_token}, user
+
+
+def _make_authed_client(
+    app: FastAPI,
+    *,
+    email: str = "owner@example.com",
+    name: str = "Test Owner",
+) -> tuple[TestClient, AuthenticatedUser]:
+    cookies, user = _issue_auth_cookies(app, email=email, name=name)
+    return TestClient(app, cookies=cookies), user
 
 
 def test_db_repository_crud() -> None:
@@ -138,7 +168,7 @@ def test_db_repository_crud() -> None:
 def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, authed_user = _make_authed_client(app)
 
         health = client.get("/api/health")
         assert health.status_code == 200
@@ -183,7 +213,7 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
         job_id = job["job_id"]
         assert job["status"] == "created"
         assert job["expires_at"] is not None
-        assert job["user_id"] == "user_01"
+        assert job["user_id"] == authed_user.user_id
 
         up_res = client.post(
             f"/api/jobs/{job_id}/upload-url", json={"filename": "upload.mp4"}
@@ -233,8 +263,8 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
         assert final_job["telemetry"]["stt_provider"] == "stub_deepgram"
         assert final_job["telemetry"]["llm_provider"] == "stub_llm"
 
-        # Fast-history endpoint /api/clips?user_id=...
-        clips_resp = client.get("/api/clips?user_id=user_01")
+        # Fast-history endpoint /api/clips scoped to authenticated user
+        clips_resp = client.get("/api/clips")
         assert clips_resp.status_code == 200
         assert len(clips_resp.json()["clips"]) == 1
 
@@ -253,7 +283,7 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
 def test_uploaded_media_api_confines_uploads(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         for uri in ("/etc/passwd", "../other/a.mp4", "~/a.mp4", "http://127.0.0.1/a.mp4"):
             response = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": uri})
             assert response.status_code == 400, uri
@@ -313,6 +343,7 @@ def test_r2_zero_disk_mode_ram_json_and_307_redirect(tmp_path: Path) -> None:
     app = create_app(settings)
     try:
         app.state.repo.clear_all()
+        app.state.auth_repo.clear_all()
         r2 = R2StorageAdapter(
             account_id="acc",
             access_key_id="key",
@@ -323,7 +354,7 @@ def test_r2_zero_disk_mode_ram_json_and_307_redirect(tmp_path: Path) -> None:
         app.state.storage = r2
         app.state.runner.storage = r2
 
-        client = TestClient(app)
+        client, _ = _make_authed_client(app, email="r2@example.com")
         assert client.get("/api/health").status_code == 200
 
         res = client.post(
@@ -366,60 +397,67 @@ def test_r2_zero_disk_mode_ram_json_and_307_redirect(tmp_path: Path) -> None:
 def test_user_id_isolation_active_limit_and_duplicate_guard(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        alice_client, alice = _make_authed_client(
+            app, email="alice@example.com", name="Alice"
+        )
+        bob_client, bob = _make_authed_client(
+            app, email="bob@example.com", name="Bob"
+        )
 
-        r1 = client.post(
+        r1 = alice_client.post(
             "/api/jobs",
             json={
                 "source_type": "youtube_url",
                 "source_uri": "https://youtu.be/one",
-                "user_id": "alice",
+                "user_id": "spoofed-alice",
             },
         )
         assert r1.status_code == 201
+        assert r1.json()["user_id"] == alice.user_id
         job1 = r1.json()["job_id"]
 
-        # Duplicate submit for same (user_id, source_uri) within short window -> 409
-        dup = client.post(
+        # Duplicate submit for same user & source_uri within window -> 200 deduplicated
+        dup = alice_client.post(
             "/api/jobs",
             json={
                 "source_type": "youtube_url",
                 "source_uri": "https://youtu.be/one",
-                "user_id": "alice",
             },
         )
-        assert dup.status_code == 409
+        assert dup.status_code == 200
+        assert dup.json()["job_id"] == job1
+        assert dup.json()["deduplicated"] is True
 
-        # Different user -> allowed
-        r_bob = client.post(
+        # Different authenticated user -> allowed as separate job
+        r_bob = bob_client.post(
             "/api/jobs",
             json={
                 "source_type": "youtube_url",
                 "source_uri": "https://youtu.be/one",
-                "user_id": "bob",
             },
         )
         assert r_bob.status_code == 201
+        assert r_bob.json()["user_id"] == bob.user_id
+        assert r_bob.json()["job_id"] != job1
 
-        # Filter /api/jobs?user_id=alice
-        alice_jobs = client.get("/api/jobs?user_id=alice").json()["jobs"]
+        # GET /api/jobs always scopes to authenticated user (even if ?user_id=... is passed)
+        alice_jobs = alice_client.get(f"/api/jobs?user_id={bob.user_id}").json()["jobs"]
         assert len(alice_jobs) == 1
-        assert alice_jobs[0]["user_id"] == "alice"
+        assert alice_jobs[0]["user_id"] == alice.user_id
 
         # Alice creates a second job with a different URL, then tries to run while job1 is running -> 409
-        r2 = client.post(
+        r2 = alice_client.post(
             "/api/jobs",
             json={
                 "source_type": "youtube_url",
                 "source_uri": "https://youtu.be/two",
-                "user_id": "alice",
             },
         )
         assert r2.status_code == 201
         job2 = r2.json()["job_id"]
 
         app.state.repo.update_job_status(job1, "running")
-        blocked = client.post(f"/api/jobs/{job2}/enqueue")
+        blocked = alice_client.post(f"/api/jobs/{job2}/enqueue")
         assert blocked.status_code == 409
         assert "active job" in blocked.json()["detail"].lower()
     finally:
@@ -440,7 +478,7 @@ def test_review_mode_pauses_at_block_3_and_resumes_plus_cancel_and_queue(
             StubRendererAdapter(),
         ):
             app.state.registry.register(adapter, activate=True)
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
 
         res = client.post(
             "/api/jobs",
@@ -491,7 +529,7 @@ async def test_single_concurrency_lock_returns_409_and_async_mode_returns_202(
 ) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
 
         res = client.post(
             "/api/jobs",
@@ -540,7 +578,7 @@ def test_static_web_workbench_served_without_local_file(tmp_path: Path) -> None:
 def test_probe_endpoint_returns_proportional_ranges_and_blocks_ssrf(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
 
         # Direct duration probe (e.g. uploaded_media browser metadata) -> 200
         dur_res = client.post(
@@ -594,7 +632,7 @@ def test_cancel_invokes_compute_cancel_and_delete_rejects_active_async_job(
 ) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         res = client.post(
             "/api/jobs",
             json={
@@ -645,7 +683,7 @@ def test_heatmap_peak_and_reason_persisted_in_job_clips(tmp_path: Path) -> None:
 
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         res = client.post(
             "/api/jobs",
             json={
@@ -766,9 +804,11 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
     async def _run() -> None:
         app = _make_app(tmp_path)
         try:
+            cookies, _ = _issue_auth_cookies(app)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://testserver",
+                cookies=cookies,
             ) as client:
                 res = await client.post(
                     "/api/jobs",
@@ -1110,8 +1150,16 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
                 assert rr2.status_code == 202
 
                 async def _release_soon():
-                    await asyncio.sleep(0.05)
-                    gate2.set()
+                    try:
+                        subs = getattr(app.state.runner, "_subscribers", None)
+                        if isinstance(subs, dict):
+                            for _ in range(100):
+                                if subs.get(job_id):
+                                    break
+                                await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.05)
+                    finally:
+                        gate2.set()
 
                 releaser = asyncio.create_task(_release_soon())
                 sse_events = []
@@ -1159,7 +1207,7 @@ def test_public_job_endpoints_do_not_leak_skipped_clips_while_artifact_serves_th
 
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         res = client.post(
             "/api/jobs",
             json={
@@ -1235,7 +1283,7 @@ def test_probe_endpoint_classifies_failures_without_infra_leakage(
             "app.api.routes.validate_safe_external_url",
             lambda url, **kw: url,
         )
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         cases = [
             (
                 RuntimeError("ERROR: [youtube] IZAgVmowDOU: Sign in to confirm you\u2019re not a bot."),
@@ -1285,7 +1333,7 @@ def test_create_job_deduplicates_active_source_without_user_id_and_allows_after_
 ) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
 
         first = client.post(
             "/api/jobs",
@@ -1372,7 +1420,10 @@ def test_cancel_during_in_flight_run_all_returns_200_cancelled_and_releases_lock
             app.state.runner.compute.cancel_job = _fake_cancel_job  # type: ignore[method-assign]
 
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cookies, _ = _issue_auth_cookies(app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", cookies=cookies
+            ) as client:
                 created = await client.post(
                     "/api/jobs",
                     json={
@@ -1409,7 +1460,7 @@ def test_created_job_never_enqueued_excluded_from_health_metrics_and_deletable(
 ) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         created = client.post(
             "/api/jobs",
             json={
@@ -1453,7 +1504,7 @@ def test_clip_poster_key_and_editor_poster_url_with_legacy_fallback(
 
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         created = client.post(
             "/api/jobs",
             json={
@@ -1585,7 +1636,7 @@ def test_probe_endpoint_delegates_to_compute_adapter_and_handles_ssrf_and_errors
 ) -> None:
     app = _make_app(tmp_path)
     try:
-        client = TestClient(app)
+        client, _ = _make_authed_client(app)
         compute_calls: list[tuple[str, int | None]] = []
 
         async def _fake_probe_external_url(
@@ -1656,15 +1707,18 @@ def atomic_api_job(tmp_path):
     runner = app.state.runner
     job_id = "job_api_atomic"
     try:
+        cookies, user = _issue_auth_cookies(app, email="atomic@example.com", name="Atomic")
+        app.state._test_auth_cookies = cookies
         repo.create_job(
             job_id=job_id,
             source_type="uploaded_media",
             source_uri="input.mp4",
             title="Atomic API Job",
             block_defaults=[],
+            user_id=user.user_id,
         )
         repo.update_job_status(job_id, "completed")
-        repo.save_job_clips(job_id, None, [{
+        repo.save_job_clips(job_id, user.user_id, [{
             "clip_id": "clip_01",
             "video_key": "clips_out/clip_01.mp4",
             "subtitle_key": "clips_out/clip_01.ass",
@@ -1706,6 +1760,13 @@ def test_delete_rejects_invalid_id_before_database_or_storage():
     app = FastAPI()
     repo, storage = Mock(), Mock()
     app.state.runner = SimpleNamespace(repo=repo, storage=storage)
+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        user_id="usr_unit",
+        email="unit@example.com",
+        name="Unit",
+        avatar_url=None,
+        auth_providers=("email",),
+    )
     app.include_router(router)
     response = TestClient(app).delete("/api/jobs/job.invalid")
     assert response.status_code == 400
@@ -1725,7 +1786,7 @@ def test_delete_rejects_active_work_without_deleting_storage(atomic_api_job, mon
 
     delete_storage = Mock()
     monkeypatch.setattr(runner.storage, "delete_job_storage", delete_storage)
-    response = TestClient(app).delete(f"/api/jobs/{job_id}")
+    response = TestClient(app, cookies=app.state._test_auth_cookies).delete(f"/api/jobs/{job_id}")
     assert response.status_code == 409
     assert "cancel it first" in response.json()["detail"]
     assert runner.repo.get_job(job_id)["status"] == "completed"
@@ -1755,11 +1816,12 @@ def test_delete_commits_before_storage_and_racing_enqueue_returns_404(atomic_api
     monkeypatch.setattr(runner.repo, "enqueue_job", pause_enqueue)
     monkeypatch.setattr(runner.storage, "delete_job_storage", check_delete_committed)
     url = f"/api/jobs/{job_id}"
+    cookies = app.state._test_auth_cookies
     with ThreadPoolExecutor(max_workers=1) as requests:
-        enqueue = requests.submit(TestClient(app).post, f"{url}/enqueue")
+        enqueue = requests.submit(TestClient(app, cookies=cookies).post, f"{url}/enqueue")
         try:
             assert passed_enqueue_precheck.wait(10)
-            delete = TestClient(app).delete(url)
+            delete = TestClient(app, cookies=cookies).delete(url)
             assert delete.status_code == 200
             assert delete.json() == {"deleted": True, "job_id": job_id}
         finally:
@@ -1782,9 +1844,10 @@ def test_patch_preserves_disjoint_concurrent_edits(atomic_api_job, monkeypatch):
 
     monkeypatch.setattr(runner, "load_clip_rerender_artifacts", load_together)
     url = f"/api/jobs/{job_id}/clips/clip_01"
+    cookies = app.state._test_auth_cookies
     with ThreadPoolExecutor(max_workers=2) as requests:
-        subtitle = requests.submit(TestClient(app).patch, url, json={"subtitle_preset": "clean_karaoke"})
-        framing = requests.submit(TestClient(app).patch, url, json={"framing_mode": "fit_blur"})
+        subtitle = requests.submit(TestClient(app, cookies=cookies).patch, url, json={"subtitle_preset": "clean_karaoke"})
+        framing = requests.submit(TestClient(app, cookies=cookies).patch, url, json={"framing_mode": "fit_blur"})
         assert subtitle.result(timeout=15).status_code == 200
         assert framing.result(timeout=15).status_code == 200
 
@@ -1808,8 +1871,9 @@ def test_patch_preserves_render_error_updated_after_editor_context(atomic_api_jo
 
     monkeypatch.setattr(runner, "load_clip_rerender_artifacts", pause_after_context)
     url = f"/api/jobs/{job_id}/clips/clip_01"
+    cookies = app.state._test_auth_cookies
     with ThreadPoolExecutor(max_workers=1) as requests:
-        patch = requests.submit(TestClient(app).patch, url, json={"framing_mode": "fit_blur"})
+        patch = requests.submit(TestClient(app, cookies=cookies).patch, url, json={"framing_mode": "fit_blur"})
         try:
             assert context_loaded.wait(10)
             runner.repo.update_job_clip_render_state(
@@ -1828,7 +1892,7 @@ def test_patch_preserves_render_error_updated_after_editor_context(atomic_api_jo
 def test_patch_invalid_merged_trim_does_not_change_row(atomic_api_job, trim_start, detail):
     app, runner, job_id = atomic_api_job
     original = runner.repo.get_job_clip(job_id, "clip_01")
-    response = TestClient(app).patch(
+    response = TestClient(app, cookies=app.state._test_auth_cookies).patch(
         f"/api/jobs/{job_id}/clips/clip_01", json={"trim_start_sec": trim_start},
     )
     assert response.status_code == 400
@@ -1838,7 +1902,7 @@ def test_patch_invalid_merged_trim_does_not_change_row(atomic_api_job, trim_star
 
 def test_patch_supports_plan_only_clip(atomic_api_job):
     app, runner, job_id = atomic_api_job
-    response = TestClient(app).patch(
+    response = TestClient(app, cookies=app.state._test_auth_cookies).patch(
         f"/api/jobs/{job_id}/clips/clip_02", json={"trim_start_sec": 11.0},
     )
     assert response.status_code == 200
@@ -1861,7 +1925,7 @@ def test_patch_returns_404_if_job_deleted_after_loading_context(atomic_api_job, 
         return artifacts
 
     monkeypatch.setattr(runner, "load_clip_rerender_artifacts", delete_after_loading)
-    response = TestClient(app).patch(
+    response = TestClient(app, cookies=app.state._test_auth_cookies).patch(
         f"/api/jobs/{job_id}/clips/{clip_id}", json={"framing_mode": "fit_blur"},
     )
     assert response.status_code == 404
@@ -1881,7 +1945,7 @@ def test_rerender_rolls_back_when_enqueue_fails(atomic_api_job, monkeypatch):
 
     monkeypatch.setattr(repo, "_enqueue_in_tx", fail_enqueue)
     with pytest.raises(RuntimeError, match="queue insert failed"):
-        TestClient(app).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
+        TestClient(app, cookies=app.state._test_auth_cookies).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
     assert repo.get_job_clip(job_id, "clip_01") == original
     assert repo.get_job(job_id)["status"] == "completed"
     assert repo.count_queue_metrics() == {"queued_jobs": 0, "active_jobs": 0}
@@ -1901,7 +1965,7 @@ def test_rerender_rechecks_completed_status_after_locking_job(atomic_api_job, mo
     with ThreadPoolExecutor(max_workers=1) as requests:
         with runner.repo._connect() as conn:
             conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (job_id,))
-            rerender = requests.submit(TestClient(app).post, f"/api/jobs/{job_id}/clips/clip_01/rerender")
+            rerender = requests.submit(TestClient(app, cookies=app.state._test_auth_cookies).post, f"/api/jobs/{job_id}/clips/clip_01/rerender")
             assert precheck_done.wait(10)
         response = rerender.result(timeout=10)
     assert response.status_code == 409
@@ -1928,7 +1992,7 @@ def test_rerender_returns_404_for_missing_job_or_clip(atomic_api_job, monkeypatc
 
         monkeypatch.setattr(runner, "load_clip_rerender_artifacts", delete_after_loading)
 
-    response = TestClient(app).post(f"/api/jobs/{job_id}/clips/{clip_id}/rerender")
+    response = TestClient(app, cookies=app.state._test_auth_cookies).post(f"/api/jobs/{job_id}/clips/{clip_id}/rerender")
     assert response.status_code == 404
     assert ("no persisted clip record" if missing == "clip" else "Job not found") in response.json()["detail"]
     if missing == "job":
@@ -1976,7 +2040,7 @@ def test_rerender_loads_artifacts_before_transaction_and_drains_after_commit(ato
     monkeypatch.setattr(runner.repo, "enqueue_clip_rerender_atomic", check_enqueue)
     monkeypatch.setattr(runner, "_ensure_dispatcher_awake", Mock())
     monkeypatch.setattr(runner, "drain_queue_once", check_drained)
-    response = TestClient(app).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
+    response = TestClient(app, cookies=app.state._test_auth_cookies).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
     assert response.status_code == 202
     assert response.json()["status"] == "completed"
     assert response.json()["clips"][0]["render_status"] == "rendering"
@@ -2055,7 +2119,11 @@ def test_patch_and_followup_during_inflight_rerender(atomic_api_job, monkeypatch
 
         monkeypatch.setattr(runner.compute, "execute_media_batch", render)
         events = runner.subscribe(job_id)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            cookies=app.state._test_auth_cookies,
+        ) as client:
             assert (await client.post(f"{url}/rerender", json={})).status_code == 202
             await asyncio.wait_for(started[0].wait(), 5)
             edit = await client.patch(url, json={"subtitle_preset": "clean_karaoke"})
@@ -2072,7 +2140,7 @@ def test_patch_and_followup_during_inflight_rerender(atomic_api_job, monkeypatch
             upsert = runner.repo.upsert_job_clip
 
             def patch_before_upsert(*args, **kwargs):
-                response = TestClient(app).patch(url, json={"framing_mode": "fit_blur"})
+                response = TestClient(app, cookies=app.state._test_auth_cookies).patch(url, json={"framing_mode": "fit_blur"})
                 assert response.status_code == 200
                 return upsert(*args, **kwargs)
 
@@ -2093,7 +2161,12 @@ def test_missing_block_prerequisite_sync_and_queued(tmp_path):
     runner = app.state.runner
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        cookies, _ = _issue_auth_cookies(app)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            cookies=cookies,
+        ) as client:
             created = await client.post("/api/jobs", json={
                 "source_type": "youtube_url", "source_uri": "https://youtu.be/missing_transcript",
             })
