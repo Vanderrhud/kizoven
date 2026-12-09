@@ -32,6 +32,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TextShimmer } from "@/components/ui/text-shimmer";
 import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
+import { isDeduplicatedOrExistingJob } from "@/components/clipper/clipper-helpers";
 import { cn } from "@/lib/utils";
 import type {
   AnglePreset,
@@ -267,7 +268,7 @@ export function ClipperWorkbench() {
 
     setSubmitting(true);
     setSubmitStatusText(t("creatingAction"));
-    let createdJobId: string | null = null;
+    let ownedCreatedJobId: string | null = null;
 
     try {
       const sourceType =
@@ -290,7 +291,14 @@ export function ClipperWorkbench() {
         max_clip_sec: durationBounds.max,
         job_config: jobConfig,
       });
-      createdJobId = job.job_id;
+
+      if (isDeduplicatedOrExistingJob(job)) {
+        toast.info(t("existingProjectToast"));
+        router.push(`/clipper/${job.job_id}`);
+        return;
+      }
+
+      ownedCreatedJobId = job.job_id;
 
       if (inputMode === "upload" && selectedFile) {
         try {
@@ -313,10 +321,11 @@ export function ClipperWorkbench() {
 
       setSubmitStatusText(t("creatingAction"));
       await clipperApi.enqueueJob(job.job_id, "run_all");
+      ownedCreatedJobId = null;
       router.push(`/clipper/${job.job_id}`);
     } catch (err) {
-      if (createdJobId) {
-        void clipperApi.deleteJob(createdJobId).catch(() => {});
+      if (ownedCreatedJobId) {
+        void clipperApi.deleteJob(ownedCreatedJobId).catch(() => {});
       }
       const msg = err instanceof ClipperApiError ? err.detail : t("probeError");
       setFormError(msg);

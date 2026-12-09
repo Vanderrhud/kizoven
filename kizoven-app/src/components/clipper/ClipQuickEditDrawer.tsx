@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/drawer";
 import { Input } from "@/components/ui/input";
 import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
+import { buildMergedWordEdits } from "@/components/clipper/clipper-helpers";
 import { cn } from "@/lib/utils";
 import type {
   ClipEditorPayload,
@@ -23,7 +24,6 @@ import type {
   JobSnapshot,
   OutputResolution,
   SubtitlePreset,
-  WordEdit,
 } from "@/types/clipper";
 
 interface ClipQuickEditDrawerProps {
@@ -59,9 +59,19 @@ export function ClipQuickEditDrawer({
   );
   const [saving, setSaving] = React.useState(false);
 
+  const onCloseRef = React.useRef(onClose);
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
   React.useEffect(() => {
     if (!clipId) return;
     let cancelled = false;
+    const controller = new AbortController();
     Promise.resolve().then(() => {
       if (!cancelled) {
         setLoading(true);
@@ -70,7 +80,7 @@ export function ClipQuickEditDrawer({
     });
 
     clipperApi
-      .getClipEditor(jobId, clipId)
+      .getClipEditor(jobId, clipId, { signal: controller.signal })
       .then((res) => {
         if (cancelled) return;
         setPayload(res);
@@ -87,11 +97,13 @@ export function ClipQuickEditDrawer({
         setEditingWordKey(null);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           toast.error(
-            err instanceof ClipperApiError ? err.detail : t("subtitle")
+            err instanceof ClipperApiError
+              ? err.detail
+              : tRef.current("subtitle")
           );
-          onClose();
+          onCloseRef.current();
         }
       })
       .finally(() => {
@@ -100,31 +112,22 @@ export function ClipQuickEditDrawer({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [clipId, jobId, onClose, t]);
+  }, [clipId, jobId]);
 
   async function handleSaveAndUpdate() {
     if (!payload || !clipId) return;
     setSaving(true);
     try {
-      const wordEdits: WordEdit[] = [];
-      for (const word of payload.clip_words) {
-        const key = `${word.start_ms}:${word.end_ms}`;
-        const updatedText = editedWords[key];
-        if (
-          typeof updatedText === "string" &&
-          updatedText.trim() !== word.orig_word
-        ) {
-          wordEdits.push({
-            start_ms: word.start_ms,
-            end_ms: word.end_ms,
-            text: updatedText.trim(),
-          });
-        }
-      }
+      const wordEdits = buildMergedWordEdits(
+        payload.clip_words,
+        payload.overrides.word_edits,
+        editedWords
+      );
 
-      const startNum = Number(trimStart);
-      const endNum = Number(trimEnd);
+      const startNum = trimStart.trim() === "" ? Number.NaN : Number(trimStart);
+      const endNum = trimEnd.trim() === "" ? Number.NaN : Number(trimEnd);
       const overrides: Partial<ClipOverrides> = {
         subtitle_preset: captionStyle,
         framing_mode: framingMode,
@@ -134,7 +137,6 @@ export function ClipQuickEditDrawer({
         ...(Number.isFinite(endNum) ? { trim_end_sec: endNum } : {}),
       };
 
-      await clipperApi.patchClipOverrides(jobId, clipId, overrides);
       const updatedSnapshot = await clipperApi.rerenderClip(
         jobId,
         clipId,

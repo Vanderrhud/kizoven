@@ -124,8 +124,10 @@ export const clipperApi = {
 
   listJobs: () => requestJson<{ jobs: JobSnapshot[] }>("/api/jobs"),
 
-  getJob: (jobId: string) =>
-    requestJson<JobSnapshot>(`/api/jobs/${encodeURIComponent(jobId)}`),
+  getJob: (jobId: string, options?: { signal?: AbortSignal }) =>
+    requestJson<JobSnapshot>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+      signal: options?.signal,
+    }),
 
   getUploadUrl: (jobId: string, filename: string) =>
     requestJson<{
@@ -213,14 +215,24 @@ export const clipperApi = {
       { method: "DELETE" }
     ),
 
-  getArtifactJson: <T>(jobId: string, relPath: string) =>
+  getArtifactJson: <T>(
+    jobId: string,
+    relPath: string,
+    options?: { signal?: AbortSignal }
+  ) =>
     requestJson<T>(
-      `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${relPath.replace(/^\/+/, "")}`
+      `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${relPath.replace(/^\/+/, "")}`,
+      { signal: options?.signal }
     ),
 
-  getClipEditor: (jobId: string, clipId: string) =>
+  getClipEditor: (
+    jobId: string,
+    clipId: string,
+    options?: { signal?: AbortSignal }
+  ) =>
     requestJson<ClipEditorPayload>(
-      `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/editor`
+      `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/editor`,
+      { signal: options?.signal }
     ),
 
   patchClipOverrides: (

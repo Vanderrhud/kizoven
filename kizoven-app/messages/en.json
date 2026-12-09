@@ -111,7 +111,8 @@
     "recentEmpty": "No video projects started yet.",
     "invalidUrlError": "Enter a valid http or https video link.",
     "missingFileError": "Select a video file before continuing.",
-    "probeError": "Could not inspect that link yet. You can still start directly."
+    "probeError": "Could not inspect that link yet. You can still start directly.",
+    "existingProjectToast": "Opening your existing project for this video."
   },
   "project": {
     "backToClipper": "Back to Video Clipper",
@@ -157,6 +158,9 @@
     "startNow": "Start Processing",
     "loadErrorTitle": "Could not load project right now.",
     "retryLoad": "Reload",
+    "loadingMoments": "Loading curated moments...",
+    "planLoadError": "Could not load the clip shortlist right now.",
+    "planEmptyError": "No clip candidates are ready yet. Try reloading.",
     "emptyClipsTitle": "No clips were produced for this video.",
     "tryAgain": "Try Again",
     "backHome": "Back to Home",
