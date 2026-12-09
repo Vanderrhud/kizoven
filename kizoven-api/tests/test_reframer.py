@@ -9,6 +9,7 @@ import numpy as np
 from app.blocks.base import BlockContext
 from app.blocks.reframer import (
     LiveReframerAdapter,
+    _extract_clip_local_speaker_boundaries,
     build_shot_from_faces,
     detect_motion_saliency_center,
     merge_deadzone_shots,
@@ -288,3 +289,51 @@ def test_live_reframer_clip_local_and_suggested_framing_consistency(tmp_path: Pa
     assert [p.clip_id for p in merged.plans] == ["clip_01", "clip_02"]
     assert all(s.layout != "fit_blur" for s in merged.plans[0].shots)
     assert merged.plans[1].shots[0].layout == "fit_blur"
+
+
+def test_extract_clip_local_speaker_boundaries_intersects_per_span() -> None:
+    # Two non-contiguous spans: [10..20] -> local [0..10], [35..45] -> local [10..20]
+    spans = [
+        ClipSpan(start=10.0, end=20.0, segment_ids=["S001", "S002"]),
+        ClipSpan(start=35.0, end=45.0, segment_ids=["S004", "S005"]),
+    ]
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            # Encloses entire Span 0 (5..22): must be preserved as (0.0, 10.0, "spk_A")
+            TranscriptSegment(id="S001", start=5.0, end=22.0, text="Span zero", speaker="spk_A"),
+            # Touches gap boundary only (20..35): must be ignored completely
+            TranscriptSegment(id="S002", start=20.0, end=35.0, text="Gap chatter", speaker="spk_B"),
+            # Starts in gap, ends inside Span 1 (30..40): starts at 10.0, not 0.0
+            TranscriptSegment(id="S004", start=30.0, end=40.0, text="Enters span one", speaker="spk_B"),
+            # Inside Span 1 (40..45)
+            TranscriptSegment(id="S005", start=40.0, end=45.0, text="Ends span one", speaker="spk_A"),
+        ],
+    )
+    cuts, local_spans = _extract_clip_local_speaker_boundaries(tx, spans, clip_dur=20.0)
+    assert local_spans == [
+        (0.0, 10.0, "spk_A"),
+        (10.0, 15.0, "spk_B"),
+        (15.0, 20.0, "spk_A"),
+    ]
+    assert cuts == [10.0, 15.0]
+
+    # Hook-first out-of-order spans: [35..40] (local 0..5) before [10..20] (local 5..15)
+    hook_first = [
+        ClipSpan(start=35.0, end=40.0, segment_ids=["S004"]),
+        ClipSpan(start=10.0, end=20.0, segment_ids=["S001"]),
+    ]
+    tx_hook = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=10.0, end=20.0, text="Body", speaker="spk_A"),
+            TranscriptSegment(id="S004", start=35.0, end=40.0, text="Hook", speaker="spk_B"),
+        ],
+    )
+    hook_cuts, hook_locals = _extract_clip_local_speaker_boundaries(tx_hook, hook_first, clip_dur=15.0)
+    assert hook_locals == [(0.0, 5.0, "spk_B"), (5.0, 15.0, "spk_A")]
+    assert hook_cuts == [5.0]

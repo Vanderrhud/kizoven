@@ -22,7 +22,7 @@ from app.contracts.schemas import (
     RawClipItem,
     RawClipsArtifact,
     TranscriptArtifact,
-    map_global_to_clip_time,
+    map_global_interval_to_clip_spans,
     total_spans_duration,
 )
 
@@ -172,26 +172,23 @@ def _extract_clip_local_speaker_boundaries(
     spans: list[ClipSpan],
     clip_dur: float,
 ) -> tuple[list[float], list[tuple[float, float, str]]]:
-    """Map speaker boundaries from `02_transcript.json` onto clip-local `0.0s..clip_dur` via `map_global_to_clip_time`."""
+    """Intersect speaker segments from `02_transcript.json` per span onto clip-local `0.0s..clip_dur`."""
     local_spans: list[tuple[float, float, str]] = []
-    cuts: list[float] = []
-    prev_speaker: str | None = None
-
     for seg in transcript.segments:
         if not seg.speaker:
             continue
-        loc_start = map_global_to_clip_time(seg.start, spans)
-        loc_end = map_global_to_clip_time(seg.end, spans)
-        if loc_start is None and loc_end is None:
-            continue
-        s = 0.0 if loc_start is None else max(0.0, loc_start)
-        e = clip_dur if loc_end is None else min(clip_dur, loc_end)
-        if e <= s:
-            continue
-        local_spans.append((s, e, seg.speaker))
-        if prev_speaker is not None and seg.speaker != prev_speaker:
+        for s, e in map_global_interval_to_clip_spans(
+            seg.start, seg.end, spans, clip_dur=clip_dur
+        ):
+            local_spans.append((s, e, seg.speaker))
+
+    local_spans.sort(key=lambda item: (item[0], item[1]))
+    cuts: list[float] = []
+    prev_speaker: str | None = None
+    for s, _e, spk in local_spans:
+        if prev_speaker is not None and spk != prev_speaker:
             cuts.append(round(s, 3))
-        prev_speaker = seg.speaker
+        prev_speaker = spk
     return cuts, local_spans
 
 

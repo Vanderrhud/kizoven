@@ -32,6 +32,7 @@ from app.contracts.schemas import (
     WordEdit,
     apply_clip_trim_overrides,
     compute_clip_trim_bounds,
+    map_global_interval_to_clip_spans,
 )
 from app.contracts.workspace import (
     InvalidArtifactPathError,
@@ -460,3 +461,48 @@ def test_render_manifest_supports_optional_poster_path() -> None:
         }
     )
     assert legacy.outputs[0].poster_path is None
+
+
+def test_map_global_interval_to_clip_spans_edge_cases() -> None:
+    single = [ClipSpan(start=10.0, end=20.0, segment_ids=["S001"])]
+    # Clamps cleanly to single-span bounds
+    assert map_global_interval_to_clip_spans(8.0, 12.5, single) == [(0.0, 2.5)]
+    assert map_global_interval_to_clip_spans(17.5, 25.0, single) == [(7.5, 10.0)]
+    assert map_global_interval_to_clip_spans(5.0, 25.0, single) == [(0.0, 10.0)]
+    # Touching boundary outside span produces nothing
+    assert map_global_interval_to_clip_spans(5.0, 10.0, single) == []
+    assert map_global_interval_to_clip_spans(20.0, 25.0, single) == []
+
+    jump_spans = [
+        ClipSpan(start=10.0, end=20.0, segment_ids=["S001"]),
+        ClipSpan(start=35.0, end=45.0, segment_ids=["S003"]),
+    ]
+    # Ends/starts inside skipped jump-cut gap [20..35]
+    assert map_global_interval_to_clip_spans(18.0, 25.0, jump_spans) == [(8.0, 10.0)]
+    assert map_global_interval_to_clip_spans(30.0, 38.0, jump_spans) == [(10.0, 13.0)]
+    # Touching gap edges or strictly inside gap -> empty
+    assert map_global_interval_to_clip_spans(20.0, 35.0, jump_spans) == []
+    assert map_global_interval_to_clip_spans(22.0, 30.0, jump_spans) == []
+    # Encloses Span 0 entirely -> maps to Span 0's local window
+    assert map_global_interval_to_clip_spans(5.0, 22.0, jump_spans) == [(0.0, 10.0)]
+    # Crossing jump-cut gap returns separate pieces (not coalesced across gap)
+    assert map_global_interval_to_clip_spans(
+        18.0, 37.0, jump_spans, coalesce_contiguous=True
+    ) == [(8.0, 10.0), (10.0, 12.0)]
+
+    # Contiguous spans merge only when coalesce_contiguous=True
+    contiguous = [
+        ClipSpan(start=10.0, end=15.0, segment_ids=["S001"]),
+        ClipSpan(start=15.0, end=20.0, segment_ids=["S002"]),
+    ]
+    assert map_global_interval_to_clip_spans(
+        13.0, 17.0, contiguous, coalesce_contiguous=False
+    ) == [(3.0, 5.0), (5.0, 7.0)]
+    assert map_global_interval_to_clip_spans(
+        13.0, 17.0, contiguous, coalesce_contiguous=True
+    ) == [(3.0, 7.0)]
+
+    # Zero-duration point interval
+    assert map_global_interval_to_clip_spans(12.0, 12.0, single, allow_point=False) == []
+    assert map_global_interval_to_clip_spans(12.0, 12.0, single, allow_point=True) == [(2.0, 2.05)]
+    assert map_global_interval_to_clip_spans(20.0, 20.0, single, allow_point=True) == []

@@ -28,7 +28,7 @@ from app.contracts.schemas import (
     TranscriptArtifact,
     WordEdit,
     WordTimestamp,
-    map_global_to_clip_time,
+    map_global_interval_to_clip_spans,
     total_spans_duration,
 )
 
@@ -166,17 +166,22 @@ def generate_ass_subtitles(
                 if not clean_tok:
                     continue
 
-                rel_start = map_global_to_clip_time(w.start, eff_spans)
-                rel_end = map_global_to_clip_time(w.end, eff_spans)
-                if rel_start is None and rel_end is None:
+                mapped = map_global_interval_to_clip_spans(
+                    w.start,
+                    w.end,
+                    eff_spans,
+                    clip_dur=clip_dur,
+                    allow_point=True,
+                    coalesce_contiguous=True,
+                )
+                if not mapped:
                     continue
-                s = 0.0 if rel_start is None else max(0.0, rel_start)
-                e = min(clip_dur, max(s + 0.05, clip_dur if rel_end is None else rel_end))
+                s, e = max(mapped, key=lambda iv: iv[1] - iv[0])
                 words.append(
                     WordTimestamp(
                         word=clean_tok,
-                        start=round(s, 3),
-                        end=round(e, 3),
+                        start=s,
+                        end=e,
                         speaker=w.speaker or seg.speaker,
                     )
                 )
@@ -212,6 +217,8 @@ def generate_ass_subtitles(
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
+
+    words.sort(key=lambda w: (w.start, w.end))
 
     chunks: list[list[WordTimestamp]] = []
     cur: list[WordTimestamp] = []

@@ -240,6 +240,74 @@ def map_global_to_clip_time(
     return None
 
 
+def map_global_interval_to_clip_spans(
+    start_global: float,
+    end_global: float,
+    spans: list[ClipSpan],
+    *,
+    clip_dur: float | None = None,
+    allow_point: bool = False,
+    coalesce_contiguous: bool = False,
+) -> list[tuple[float, float]]:
+    """Intersect global `[start_global, end_global]` against each `ClipSpan` in order.
+
+    Returns clip-local `(local_start, local_end)` segments clamped strictly to each span's
+    clip-local window (and `clip_dur` when provided) without bleeding across jump-cut gaps
+    or clamping unmapped endpoints to `0.0` / `clip_dur`.
+    """
+    if end_global < start_global:
+        return []
+    max_dur = total_spans_duration(spans) if clip_dur is None else max(0.0, float(clip_dur))
+    pieces: list[tuple[int, float, float]] = []
+    offset = 0.0
+
+    for idx, sp in enumerate(spans):
+        span_dur = max(0.0, sp.end - sp.start)
+        span_local_start = offset
+        span_local_end = min(max_dur, offset + span_dur)
+        offset += span_dur
+
+        if span_local_end <= span_local_start:
+            continue
+
+        if end_global == start_global:
+            if allow_point and sp.start <= start_global < sp.end:
+                loc_s = round(span_local_start + (start_global - sp.start), 3)
+                loc_e = round(min(span_local_end, loc_s + 0.05), 3)
+                if loc_e > loc_s:
+                    pieces.append((idx, loc_s, loc_e))
+            continue
+
+        inter_s = max(start_global, sp.start)
+        inter_e = min(end_global, sp.end)
+        if inter_e <= inter_s:
+            continue
+
+        loc_s = round(max(span_local_start, span_local_start + (inter_s - sp.start)), 3)
+        loc_e = round(min(span_local_end, span_local_start + (inter_e - sp.start)), 3)
+        if loc_e > loc_s:
+            pieces.append((idx, loc_s, loc_e))
+
+    if not pieces:
+        return []
+
+    if coalesce_contiguous and len(pieces) > 1:
+        merged: list[tuple[int, float, float]] = [pieces[0]]
+        for idx, loc_s, loc_e in pieces[1:]:
+            prev_idx, prev_s, prev_e = merged[-1]
+            if (
+                idx == prev_idx + 1
+                and abs(spans[idx].start - spans[prev_idx].end) <= 1e-3
+                and abs(loc_s - prev_e) <= 1e-3
+            ):
+                merged[-1] = (idx, prev_s, loc_e)
+            else:
+                merged.append((idx, loc_s, loc_e))
+        pieces = merged
+
+    return [(loc_s, loc_e) for _, loc_s, loc_e in pieces]
+
+
 def total_spans_duration(spans: list[ClipSpan]) -> float:
     """Return total stitched duration across ordered `ClipSpan` items."""
     return round(sum(max(0.0, sp.end - sp.start) for sp in spans), 3)

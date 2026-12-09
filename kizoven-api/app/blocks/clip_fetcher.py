@@ -33,6 +33,9 @@ SMART_CACHE_MIN_DURATION_SEC = 300.0
 SMART_CACHE_MAX_DURATION_SEC = 5400.0
 SMART_CACHE_MIN_PRIMARY_CLIPS = 4
 SMART_CACHE_MIN_FREE_BYTES = int(2.5 * 1024 * 1024 * 1024)
+MULTI_SPAN_MIN_PART_DURATION_SEC = 0.5
+MULTI_SPAN_MAX_PART_DRIFT_SEC = 0.5
+MULTI_SPAN_PART_DRIFT_RATIO = 0.25
 
 
 def _default_ytdlp_bin() -> str:
@@ -223,7 +226,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
         ctx.workspace.clips_raw_dir.mkdir(parents=True, exist_ok=True)
 
         selected_ids = ctx.job_config.selected_clip_ids
-        is_review_selection = bool(selected_ids) and ctx.target_clip_id is None
+        is_review_selection = selected_ids is not None and ctx.target_clip_id is None
 
         if ctx.target_clip_id:
             primary_clips = [c for c in plan.clips if c.clip_id == ctx.target_clip_id]
@@ -237,7 +240,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
             wanted = set(selected_ids or [])
             primary_clips = [c for c in plan.clips if c.clip_id in wanted]
             if not primary_clips:
-                primary_clips = list(plan.clips)
+                raise RuntimeError(
+                    f"selected_clip_ids {list(selected_ids or [])!r} matched no clips in 03_clips_plan.json"
+                )
             reserve_clips = []
             primary_limit = len(primary_clips)
         else:
@@ -548,7 +553,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
                             ffmpeg_threads=ffmpeg_threads,
                         )
                         part_files.append(part_path)
-                    self._concat_span_files(part_files, target_mp4, cfg.clip_fetcher_timeout_sec)
+                    self._concat_span_files(
+                        part_files, target_mp4, cfg.clip_fetcher_timeout_sec, spans=spans
+                    )
                 finally:
                     for pf in part_files:
                         pf.unlink(missing_ok=True)
@@ -602,7 +609,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
                                 max_height=max_height,
                             )
                         part_files.append(part_path)
-                    self._concat_span_files(part_files, target_mp4, cfg.clip_fetcher_timeout_sec)
+                    self._concat_span_files(
+                        part_files, target_mp4, cfg.clip_fetcher_timeout_sec, spans=spans
+                    )
                 finally:
                     for pf in part_files:
                         pf.unlink(missing_ok=True)
@@ -631,7 +640,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
                             ffmpeg_threads=ffmpeg_threads,
                         )
                         part_files.append(part_path)
-                    self._concat_span_files(part_files, target_mp4, cfg.clip_fetcher_timeout_sec)
+                    self._concat_span_files(
+                        part_files, target_mp4, cfg.clip_fetcher_timeout_sec, spans=spans
+                    )
                 finally:
                     for pf in part_files:
                         pf.unlink(missing_ok=True)
@@ -755,34 +766,110 @@ class LiveClipFetcherAdapter(BlockAdapter):
         finally:
             tmp_out.unlink(missing_ok=True)
 
+    def _validate_span_parts(
+        self, part_files: list[Path], spans: list[ClipSpan] | None = None
+    ) -> list[dict[str, Any]]:
+        """Probe every span part file and verify video presence and physical duration bounds."""
+        if not part_files:
+            raise RuntimeError("No span part files provided for multi-span stitch")
+        if spans is not None and len(part_files) != len(spans):
+            raise RuntimeError(
+                f"Multi-span part count mismatch: got {len(part_files)} files for {len(spans)} spans"
+            )
+
+        probes: list[dict[str, Any]] = []
+        for idx, pf in enumerate(part_files):
+            probe = self._probe_clip_streams(pf)
+            if not probe.get("has_video"):
+                raise RuntimeError(
+                    f"Span part {idx} ({pf.name}) has no valid video stream"
+                )
+            part_dur = float(probe.get("duration_sec") or 0.0)
+            if part_dur <= 0.0:
+                raise RuntimeError(
+                    f"Span part {idx} ({pf.name}) has invalid duration ({part_dur}s)"
+                )
+            if spans is not None:
+                sp = spans[idx]
+                expected_dur = round(max(0.0, sp.end - sp.start), 3)
+                if (
+                    expected_dur >= MULTI_SPAN_MIN_PART_DURATION_SEC
+                    and part_dur < MULTI_SPAN_MIN_PART_DURATION_SEC
+                ):
+                    raise RuntimeError(
+                        f"Span part {idx} ({pf.name}) physical duration {part_dur:.3f}s "
+                        f"is below minimum {MULTI_SPAN_MIN_PART_DURATION_SEC:.3f}s "
+                        f"(expected {expected_dur:.3f}s)"
+                    )
+                max_drift = min(
+                    MULTI_SPAN_MAX_PART_DRIFT_SEC,
+                    max(0.25, round(expected_dur * MULTI_SPAN_PART_DRIFT_RATIO, 3)),
+                )
+                if abs(part_dur - expected_dur) > max_drift:
+                    raise RuntimeError(
+                        f"Span part {idx} ({pf.name}) physical duration {part_dur:.3f}s "
+                        f"diverges from expected {expected_dur:.3f}s (max drift {max_drift:.3f}s)"
+                    )
+            elif part_dur < MULTI_SPAN_MIN_PART_DURATION_SEC:
+                raise RuntimeError(
+                    f"Span part {idx} ({pf.name}) physical duration {part_dur:.3f}s "
+                    f"is below minimum {MULTI_SPAN_MIN_PART_DURATION_SEC:.3f}s"
+                )
+            probes.append(probe)
+        return probes
+
     def _concat_span_files(
-        self, part_files: list[Path], target_mp4: Path, timeout: int
+        self,
+        part_files: list[Path],
+        target_mp4: Path,
+        timeout: int,
+        *,
+        spans: list[ClipSpan] | None = None,
     ) -> None:
         """Seamlessly stitch multiple frame-accurate jump-cut spans into one MP4."""
+        part_probes = self._validate_span_parts(part_files, spans=spans)
+        include_audio = all(bool(p.get("has_audio")) for p in part_probes)
+
         cmd: list[str] = [self.ffmpeg_bin, "-y"]
         for pf in part_files:
             cmd.extend(["-i", str(pf)])
         k = len(part_files)
-        concat_in = "".join(f"[{i}:v:0][{i}:a:0]" for i in range(k))
-        fg = f"{concat_in}concat=n={k}:v=1:a=1[vout][aout]"
-        cmd.extend(
-            [
-                "-filter_complex",
-                fg,
+        if include_audio:
+            concat_in = "".join(f"[{i}:v:0][{i}:a:0]" for i in range(k))
+            fg = f"{concat_in}concat=n={k}:v=1:a=1[vout][aout]"
+            map_and_audio_args = [
                 "-map",
                 "[vout]",
                 "-map",
                 "[aout]",
+            ]
+            audio_codec_args = [
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+            ]
+        else:
+            concat_in = "".join(f"[{i}:v:0]" for i in range(k))
+            fg = f"{concat_in}concat=n={k}:v=1:a=0[vout]"
+            map_and_audio_args = [
+                "-map",
+                "[vout]",
+            ]
+            audio_codec_args = []
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                fg,
+                *map_and_audio_args,
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-pix_fmt",
                 "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
+                *audio_codec_args,
                 "-movflags",
                 "+faststart",
                 str(target_mp4),

@@ -630,3 +630,136 @@ def test_live_renderer_stages_all_outputs_before_publication(
 
     assert rendered == ([target_clip_id] if target_clip_id else clip_ids)
     assert not list(ws.output_dir.glob(".tmp_render_*"))
+
+
+def test_generate_ass_subtitles_intersects_words_per_span() -> None:
+    spans = [
+        ClipSpan(start=10.0, end=20.0, segment_ids=["S001"]),
+        ClipSpan(start=35.0, end=45.0, segment_ids=["S003"]),
+    ]
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=9.0,
+                end=22.0,
+                speaker="speaker_0",
+                text="Enclose tail gap",
+                words=[
+                    # Encloses a short sub-interval? No, spans[0] is 10..20: test word starting before span
+                    WordTimestamp(word="Lead", start=9.5, end=10.8, speaker="speaker_0"),
+                    # Word ending in gap (19.2..21.0) must clamp to Span 0 end (10.0), NOT clip_dur (20.0)
+                    WordTimestamp(word="Tail", start=19.2, end=21.0, speaker="speaker_0"),
+                    # Word touching gap boundary only (20.0..20.5) must be excluded
+                    WordTimestamp(word="GapEdge", start=20.0, end=20.5, speaker="speaker_0"),
+                    # Word straddling gap [19.6..36.2] -> larger overlap is in Span 1 (1.2s vs 0.4s), emitted once
+                    WordTimestamp(word="Bridge", start=19.6, end=36.2, speaker="speaker_0"),
+                ],
+            ),
+            TranscriptSegment(
+                id="S003",
+                start=33.0,
+                end=46.0,
+                speaker="speaker_0",
+                text="Enter done",
+                words=[
+                    # Word starting in gap (34.0..35.8) must start at Span 1 offset (10.0), NOT 0.0
+                    WordTimestamp(word="Enter", start=34.0, end=35.8, speaker="speaker_0"),
+                    WordTimestamp(word="Done", start=44.2, end=46.0, speaker="speaker_0"),
+                ],
+            ),
+        ],
+    )
+    ass = generate_ass_subtitles(
+        tx,
+        trim_start_sec=10.0,
+        trim_end_sec=45.0,
+        spans=spans,
+        words_per_caption=1,
+        subtitle_preset="viral_pop",
+    )
+    dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: ")]
+    by_text = {line.split(",,", 1)[1]: line for line in dialogues}
+
+    assert any("Lead" in k for k in by_text)
+    lead_line = next(v for k, v in by_text.items() if "Lead" in k)
+    assert "0:00:00.00,0:00:00.95" in lead_line
+
+    tail_line = next(v for k, v in by_text.items() if "Tail" in k)
+    assert "0:00:09.20,0:00:10.15" in tail_line
+    assert r"{\kf80}Tail" in tail_line
+
+    assert not any("GapEdge" in k for k in by_text)
+
+    bridge_lines = [line for line in dialogues if "Bridge" in line]
+    assert len(bridge_lines) == 1
+    assert "0:00:10.00,0:00:11.35" in bridge_lines[0]
+
+    enter_line = next(v for k, v in by_text.items() if "Enter" in k)
+    assert "0:00:10.00,0:00:10.95" in enter_line
+
+    done_line = next(v for k, v in by_text.items() if "Done" in k)
+    assert "0:00:19.20,0:00:20.00" in done_line
+
+    # Word enclosing an entire short span [10.0..10.6] is preserved
+    short_spans = [ClipSpan(start=10.0, end=10.6, segment_ids=["S001"])]
+    tx_short = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=9.5,
+                end=11.0,
+                text="Wide",
+                words=[WordTimestamp(word="Wide", start=9.5, end=11.0)],
+            )
+        ],
+    )
+    ass_short = generate_ass_subtitles(
+        tx_short, trim_start_sec=10.0, trim_end_sec=10.6, spans=short_spans
+    )
+    assert "Dialogue: 0,0:00:00.00,0:00:00.60," in ass_short
+    assert "Wide" in ass_short
+
+    # Hook-first out-of-order spans emit dialogues in ascending clip-local time
+    hook_spans = [
+        ClipSpan(start=35.0, end=37.0, segment_ids=["S002"]),
+        ClipSpan(start=10.0, end=12.0, segment_ids=["S001"]),
+    ]
+    tx_hook = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(
+                id="S001",
+                start=10.0,
+                end=12.0,
+                text="Second",
+                words=[WordTimestamp(word="Second", start=10.5, end=11.5)],
+            ),
+            TranscriptSegment(
+                id="S002",
+                start=35.0,
+                end=37.0,
+                text="First",
+                words=[WordTimestamp(word="First", start=35.5, end=36.5)],
+            ),
+        ],
+    )
+    ass_hook = generate_ass_subtitles(
+        tx_hook,
+        trim_start_sec=10.0,
+        trim_end_sec=37.0,
+        spans=hook_spans,
+        words_per_caption=1,
+    )
+    hook_dialogues = [line for line in ass_hook.splitlines() if line.startswith("Dialogue: ")]
+    assert len(hook_dialogues) == 2
+    assert "0:00:00.50" in hook_dialogues[0] and "First" in hook_dialogues[0]
+    assert "0:00:02.50" in hook_dialogues[1] and "Second" in hook_dialogues[1]
