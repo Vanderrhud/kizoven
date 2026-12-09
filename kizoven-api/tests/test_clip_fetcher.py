@@ -860,3 +860,371 @@ def test_smart_cache_failure_tier1_format_retry_and_reserve_pool_modes(
     out_review = adapter.run(review_ctx)
     assert [c.clip_id for c in out_review.clips] == ["clip_01"]
     assert [s.clip_id for s in out_review.skipped_clips] == ["clip_02"]
+
+
+@pytest.mark.parametrize("selected_ids", [["clip_missing"], []], ids=["unknown-id", "empty-list"])
+def test_selected_clip_ids_matching_nothing_fails_without_fetching(
+    tmp_path: Path, selected_ids: list[str]
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_bad_selection")
+    ws.ensure_dirs()
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_bad_selection",
+            source_type="external_url",
+            source_uri="https://www.youtube.com/watch?v=demo123",
+            title="Bad Selection",
+            duration_sec=300.0,
+            ingest_mode="audio_first",
+        ),
+    )
+    ws.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(
+            provider="gemini",
+            model="gemini-flash-latest",
+            clips=_make_plan_clips(2),
+        ),
+    )
+
+    calls: list[list[str]] = []
+
+    def fail_if_called(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        raise AssertionError(f"Unexpected command run for unmatched selection: {cmd}")
+
+    adapter = LiveClipFetcherAdapter(
+        settings_provider=lambda: Settings(),
+        cmd_runner=fail_if_called,
+    )
+    ctx = BlockContext(
+        job_id="job_bad_selection",
+        source_type="external_url",
+        source_uri="https://www.youtube.com/watch?v=demo123",
+        title="Bad Selection",
+        workspace=ws,
+        job_config=JobConfig(selected_clip_ids=selected_ids),
+    )
+    with pytest.raises(RuntimeError, match="matched no clips"):
+        adapter.run(ctx)
+
+    assert calls == []
+    assert not ws.has_artifact("04_clips_raw.json")
+
+
+def test_multi_span_video_only_concat_heals_via_tier2_and_supports_mute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    silent_mp4 = tmp_path / "silent_multi.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=green:s=320x180:d=4.0",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            str(silent_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    jump_plan = ClipsPlanArtifact(
+        provider="gemini",
+        model="gemini-flash-latest",
+        clips=[
+            ClipCandidate(
+                clip_id="clip_01",
+                title="Jump Silent",
+                hook="Hook",
+                virality_score=90,
+                start=0.5,
+                end=3.5,
+                segment_ids=["S001", "S003"],
+                spans=[
+                    ClipSpan(start=0.5, end=1.5, segment_ids=["S001"]),
+                    ClipSpan(start=2.5, end=3.5, segment_ids=["S003"]),
+                ],
+            )
+        ],
+    )
+    adapter = LiveClipFetcherAdapter(settings_provider=lambda: Settings())
+
+    # (a) Silent multi-span video + 01_audio.mp3 -> video-only concat + Tier 2 multi-span audio repair
+    ws_heal = JobWorkspace(tmp_path / "jobs", "job_multi_tier2")
+    ws_heal.ensure_dirs()
+    shutil.copy2(silent_mp4, ws_heal.resolve_upload_path("input.mp4"))
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=520:duration=4.0",
+            "-c:a", "libmp3lame", "-b:a", "32k",
+            str(ws_heal.resolve_artifact_path("01_audio.mp3")),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws_heal.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_multi_tier2",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Silent Multi",
+            duration_sec=4.0,
+            ingest_mode="audio_first",
+            audio_path="01_audio.mp3",
+        ),
+    )
+    ws_heal.write_json_artifact("03_clips_plan.json", jump_plan)
+    out_heal = adapter.run(
+        BlockContext(
+            job_id="job_multi_tier2",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Silent Multi",
+            workspace=ws_heal,
+        )
+    )
+    assert len(out_heal.clips) == 1
+    heal_probe = adapter._probe_clip_streams(ws_heal.resolve_artifact_path("clips_raw/clip_01.mp4"))
+    assert heal_probe["has_video"] is True
+    assert heal_probe["has_audio"] is True
+    assert 1.5 <= heal_probe["duration_sec"] <= 2.5
+
+    # (b) Genuinely mute multi-span video (audio_path=None) -> video-only concat succeeds cleanly
+    ws_mute = JobWorkspace(tmp_path / "jobs", "job_multi_mute")
+    ws_mute.ensure_dirs()
+    shutil.copy2(silent_mp4, ws_mute.resolve_upload_path("input.mp4"))
+    ws_mute.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_multi_mute",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Mute Multi",
+            duration_sec=4.0,
+            ingest_mode="audio_first",
+            audio_path=None,
+        ),
+    )
+    ws_mute.write_json_artifact("03_clips_plan.json", jump_plan)
+    out_mute = adapter.run(
+        BlockContext(
+            job_id="job_multi_mute",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Mute Multi",
+            workspace=ws_mute,
+        )
+    )
+    assert len(out_mute.clips) == 1
+    mute_probe = adapter._probe_clip_streams(ws_mute.resolve_artifact_path("clips_raw/clip_01.mp4"))
+    assert mute_probe["has_video"] is True
+    assert mute_probe["has_audio"] is False
+    assert 1.5 <= mute_probe["duration_sec"] <= 2.5
+
+    # (c) Mixed-audio multi-span (part 0 has audio, part 1 video-only) + 01_audio.mp3 -> falls back to video-only concat + Tier 2
+    av_mp4 = tmp_path / "av_multi.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=4.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0",
+            "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(av_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws_mixed = JobWorkspace(tmp_path / "jobs", "job_multi_mixed")
+    ws_mixed.ensure_dirs()
+    shutil.copy2(silent_mp4, ws_mixed.resolve_upload_path("input.mp4"))
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=520:duration=4.0",
+            "-c:a", "libmp3lame", "-b:a", "32k",
+            str(ws_mixed.resolve_artifact_path("01_audio.mp3")),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ws_mixed.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_multi_mixed",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Mixed Multi",
+            duration_sec=4.0,
+            ingest_mode="audio_first",
+            audio_path="01_audio.mp3",
+        ),
+    )
+    ws_mixed.write_json_artifact("03_clips_plan.json", jump_plan)
+    mixed_adapter = LiveClipFetcherAdapter(settings_provider=lambda: Settings())
+    orig_slice = mixed_adapter._slice_uploaded_segment
+
+    def mixed_slice(*, start_sec: float, target_mp4: Path, **kwargs: Any) -> None:
+        src = str(av_mp4) if start_sec < 1.0 else str(silent_mp4)
+        kwargs_fixed = {**kwargs, "source_input": src}
+        orig_slice(start_sec=start_sec, target_mp4=target_mp4, **kwargs_fixed)
+
+    monkeypatch.setattr(mixed_adapter, "_slice_uploaded_segment", mixed_slice)
+    out_mixed = mixed_adapter.run(
+        BlockContext(
+            job_id="job_multi_mixed",
+            source_type="uploaded_media",
+            source_uri="uploads/input.mp4",
+            title="Mixed Multi",
+            workspace=ws_mixed,
+        )
+    )
+    assert len(out_mixed.clips) == 1
+    mixed_probe = mixed_adapter._probe_clip_streams(
+        ws_mixed.resolve_artifact_path("clips_raw/clip_01.mp4")
+    )
+    assert mixed_probe["has_video"] is True
+    assert mixed_probe["has_audio"] is True
+    assert 1.5 <= mixed_probe["duration_sec"] <= 2.5
+
+
+def test_multi_span_validates_per_part_physical_duration_and_triggers_recovery_or_skip(
+    tmp_path: Path,
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_part_dur")
+    ws.ensure_dirs()
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_part_dur",
+            source_type="external_url",
+            source_uri="https://www.youtube.com/watch?v=partdur",
+            title="Part Duration Check",
+            duration_sec=300.0,
+            ingest_mode="audio_first",
+        ),
+    )
+    ws.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(
+            provider="gemini",
+            model="gemini-flash-latest",
+            target_max_clips=2,
+            clips=[
+                ClipCandidate(
+                    clip_id="clip_01",
+                    title="Recoverable Jump",
+                    hook="H1",
+                    virality_score=95,
+                    start=10.0,
+                    end=40.0,
+                    segment_ids=["S001", "S002"],
+                    spans=[
+                        ClipSpan(start=10.0, end=20.0, segment_ids=["S001"]),
+                        ClipSpan(start=30.0, end=40.0, segment_ids=["S002"]),
+                    ],
+                ),
+                ClipCandidate(
+                    clip_id="clip_02",
+                    title="Broken Jump",
+                    hook="H2",
+                    virality_score=90,
+                    start=50.0,
+                    end=80.0,
+                    segment_ids=["S003", "S004"],
+                    spans=[
+                        ClipSpan(start=50.0, end=60.0, segment_ids=["S003"]),
+                        ClipSpan(start=70.0, end=80.0, segment_ids=["S004"]),
+                    ],
+                ),
+                ClipCandidate(
+                    clip_id="clip_03",
+                    title="Reserve Clip",
+                    hook="H3",
+                    virality_score=85,
+                    start=100.0,
+                    end=115.0,
+                    segment_ids=["S005"],
+                ),
+            ],
+        ),
+    )
+
+    concat_calls: list[list[str]] = []
+    part_durations: dict[str, tuple[bool, float]] = {}
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0].endswith("ffprobe"):
+            p = Path(cmd[-1])
+            has_vid, dur = part_durations.get(p.name, (True, 20.0))
+            streams = [{"codec_type": "video"}, {"codec_type": "audio"}] if has_vid else [{"codec_type": "audio"}]
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"format": {"duration": str(dur)}, "streams": streams}),
+                stderr="",
+            )
+        if "-g" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://cdn.example/v.mp4\nhttps://cdn.example/a.m4a\n", stderr=""
+            )
+        if cmd[0] == "ffmpeg" and "-filter_complex" in cmd:
+            concat_calls.append(cmd)
+            out_path = Path(cmd[-1])
+            part_durations[out_path.name] = (True, 20.0)
+            out_path.write_bytes(b"STITCHED")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "ffmpeg":
+            out_path = Path(cmd[-1])
+            # clip_01 attempt 1 (remote stream slice): truncated part 1 (3.0s for 10.0s span)
+            if "clip_01_span_1" in out_path.name:
+                part_durations[out_path.name] = (True, 3.0)
+            elif "clip_01_span_0" in out_path.name:
+                part_durations[out_path.name] = (True, 10.0)
+            # clip_02 attempt 1: overlong part 0 (15.0s for 10.0s span)
+            elif "clip_02_span_0" in out_path.name:
+                part_durations[out_path.name] = (True, 15.0)
+            elif "clip_02_span_1" in out_path.name:
+                part_durations[out_path.name] = (True, 10.0)
+            elif "clip_03" in out_path.name:
+                part_durations[out_path.name] = (True, 15.0)
+            out_path.write_bytes(b"PART")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "yt-dlp" in Path(cmd[0]).name:
+            out_tpl = cmd[cmd.index("-o") + 1]
+            target = Path(out_tpl.replace("%(ext)s", "mp4"))
+            # clip_01 Tier 1 fallback recovers to accurate 10.0s per part
+            if "clip_01_span_" in target.name:
+                part_durations[target.name] = (True, 10.0)
+            # clip_02 Tier 1 fallback has missing video stream on part 1
+            elif "clip_02_span_0" in target.name:
+                part_durations[target.name] = (True, 10.0)
+            elif "clip_02_span_1" in target.name:
+                part_durations[target.name] = (False, 10.0)
+            target.write_bytes(b"YTDLP_PART")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    adapter = LiveClipFetcherAdapter(
+        settings_provider=lambda: Settings(),
+        cmd_runner=fake_cmd,
+    )
+    ctx = BlockContext(
+        job_id="job_part_dur",
+        source_type="external_url",
+        source_uri="https://www.youtube.com/watch?v=partdur",
+        title="Part Duration Check",
+        workspace=ws,
+        job_config=JobConfig(max_clips=2),
+        allow_source_cache=False,
+    )
+    out = adapter.run(ctx)
+
+    # clip_01 recovered on Tier 1, clip_02 skipped (neither attempt ran ffmpeg concat), reserve clip_03 used
+    assert [c.clip_id for c in out.clips] == ["clip_01", "clip_03"]
+    assert len(out.skipped_clips) == 1
+    assert out.skipped_clips[0].clip_id == "clip_02"
+    assert "clip_02_span_1" in out.skipped_clips[0].reason
+    assert len(concat_calls) == 1
+    assert any("clip_01" in arg for arg in concat_calls[0])
