@@ -20,9 +20,16 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Storage Layer | `kizoven-api/app/storage/` | Database persistence and media artifact storage. |
 | Image Processing | `kizoven-app/src/lib/canvas-upscaler.ts` | Browser-based image enhancement. |
 
-`kizoven-api` enforces first-party session authentication and strict per-user job and clip ownership (`D-009`). Frontend workspace session integration (`kizoven-app` and `kizoven-web`) and credit balances are not yet wired.
+`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Credit balances are not yet wired.
 
 ## Primary Flows
+
+### Authentication and Session Flow
+
+1. Unauthenticated visitors to `kizoven-app` workspace routes are redirected to `/login?next=<encoded_path>` by `WorkspaceAuthGuard`.
+2. Users sign up or sign in through `/api/auth/*` (Email + Password, plus env-configured Google OAuth PKCE), establishing an `HttpOnly` `kizoven_session` cookie and a companion non-sensitive `kizoven_auth_hint` cookie read by `kizoven-web`.
+3. `AuthSessionProvider` hydrates user identity via `GET /api/auth/me` and wires `UserAvatarMenu` logout to `POST /api/auth/logout`.
+4. `kizoven-app` sends browser credentials on `fetch` (`credentials: "include"`), SSE (`withCredentials: true`), and `kizoven-api` media artifact elements (`crossOrigin="use-credentials"`), while omitting credentials on direct external presigned object-storage uploads.
 
 ### Video Clipper
 

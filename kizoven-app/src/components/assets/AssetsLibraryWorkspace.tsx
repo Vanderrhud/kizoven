@@ -888,6 +888,7 @@ export function AssetsLibraryWorkspace() {
                   key={previewTarget.item.videoUrl}
                   src={previewTarget.item.videoUrl}
                   poster={previewTarget.item.posterUrl || undefined}
+                  crossOrigin="use-credentials"
                   controls
                   autoPlay
                   playsInline
@@ -1072,6 +1073,7 @@ function ClipAssetCard({
           <img
             src={posterUrl}
             alt={clip.title}
+            crossOrigin="use-credentials"
             loading="lazy"
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
           />

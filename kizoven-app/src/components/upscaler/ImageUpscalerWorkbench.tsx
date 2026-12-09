@@ -868,6 +868,7 @@ export function ImageUpscalerWorkbench() {
                         <img
                           src={poster.posterUrl}
                           alt={poster.title}
+                          crossOrigin="use-credentials"
                           className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                         />
                       </div>

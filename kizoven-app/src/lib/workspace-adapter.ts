@@ -1,3 +1,5 @@
+import type { AuthUser } from "./auth-api";
+
 export interface WorkspaceActiveJob {
   id: string;
   title: string;
@@ -5,9 +7,12 @@ export interface WorkspaceActiveJob {
 }
 
 export interface WorkspaceSessionSummary {
+  userId?: string;
   userName: string;
   userEmail: string;
   userInitials: string;
+  avatarUrl?: string | null;
+  authProviders?: string[];
   creditsRemaining: number;
   creditsMonthlyLimit: number;
   activeJob: WorkspaceActiveJob | null;
@@ -23,17 +28,39 @@ export const SUPPORTED_UI_LANGUAGES: readonly UiLanguageOption[] = [
   { code: "en", label: "English", available: true },
 ] as const;
 
+export function deriveUserInitials(name: string, email?: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  if (parts.length === 1 && parts[0].length > 0) {
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const emailLocal = (email || "").trim().split("@")[0]?.trim() || "";
+  if (emailLocal.length > 0) {
+    return emailLocal.slice(0, 2).toUpperCase();
+  }
+  return "KZ";
+}
+
 /**
- * Typed placeholder adapter for user profile, credit balance, and active job state.
- * Replaced by live Auth & Credit Ledger APIs in Stage #2 without refactoring shell components.
+ * Maps an authenticated user record into the workspace summary shape consumed
+ * by AppShell, UserAvatarMenu, AccountWorkspace, and BillingWorkspace.
  */
-export function getWorkspaceSummaryPlaceholder(): WorkspaceSessionSummary {
+export function buildWorkspaceSessionSummary(
+  user: AuthUser,
+  activeJob?: WorkspaceActiveJob | null
+): WorkspaceSessionSummary {
+  const userName = user.name.trim() || user.email;
   return {
-    userName: "Creator Account",
-    userEmail: "creator@kizoven.com",
-    userInitials: "CA",
+    userId: user.user_id,
+    userName,
+    userEmail: user.email,
+    userInitials: deriveUserInitials(userName, user.email),
+    avatarUrl: user.avatar_url,
+    authProviders: [...user.auth_providers],
     creditsRemaining: 240,
     creditsMonthlyLimit: 300,
-    activeJob: null,
+    activeJob: activeJob ?? null,
   };
 }

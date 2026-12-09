@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { LayoutGroup, motion } from "motion/react";
 import { useTranslations } from "next-intl";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { KizovenLogo } from "@/components/brand/KizovenLogo";
 import { UserAvatarMenu } from "@/components/layout/UserAvatarMenu";
 import { Button } from "@/components/ui/button";
@@ -27,10 +28,7 @@ import {
   DrawerTitle,
   DrawerTrigger,
 } from "@/components/ui/drawer";
-import {
-  getWorkspaceSummaryPlaceholder,
-  type WorkspaceSessionSummary,
-} from "@/lib/workspace-adapter";
+import type { WorkspaceSessionSummary } from "@/lib/workspace-adapter";
 import { cn } from "@/lib/utils";
 
 interface NavItemConfig {
@@ -63,6 +61,8 @@ function isRouteActive(pathname: string, item: NavItemConfig): boolean {
 interface SidebarContentProps {
   pathname: string;
   summary: WorkspaceSessionSummary;
+  onSignOut: () => void | Promise<void>;
+  signingOut: boolean;
   onNavigate?: () => void;
   onCollapseDesktop?: () => void;
   layoutNamespace: string;
@@ -71,6 +71,8 @@ interface SidebarContentProps {
 function SidebarContent({
   pathname,
   summary,
+  onSignOut,
+  signingOut,
   onNavigate,
   onCollapseDesktop,
   layoutNamespace,
@@ -221,7 +223,11 @@ function SidebarContent({
         )}
 
         <div className="border-t border-sidebar-border pt-2.5">
-          <UserAvatarMenu summary={summary} />
+          <UserAvatarMenu
+            summary={summary}
+            onSignOut={onSignOut}
+            signingOut={signingOut}
+          />
         </div>
       </div>
     </div>
@@ -238,7 +244,11 @@ export function AppShell({ children }: AppShellProps) {
   const [sidebarOpen, setSidebarOpen] = React.useState(true);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
 
-  const summary = React.useMemo(() => getWorkspaceSummaryPlaceholder(), []);
+  const { summary, signOut, signingOut } = useAuthSession();
+
+  if (!summary) {
+    return null;
+  }
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
@@ -255,6 +265,8 @@ export function AppShell({ children }: AppShellProps) {
         <SidebarContent
           pathname={pathname}
           summary={summary}
+          onSignOut={signOut}
+          signingOut={signingOut}
           onCollapseDesktop={() => setSidebarOpen(false)}
           layoutNamespace="desktop-sidebar"
         />
@@ -270,7 +282,12 @@ export function AppShell({ children }: AppShellProps) {
             </Link>
 
             <div className="flex items-center gap-2">
-              <UserAvatarMenu summary={summary} compact />
+              <UserAvatarMenu
+                summary={summary}
+                onSignOut={signOut}
+                signingOut={signingOut}
+                compact
+              />
               <Button
                 type="button"
                 variant="outline"
@@ -292,7 +309,12 @@ export function AppShell({ children }: AppShellProps) {
           </Link>
 
           <div className="flex items-center gap-2">
-            <UserAvatarMenu summary={summary} compact />
+            <UserAvatarMenu
+              summary={summary}
+              onSignOut={signOut}
+              signingOut={signingOut}
+              compact
+            />
             <Drawer
               open={drawerOpen}
               onOpenChange={setDrawerOpen}
@@ -334,6 +356,8 @@ export function AppShell({ children }: AppShellProps) {
                   <SidebarContent
                     pathname={pathname}
                     summary={summary}
+                    onSignOut={signOut}
+                    signingOut={signingOut}
                     onNavigate={() => setDrawerOpen(false)}
                     layoutNamespace="mobile-drawer"
                   />

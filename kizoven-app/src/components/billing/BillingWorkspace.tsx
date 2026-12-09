@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Badge } from "@/components/ui/badge";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { Button } from "@/components/ui/button";
@@ -27,7 +28,6 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { clipperApi } from "@/lib/clipper-api";
-import { getWorkspaceSummaryPlaceholder } from "@/lib/workspace-adapter";
 import type { JobSnapshot } from "@/types/clipper";
 
 function formatShortDate(iso: string): string {
@@ -73,16 +73,16 @@ export function BillingWorkspace() {
   const [loadingJobs, setLoadingJobs] = React.useState(true);
   const [usageError, setUsageError] = React.useState(false);
 
-  const summary = React.useMemo(() => getWorkspaceSummaryPlaceholder(), []);
+  const { summary } = useAuthSession();
+  const creditsRemaining = summary?.creditsRemaining ?? 240;
+  const creditsMonthlyLimit = summary?.creditsMonthlyLimit ?? 300;
   const creditPct =
-    summary.creditsMonthlyLimit > 0
+    creditsMonthlyLimit > 0
       ? Math.min(
           100,
           Math.max(
             0,
-            Math.round(
-              (summary.creditsRemaining / summary.creditsMonthlyLimit) * 100
-            )
+            Math.round((creditsRemaining / creditsMonthlyLimit) * 100)
           )
         )
       : 0;
@@ -194,7 +194,7 @@ export function BillingWorkspace() {
                     {t("creditsTitle")}
                   </span>
                   <span className="font-tabular font-semibold text-foreground">
-                    {summary.creditsRemaining} / {summary.creditsMonthlyLimit}
+                    {creditsRemaining} / {creditsMonthlyLimit}
                   </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-border">

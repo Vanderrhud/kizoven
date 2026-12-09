@@ -30,11 +30,15 @@ const emptySubscribe = () => () => {};
 
 interface UserAvatarMenuProps {
   summary: WorkspaceSessionSummary;
+  onSignOut: () => void | Promise<void>;
+  signingOut?: boolean;
   compact?: boolean;
 }
 
 export function UserAvatarMenu({
   summary,
+  onSignOut,
+  signingOut = false,
   compact = false,
 }: UserAvatarMenuProps) {
   const t = useTranslations("avatar");
@@ -156,7 +160,8 @@ export function UserAvatarMenu({
 
         <DropdownMenuItem
           variant="destructive"
-          onClick={() => toast.info(t("signedOutToast"))}
+          disabled={signingOut}
+          onClick={() => void onSignOut()}
           className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2"
         >
           <LogOut className="size-4" />

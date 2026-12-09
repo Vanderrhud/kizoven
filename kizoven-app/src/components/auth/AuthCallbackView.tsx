@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Button } from "@/components/ui/button";
 import {
   buildAuthRoute,
@@ -16,20 +17,50 @@ export function AuthCallbackView() {
   const t = useTranslations("auth");
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { refreshSession } = useAuthSession();
 
   const authError = searchParams.get("error")?.trim();
   const safeNext = sanitizeNextPath(searchParams.get("next"));
   const hasClipperHandoff = hasClipperUrlHandoff(safeNext);
+  const [callbackFailed, setCallbackFailed] = React.useState(false);
 
   React.useEffect(() => {
     if (authError) return;
-    const timer = window.setTimeout(() => {
-      router.replace(safeNext);
-    }, 1100);
-    return () => window.clearTimeout(timer);
-  }, [authError, router, safeNext]);
+    let cancelled = false;
 
-  if (authError) {
+    void (async () => {
+      const user = await refreshSession();
+      if (cancelled) return;
+      if (user) {
+        router.replace(safeNext);
+      } else {
+        setCallbackFailed(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authError, refreshSession, router, safeNext]);
+
+  const errorDescription = React.useMemo(() => {
+    switch (authError) {
+      case "oauth_denied":
+        return t("callbackDeniedBody");
+      case "oauth_state_invalid":
+        return t("callbackExpiredBody");
+      case "oauth_not_configured":
+        return t("callbackUnavailableBody");
+      case "account_disabled":
+        return t("callbackDisabledBody");
+      case "oauth_exchange_failed":
+        return t("callbackExchangeBody");
+      default:
+        return t("callbackErrorBody");
+    }
+  }, [authError, t]);
+
+  if (authError || callbackFailed) {
     const loginHref = buildAuthRoute("/login", {
       next: safeNext !== "/" ? safeNext : undefined,
     });
@@ -43,7 +74,7 @@ export function AuthCallbackView() {
             {t("callbackErrorTitle")}
           </h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            {t("callbackErrorBody")}
+            {errorDescription}
           </p>
         </div>
         <Button
@@ -73,14 +104,6 @@ export function AuthCallbackView() {
             : t("callbackDefaultBody")}
         </p>
       </div>
-
-      <Button
-        render={<Link href={safeNext} />}
-        variant="outline"
-        className="rounded-full"
-      >
-        {t("callbackContinueNow")}
-      </Button>
     </div>
   );
 }
