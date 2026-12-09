@@ -38,12 +38,15 @@ class LLMJsonResponse:
 
 
 def extract_json_dict(raw_text: str) -> dict[str, Any]:
-    """Strip optional markdown code fences and parse a JSON object payload."""
+    """Parse a JSON object payload, falling back to stripping markdown code fences."""
     cleaned = str(raw_text or "").strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1).strip()
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
+        if not fence_match:
+            raise
+        data = json.loads(fence_match.group(1).strip())
     if not isinstance(data, dict):
         raise ValueError("LLM response must be a JSON object")
     return data
@@ -110,10 +113,25 @@ class GeminiLLMClient(LLMProviderClient):
             resp = client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         body = resp.json()
-        candidates = body.get("candidates") or []
+        if not isinstance(body, dict):
+            raise ValueError(f"Gemini ({model}) returned non-dict response envelope")
+        raw_candidates = body.get("candidates")
+        candidates = [] if raw_candidates is None else raw_candidates
+        if not isinstance(candidates, list):
+            raise ValueError(f"Gemini ({model}) returned non-list candidates")
         if not candidates:
             raise RuntimeError(f"Gemini ({model}) returned no candidates")
-        parts = candidates[0].get("content", {}).get("parts") or []
+        first_candidate = candidates[0]
+        if not isinstance(first_candidate, dict):
+            raise ValueError(f"Gemini ({model}) returned non-dict candidate entry")
+        raw_content = first_candidate.get("content")
+        content = {} if raw_content is None else raw_content
+        if not isinstance(content, dict):
+            raise ValueError(f"Gemini ({model}) returned non-dict candidate content")
+        raw_parts = content.get("parts")
+        parts = [] if raw_parts is None else raw_parts
+        if not isinstance(parts, list):
+            raise ValueError(f"Gemini ({model}) returned non-list content parts")
         text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
         return extract_json_dict(text)
 
@@ -158,10 +176,28 @@ class OpenAICompatLLMClient(LLMProviderClient):
             resp = client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         body = resp.json()
-        choices = body.get("choices") or []
+        if not isinstance(body, dict):
+            raise ValueError(
+                f"OpenAI-compatible ({model}) returned non-dict response envelope"
+            )
+        raw_choices = body.get("choices")
+        choices = [] if raw_choices is None else raw_choices
+        if not isinstance(choices, list):
+            raise ValueError(f"OpenAI-compatible ({model}) returned non-list choices")
         if not choices:
             raise RuntimeError(f"OpenAI-compatible ({model}) returned no choices")
-        content = (choices[0].get("message") or {}).get("content")
+        first_choice = choices[0]
+        if not isinstance(first_choice, dict):
+            raise ValueError(
+                f"OpenAI-compatible ({model}) returned non-dict choice entry"
+            )
+        raw_message = first_choice.get("message")
+        message = {} if raw_message is None else raw_message
+        if not isinstance(message, dict):
+            raise ValueError(
+                f"OpenAI-compatible ({model}) returned non-dict choice message"
+            )
+        content = message.get("content")
         if isinstance(content, list):
             text = "".join(
                 str(part.get("text", ""))
@@ -306,6 +342,10 @@ class ResilientLLMRouter:
                         cfg=cfg,
                         http_client_factory=self.http_client_factory,
                     )
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            f"LLM provider '{target.provider}' ({target.model}) returned non-dict response"
+                        )
                     return LLMJsonResponse(
                         data=data,
                         provider=target.provider,

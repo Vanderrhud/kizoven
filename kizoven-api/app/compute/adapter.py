@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import io
 import json
+import logging
 import shutil
 import tarfile
 import tempfile
@@ -27,6 +30,8 @@ APP_ROOT_DIR = Path(__file__).resolve().parent.parent
 SANDBOX_APP_DIR = "/tmp/autoclipper"
 SANDBOX_BUNDLE_PATH = "/tmp/autoclipper_app.tar.gz"
 SANDBOX_COOKIES_PATH = "/tmp/autoclipper/cookies.txt"
+
+logger = logging.getLogger(__name__)
 
 
 class ComputeConfigurationError(RuntimeError):
@@ -189,6 +194,42 @@ class LocalComputeAdapter(ComputeAdapter):
     def max_sandboxes(self) -> int:
         return self._max
 
+    def _make_slot_releaser(self) -> Callable[[], None]:
+        released = False
+
+        def _release_slot() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._active -= 1
+                self._sem.release()
+
+        return _release_slot
+
+    @staticmethod
+    async def _run_in_thread_retaining_slot(
+        func: Callable[..., Any],
+        *args: Any,
+        on_deferred_release: Callable[[], None],
+    ) -> Any:
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        call = functools.partial(ctx.run, func, *args)
+        fut = loop.run_in_executor(None, call)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            def _release_on_exit(done_fut: asyncio.Future[Any]) -> None:
+                if not done_fut.cancelled():
+                    try:
+                        done_fut.exception()
+                    except Exception:
+                        pass
+                on_deferred_release()
+
+            fut.add_done_callback(_release_on_exit)
+            raise
+
     async def execute_block(
         self,
         block_name: str,
@@ -204,13 +245,22 @@ class LocalComputeAdapter(ComputeAdapter):
         )
         if on_block_start:
             on_block_start(block_name)
-        async with self._sem:
-            self._active += 1
+        await self._sem.acquire()
+        self._active += 1
+        release_slot = self._make_slot_releaser()
+        deferred_release = False
+        try:
             try:
-                await asyncio.to_thread(adapter.run, ctx)
-                _sync_workspace_artifacts_to_storage(ctx, storage)
-            finally:
-                self._active -= 1
+                await self._run_in_thread_retaining_slot(
+                    adapter.run, ctx, on_deferred_release=release_slot
+                )
+            except asyncio.CancelledError:
+                deferred_release = True
+                raise
+            _sync_workspace_artifacts_to_storage(ctx, storage)
+        finally:
+            if not deferred_release:
+                release_slot()
         if on_block_complete:
             on_block_complete(block_name)
 
@@ -224,24 +274,33 @@ class LocalComputeAdapter(ComputeAdapter):
         on_block_complete: Callable[[str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> None:
-        async with self._sem:
-            self._active += 1
-            try:
-                for block_name in block_names:
-                    if cancel_check and cancel_check():
-                        raise RuntimeError(f"Job {ctx.job_id} was cancelled")
-                    adapter = registry.get_active(block_name)
-                    _check_storage_prerequisites(
-                        ctx.job_id, adapter.required_artifacts, storage, ctx.workspace
+        await self._sem.acquire()
+        self._active += 1
+        release_slot = self._make_slot_releaser()
+        deferred_release = False
+        try:
+            for block_name in block_names:
+                if cancel_check and cancel_check():
+                    raise RuntimeError(f"Job {ctx.job_id} was cancelled")
+                adapter = registry.get_active(block_name)
+                _check_storage_prerequisites(
+                    ctx.job_id, adapter.required_artifacts, storage, ctx.workspace
+                )
+                if on_block_start:
+                    on_block_start(block_name)
+                try:
+                    await self._run_in_thread_retaining_slot(
+                        adapter.run, ctx, on_deferred_release=release_slot
                     )
-                    if on_block_start:
-                        on_block_start(block_name)
-                    await asyncio.to_thread(adapter.run, ctx)
-                    _sync_workspace_artifacts_to_storage(ctx, storage)
-                    if on_block_complete:
-                        on_block_complete(block_name)
-            finally:
-                self._active -= 1
+                except asyncio.CancelledError:
+                    deferred_release = True
+                    raise
+                _sync_workspace_artifacts_to_storage(ctx, storage)
+                if on_block_complete:
+                    on_block_complete(block_name)
+        finally:
+            if not deferred_release:
+                release_slot()
 
 
 class E2BSandboxComputeAdapter(ComputeAdapter):
@@ -310,15 +369,74 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
         return self._max
 
     @staticmethod
-    def _terminate_sandbox(sbx: Any) -> None:
+    def _terminate_sandbox(sbx: Any, *, raise_on_error: bool = False) -> bool:
         for method_name in ("kill", "close"):
             fn = getattr(sbx, method_name, None)
             if callable(fn):
                 try:
                     fn()
-                except Exception:
+                    return True
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to terminate E2B sandbox via %s(): %s",
+                        method_name,
+                        exc,
+                    )
+                    if raise_on_error:
+                        raise
+                    return False
+        return False
+
+    async def _spawn_sandbox(self) -> Any:
+        """Spawn a sandbox while ensuring cancellation never leaks a late-created VM."""
+        loop = asyncio.get_running_loop()
+        state_lock = threading.Lock()
+        cancelled = False
+        created_sbx: Any | None = None
+
+        def _create() -> Any:
+            nonlocal created_sbx
+            sbx = self._sandbox_factory()
+            with state_lock:
+                if cancelled:
+                    should_terminate = sbx is not None
+                else:
+                    created_sbx = sbx
+                    should_terminate = False
+            if should_terminate:
+                self._terminate_sandbox(sbx)
+                return None
+            return sbx
+
+        fut = loop.run_in_executor(None, _create)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            sbx_to_terminate: Any | None = None
+            with state_lock:
+                cancelled = True
+                if created_sbx is not None:
+                    sbx_to_terminate = created_sbx
+                    created_sbx = None
+            if sbx_to_terminate is not None:
+                try:
+                    await asyncio.shield(
+                        loop.run_in_executor(
+                            None, self._terminate_sandbox, sbx_to_terminate
+                        )
+                    )
+                except asyncio.CancelledError:
                     pass
-                return
+
+            def _consume_exception(done_fut: asyncio.Future[Any]) -> None:
+                if not done_fut.cancelled():
+                    try:
+                        done_fut.exception()
+                    except Exception:
+                        pass
+
+            fut.add_done_callback(_consume_exception)
+            raise
 
     def _prepare_sandbox_code(self, sbx: Any, cfg: Settings) -> None:
         bundle = build_app_code_bundle()
@@ -485,7 +603,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                 self._active += 1
                 sbx: Any | None = None
                 try:
-                    sbx = await asyncio.to_thread(self._sandbox_factory)
+                    sbx = await self._spawn_sandbox()
                     if hasattr(sbx, "set_timeout"):
                         desired_sbx_timeout = min(
                             self.timeout_sec, max(90, effective_timeout + 60)
@@ -503,9 +621,13 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                         timeout_sec=effective_timeout,
                     )
                 finally:
-                    if sbx is not None:
-                        await asyncio.to_thread(self._terminate_sandbox, sbx)
-                    self._active -= 1
+                    try:
+                        if sbx is not None:
+                            await asyncio.shield(
+                                asyncio.to_thread(self._terminate_sandbox, sbx)
+                            )
+                    finally:
+                        self._active -= 1
         except Exception as exc:
             err_detail = self._format_sandbox_error_detail(exc)
             if (
@@ -646,11 +768,15 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
     def cancel_job(self, job_id: str) -> bool:
         """Immediately terminate an active E2B sandbox belonging to `job_id`."""
         with self._sandbox_lock:
-            sbx = self._running_sandboxes.pop(job_id, None)
+            sbx = self._running_sandboxes.get(job_id)
         if sbx is None:
             return False
-        self._terminate_sandbox(sbx)
-        return True
+        terminated = self._terminate_sandbox(sbx, raise_on_error=True)
+        if terminated:
+            with self._sandbox_lock:
+                if self._running_sandboxes.get(job_id) is sbx:
+                    self._running_sandboxes.pop(job_id, None)
+        return terminated
 
     async def execute_media_batch(
         self,
@@ -677,7 +803,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     for b in block_names
                 )
                 if needs_sandbox:
-                    sbx = await asyncio.to_thread(self._sandbox_factory)
+                    sbx = await self._spawn_sandbox()
                     with self._sandbox_lock:
                         self._running_sandboxes[ctx.job_id] = sbx
                     await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
@@ -709,7 +835,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                         )
                     else:
                         if sbx is None:
-                            sbx = await asyncio.to_thread(self._sandbox_factory)
+                            sbx = await self._spawn_sandbox()
                             with self._sandbox_lock:
                                 self._running_sandboxes[ctx.job_id] = sbx
                             await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
@@ -768,11 +894,16 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     if on_block_complete:
                         on_block_complete(block_name)
             finally:
-                with self._sandbox_lock:
-                    self._running_sandboxes.pop(ctx.job_id, None)
-                if sbx is not None:
-                    await asyncio.to_thread(self._terminate_sandbox, sbx)
-                self._active -= 1
+                try:
+                    with self._sandbox_lock:
+                        if sbx is None or self._running_sandboxes.get(ctx.job_id) is sbx:
+                            self._running_sandboxes.pop(ctx.job_id, None)
+                    if sbx is not None:
+                        await asyncio.shield(
+                            asyncio.to_thread(self._terminate_sandbox, sbx)
+                        )
+                finally:
+                    self._active -= 1
 
 
 def create_compute_adapter(settings: Settings | None = None) -> ComputeAdapter:
