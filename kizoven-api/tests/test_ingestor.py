@@ -298,7 +298,8 @@ def test_external_url_audio_always_extracts_audio_treasures_and_context_captions
         if "--dump-single-json" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_info), stderr="")
         if "-f" in cmd:
-            raw_wav = ws.job_dir / "_raw_audio.wav"
+            out_tpl = cmd[cmd.index("-o") + 1]
+            raw_wav = Path(out_tpl.replace("%(ext)s", "wav"))
             subprocess.run(
                 ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0", str(raw_wav)],
                 check=True,
@@ -591,3 +592,152 @@ def test_cancellable_ingestor_terminates_sleeping_subprocess_within_5s(
         # Verify the child process in the process group was also terminated
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
+
+
+def test_parse_json3_captions_handles_null_and_invalid_timestamps() -> None:
+    # Null/non-numeric tStartMs events are skipped without aborting valid sibling cues;
+    # null/non-numeric dDurationMs falls back safely to minimum cue duration.
+    raw_json3 = {
+        "events": [
+            {"tStartMs": None, "dDurationMs": 2000, "segs": [{"utf8": "Skipped null start"}]},
+            {"tStartMs": True, "dDurationMs": 2000, "segs": [{"utf8": "Skipped bool start"}]},
+            {"tStartMs": "not-a-number", "dDurationMs": 2000, "segs": [{"utf8": "Skipped bad start"}]},
+            {"tStartMs": float("nan"), "dDurationMs": 2000, "segs": [{"utf8": "Skipped nan start"}]},
+            {"tStartMs": 1000, "dDurationMs": None, "segs": [{"utf8": "Valid cue null dur"}]},
+            {"tStartMs": 3000, "dDurationMs": "bad", "segs": [{"utf8": "Valid cue bad dur"}, {"utf8": None}]},
+        ]
+    }
+    artifact = parse_json3_captions(
+        raw_json3, language="en", is_auto_generated=True, source_duration_sec=10.0
+    )
+    assert artifact is not None
+    assert len(artifact.segments) == 2
+    assert artifact.segments[0].text == "Valid cue null dur"
+    assert artifact.segments[0].start == 1.0
+    assert artifact.segments[0].end == 1.1
+    assert artifact.segments[1].text == "Valid cue bad dur"
+    assert artifact.segments[1].start == 3.0
+    assert artifact.segments[1].end == 3.1
+
+    # All events having null tStartMs returns None rather than raising
+    all_null = {
+        "events": [
+            {"tStartMs": None, "dDurationMs": None, "segs": [{"utf8": "Only null start"}]},
+        ]
+    }
+    assert (
+        parse_json3_captions(
+            all_null, language="en", is_auto_generated=False, source_duration_sec=10.0
+        )
+        is None
+    )
+    assert (
+        parse_json3_captions(
+            None, language="en", is_auto_generated=False, source_duration_sec=10.0  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+def test_try_fetch_captions_degrades_gracefully_on_parse_error_during_ingest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_cap_err")
+    ws.ensure_dirs()
+    fake_info = {
+        "title": "Caption Parse Error Resilience",
+        "duration": 25.0,
+        "width": 1280,
+        "height": 720,
+        "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://captions.example/bad.json3"}]},
+    }
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--dump-single-json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_info), stderr="")
+        if "-f" in cmd:
+            out_tpl = cmd[cmd.index("-o") + 1]
+            raw_wav = Path(out_tpl.replace("%(ext)s", "wav"))
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0", str(raw_wav)],
+                check=True,
+                capture_output=True,
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, **kwargs)
+
+    def boom_parse(*args: Any, **kwargs: Any) -> Any:
+        raise TypeError("unexpected json3 structure")
+
+    monkeypatch.setattr("app.blocks.ingestor.parse_json3_captions", boom_parse)
+    adapter = LiveIngestorAdapter(
+        cmd_runner=fake_cmd,
+        http_get=lambda url, timeout: json.dumps({"events": []}),
+        dns_resolver=_fake_public_dns,
+    )
+    ctx = BlockContext(
+        job_id="job_cap_err",
+        source_type="external_url",
+        source_uri="https://example.com/watch?v=cap_err",
+        title=None,
+        workspace=ws,
+    )
+    meta = adapter.run(ctx)
+    assert meta.audio_path == "01_audio.mp3"
+    assert meta.caption_path is None
+    assert ws.has_artifact("01_audio.mp3")
+    assert not ws.has_artifact("01_captions.json")
+
+
+def test_download_external_audio_isolates_per_attempt_temp_dirs(tmp_path: Path) -> None:
+    ws = JobWorkspace(tmp_path, "job_raw_iso")
+    ws.ensure_dirs()
+
+    # Pre-existing stale _raw_audio.* file in job_dir must be ignored
+    stale_raw = ws.job_dir / "_raw_audio.wav"
+    stale_raw.write_bytes(b"NOT_AN_AUDIO_FILE")
+
+    seen_out_dirs: list[Path] = []
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "-f" in cmd:
+            out_tpl = cmd[cmd.index("-o") + 1]
+            raw_path = Path(out_tpl.replace("%(ext)s", "wav"))
+            seen_out_dirs.append(raw_path.parent)
+            assert raw_path.parent != ws.job_dir
+            assert raw_path.parent.parent == ws.job_dir
+            assert raw_path.parent.name.startswith(".tmp_raw_audio_")
+            if len(seen_out_dirs) == 1:
+                # First attempt succeeds
+                subprocess.run(
+                    ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0", str(raw_path)],
+                    check=True,
+                    capture_output=True,
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            # Second attempt writes a partial/empty-stream file and fails extraction
+            raw_path.write_bytes(b"CORRUPT")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, **kwargs)
+
+    adapter = LiveIngestorAdapter(cmd_runner=fake_cmd, dns_resolver=_fake_public_dns)
+    ctx = BlockContext(
+        job_id="job_raw_iso",
+        source_type="external_url",
+        source_uri="https://example.com/watch?v=iso",
+        title=None,
+        workspace=ws,
+    )
+    output_mp3 = ws.resolve_artifact_path("01_audio.mp3")
+
+    assert adapter._download_external_audio(ctx, "https://example.com/watch?v=iso", output_mp3) is True
+    assert output_mp3.is_file()
+    assert stale_raw.exists()  # stale file untouched and ignored
+
+    with pytest.raises(RuntimeError, match="ffmpeg audio extraction failed"):
+        adapter._download_external_audio(ctx, "https://example.com/watch?v=iso", output_mp3)
+
+    assert len(seen_out_dirs) == 2
+    assert seen_out_dirs[0] != seen_out_dirs[1]
+    assert not any(p.name.startswith(".tmp_raw_audio_") for p in ws.job_dir.iterdir())
