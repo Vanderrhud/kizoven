@@ -25,6 +25,7 @@ from app.blocks.stubs import (
 from app.compute.adapter import (
     ComputeConfigurationError,
     E2BSandboxComputeAdapter,
+    LocalComputeAdapter,
     build_app_code_bundle,
     create_compute_adapter,
 )
@@ -1053,5 +1054,246 @@ async def test_e2b_probe_external_url_auto_mode_bot_block_falls_back_to_vps() ->
     # Still only 1 host call from the auto mode test above
     assert len(host_calls) == 1
     assert sandbox_only_adapter.active_sandboxes == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry_point", ["execute_block", "probe_external_url"])
+async def test_e2b_sandbox_factory_cancellation_terminates_leaked_sandbox(
+    tmp_path: Path, entry_point: str
+) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    killed_event = threading.Event()
+    killed: list[str] = []
+
+    class FakeSandbox:
+        def __init__(self) -> None:
+            self.files = SimpleNamespace(write=lambda *_a, **_kw: None)
+            self.commands = SimpleNamespace(
+                run=lambda *_a, **_kw: SimpleNamespace(exit_code=0, stdout="", stderr="")
+            )
+
+        def kill(self) -> None:
+            killed.append("killed")
+            killed_event.set()
+
+    def slow_factory() -> FakeSandbox:
+        entered.set()
+        assert release.wait(timeout=3.0)
+        return FakeSandbox()
+
+    adapter = E2BSandboxComputeAdapter(
+        api_key="e2b_test_key",
+        fetcher_execution_mode="sandbox",
+        settings=Settings(
+            _env_file=None,
+            compute_backend="e2b",
+            e2b_api_key="e2b_test_key",
+            storage_backend="local",
+        ),
+        sandbox_factory=slow_factory,
+    )
+
+    if entry_point == "execute_block":
+        reg = _build_stub_registry()
+        storage = LocalStorageAdapter(tmp_path / "jobs")
+        ws = JobWorkspace(tmp_path / "jobs", "job_factory_cancel")
+        ws.ensure_dirs()
+        ctx = BlockContext(
+            job_id="job_factory_cancel",
+            source_type="youtube_url",
+            source_uri="https://youtu.be/cancel",
+            title="Factory Cancel",
+            workspace=ws,
+        )
+        task = asyncio.create_task(adapter.execute_block("ingestor", ctx, reg, storage))
+    else:
+        class UnusedIngestor:
+            def probe_external_url(self, raw_url: str) -> dict[str, Any]:
+                raise AssertionError(f"Host ingestor should not be called for {raw_url}")
+
+        task = asyncio.create_task(
+            adapter.probe_external_url(
+                "https://youtu.be/cancel", ingestor=UnusedIngestor(), timeout_sec=15
+            )
+        )
+
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert adapter.active_sandboxes == 0
+    release.set()
+    assert await asyncio.to_thread(killed_event.wait, 2.0)
+    assert killed == ["killed"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["execute_block", "execute_media_batch"])
+async def test_local_compute_adapter_retains_semaphore_until_worker_thread_exits_on_cancel(
+    tmp_path: Path, method: str
+) -> None:
+    import threading
+    from app.blocks.base import BlockAdapter
+    from app.contracts.schemas import MetaArtifact
+
+    t1_entered = threading.Event()
+    t1_release = threading.Event()
+    t1_exited = threading.Event()
+    t2_entered = threading.Event()
+    state_lock = threading.Lock()
+    active_threads = 0
+    peak_threads = 0
+
+    class BlockingIngestor(BlockAdapter):
+        block_name = "ingestor"
+        adapter_name = "blocking_ingestor"
+        description = "blocking test ingestor"
+        mode = "stub"
+        required_artifacts = ()
+        output_artifact = "01_meta.json"
+
+        def run(self, ctx: BlockContext) -> MetaArtifact:
+            nonlocal active_threads, peak_threads
+            with state_lock:
+                active_threads += 1
+                peak_threads = max(peak_threads, active_threads)
+            try:
+                if ctx.job_id == "job_local_1":
+                    t1_entered.set()
+                    assert t1_release.wait(timeout=3.0)
+                else:
+                    t2_entered.set()
+                meta = MetaArtifact(
+                    job_id=ctx.job_id,
+                    source_type=ctx.source_type,
+                    source_uri=ctx.source_uri,
+                    title=ctx.title or "Local Test",
+                    duration_sec=120.0,
+                    ingest_mode="audio_first",
+                )
+                ctx.workspace.write_json_artifact("01_meta.json", meta)
+                return meta
+            finally:
+                with state_lock:
+                    active_threads -= 1
+                if ctx.job_id == "job_local_1":
+                    t1_exited.set()
+
+    reg = _build_stub_registry()
+    reg.register(BlockingIngestor(), activate=True)
+    storage = LocalStorageAdapter(tmp_path / "jobs")
+    adapter = LocalComputeAdapter(max_concurrent=1)
+
+    def make_ctx(job_id: str) -> BlockContext:
+        ws = JobWorkspace(tmp_path / "jobs", job_id)
+        ws.ensure_dirs()
+        return BlockContext(
+            job_id=job_id,
+            source_type="youtube_url",
+            source_uri=f"https://youtu.be/{job_id}",
+            title=job_id,
+            workspace=ws,
+        )
+
+    ctx1 = make_ctx("job_local_1")
+    ctx2 = make_ctx("job_local_2")
+
+    async def run_job(ctx: BlockContext) -> None:
+        if method == "execute_block":
+            await adapter.execute_block("ingestor", ctx, reg, storage)
+        else:
+            await adapter.execute_media_batch(("ingestor",), ctx, reg, storage)
+
+    task1 = asyncio.create_task(run_job(ctx1))
+    assert await asyncio.to_thread(t1_entered.wait, 2.0)
+
+    task2 = asyncio.create_task(run_job(ctx2))
+    await asyncio.sleep(0.02)
+    assert not t2_entered.is_set()
+
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    await asyncio.sleep(0.05)
+    assert adapter.active_sandboxes == 1
+    assert not t2_entered.is_set()
+
+    t1_release.set()
+    assert await asyncio.to_thread(t1_exited.wait, 2.0)
+    await task2
+
+    assert t2_entered.is_set()
+    assert peak_threads == 1
+    assert adapter.active_sandboxes == 0
+    assert storage.exists("job_local_2", "01_meta.json")
+
+
+@pytest.mark.anyio
+async def test_e2b_cancel_job_surfaces_kill_failure_and_allows_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    kill_attempts = 0
+    reg = _build_stub_registry()
+    storage = LocalStorageAdapter(tmp_path / "jobs")
+    ws = JobWorkspace(tmp_path / "jobs", "job_e2b_cancel_fail")
+    ws.ensure_dirs()
+    ctx = BlockContext(
+        job_id="job_e2b_cancel_fail",
+        source_type="youtube_url",
+        source_uri="https://youtu.be/cancel-fail",
+        title="Cancel Fail Test",
+        workspace=ws,
+    )
+
+    class FakeCommands:
+        def run(self, cmd: str, **_kwargs: Any) -> SimpleNamespace:
+            if cmd.startswith("mkdir -p"):
+                return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            started.set()
+            release.wait(timeout=3.0)
+            return SimpleNamespace(exit_code=1, stdout="", stderr="killed")
+
+    class FlakyKillSandbox:
+        def __init__(self) -> None:
+            self.files = SimpleNamespace(write=lambda *_a, **_kw: None)
+            self.commands = FakeCommands()
+
+        def kill(self) -> None:
+            nonlocal kill_attempts
+            kill_attempts += 1
+            if kill_attempts == 1:
+                raise RuntimeError("e2b api 503 during kill")
+            release.set()
+
+    adapter = E2BSandboxComputeAdapter(
+        api_key="test-key",
+        sandbox_factory=FlakyKillSandbox,
+    )
+
+    task = asyncio.create_task(adapter.execute_block("ingestor", ctx, reg, storage))
+    assert await asyncio.to_thread(started.wait, 2.0)
+
+    with caplog.at_level(logging.WARNING, logger="app.compute.adapter"):
+        with pytest.raises(RuntimeError, match="e2b api 503 during kill"):
+            adapter.cancel_job("job_e2b_cancel_fail")
+
+    assert any("Failed to terminate E2B sandbox via kill()" in r.message for r in caplog.records)
+    assert adapter.cancel_job("job_e2b_cancel_fail") is True
+    assert kill_attempts == 2
+
+    with pytest.raises(RuntimeError):
+        await task
+    assert adapter.cancel_job("job_e2b_cancel_fail") is False
+
 
 

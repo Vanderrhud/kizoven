@@ -8,6 +8,7 @@ import pytest
 
 from app.config import Settings
 from app.llm.adapter import (
+    GeminiLLMClient,
     LLMConfigurationError,
     LLMProviderClient,
     LLMTarget,
@@ -263,3 +264,170 @@ def test_router_raises_actionable_error_without_credentials() -> None:
     router = ResilientLLMRouter()
     with pytest.raises(LLMConfigurationError, match="GEMINI_API_KEY"):
         router.generate_json(system_prompt="SYS", user_prompt="USR", cfg=cfg)
+
+
+def test_extract_json_dict_parses_raw_json_before_markdown_fence_regex() -> None:
+    embedded_fence_payload = json.dumps(
+        {
+            "clips": [{"title": "Outer"}],
+            "notes": 'Example:\n```json\n{"nested": true}\n```',
+        }
+    )
+    parsed = extract_json_dict(embedded_fence_payload)
+    assert parsed["clips"] == [{"title": "Outer"}]
+    assert "nested" not in parsed
+
+    # Valid non-dict JSON containing a fenced dict string must raise ValueError,
+    # not fall through to the markdown-fence regex.
+    with pytest.raises(ValueError, match="JSON object"):
+        extract_json_dict(json.dumps('```json\n{"nested": true}\n```'))
+
+    with pytest.raises(ValueError, match="JSON object"):
+        extract_json_dict("[1, 2, 3]")
+
+    fenced_with_prose = (
+        'Here is the JSON result:\n```json\n{"clips": [{"title": "Fenced"}]}\n```\nDone.'
+    )
+    assert extract_json_dict(fenced_with_prose) == {"clips": [{"title": "Fenced"}]}
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        [],
+        "not-an-object",
+        None,
+        {"candidates": "not-a-list"},
+        {"candidates": ["not-a-dict"]},
+        {"candidates": [{"content": "not-a-dict"}]},
+        {"candidates": [{"content": {"parts": "not-a-list"}}]},
+    ],
+)
+def test_gemini_client_rejects_malformed_envelope_with_value_error(
+    envelope: Any,
+) -> None:
+    cfg = Settings(_env_file=None, gemini_api_key="gem_key")
+    client = GeminiLLMClient()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=envelope)
+
+    with pytest.raises(ValueError):
+        client.generate_json(
+            system_prompt="SYS",
+            user_prompt="USR",
+            model="gemini-flash-latest",
+            timeout_sec=10.0,
+            cfg=cfg,
+            http_client_factory=_client_factory(handler),
+        )
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        [],
+        123,
+        None,
+        {"choices": "not-a-list"},
+        {"choices": ["not-a-dict"]},
+        {"choices": [{"message": "not-a-dict"}]},
+    ],
+)
+def test_openai_compat_client_rejects_malformed_envelope_with_value_error(
+    envelope: Any,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        openai_compat_api_key="oa_key",
+        openai_compat_base_url="https://api.example.com/v1",
+        openai_compat_model="gpt-4o-mini",
+    )
+    client = OpenAICompatLLMClient()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=envelope)
+
+    with pytest.raises(ValueError):
+        client.generate_json(
+            system_prompt="SYS",
+            user_prompt="USR",
+            model="gpt-4o-mini",
+            timeout_sec=10.0,
+            cfg=cfg,
+            http_client_factory=_client_factory(handler),
+        )
+
+
+def test_router_fails_over_on_non_dict_llm_response_envelopes() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "gemini-flash-latest:generateContent" in url:
+            return httpx.Response(200, json=["unexpected", "list"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({"clips": [{"title": "Recovered"}]})
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        gemini_api_key="gem_key",
+        openai_compat_api_key="oa_key",
+        openai_compat_base_url="https://api.example.com/v1",
+        curator_llm_chain="gemini:gemini-flash-latest,openai_compat:gpt-4o-mini",
+    )
+    router = ResilientLLMRouter(
+        http_client_factory=_client_factory(handler),
+        sleep_fn=lambda _s: None,
+    )
+    resp = router.generate_json(system_prompt="SYS", user_prompt="USR", cfg=cfg)
+    assert resp.provider == "openai_compat"
+    assert resp.model == "gpt-4o-mini"
+    assert resp.data == {"clips": [{"title": "Recovered"}]}
+    assert len(calls) == 2
+
+    class NonDictClient(LLMProviderClient):
+        provider_name = "bad_stub"
+
+        def is_configured(self, cfg: Settings) -> bool:
+            return True
+
+        def generate_json(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            model: str,
+            timeout_sec: float,
+            cfg: Settings,
+            http_client_factory: Callable[[float], httpx.Client],
+        ) -> dict[str, Any]:
+            return ["not", "a", "dict"]  # type: ignore[return-value]
+
+    custom_router = ResilientLLMRouter(
+        http_client_factory=_client_factory(handler),
+        sleep_fn=lambda _s: None,
+    )
+    custom_router.register_provider(NonDictClient())
+    cfg_custom = Settings(
+        _env_file=None,
+        openai_compat_api_key="oa_key",
+        openai_compat_base_url="https://api.example.com/v1",
+        curator_llm_chain="bad_stub:broken,openai_compat:gpt-4o-mini",
+    )
+    resp_custom = custom_router.generate_json(
+        system_prompt="SYS", user_prompt="USR", cfg=cfg_custom
+    )
+    assert resp_custom.provider == "openai_compat"
+    assert resp_custom.data == {"clips": [{"title": "Recovered"}]}
