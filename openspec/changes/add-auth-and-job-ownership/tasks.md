@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. Backend Auth, Session Store, and Job Ownership (`kizoven-api`)
+
+- [ ] 1.1 Add auth and Google OAuth configuration fields (`auth_session_ttl_days`, `auth_cookie_name`, `auth_hint_cookie_name`, `auth_cookie_domain`, `auth_cookie_secure`, `auth_cookie_samesite`, `auth_app_base_url`, `google_client_id`, `google_client_secret`, `google_oauth_redirect_uri`) in `kizoven-api/app/config.py` and document them in `kizoven-api/.env.example`; verify settings validation loads cleanly via Python unit check.
+- [ ] 1.2 Create `kizoven-api/app/auth/passwords.py` (stdlib `scrypt` salted password hashing + constant-time verification) and PostgreSQL auth schema/store (`users`, `auth_identities`, `auth_sessions`, `oauth_states` in `kizoven-api/app/auth/store.py` wired into startup DB initialization), plus user-scoped job lookup/deduplication queries in `kizoven-api/app/storage/db.py`; verify schema creation, password verification, and session lifecycle in `kizoven-api/tests/test_auth.py`.
+- [ ] 1.3 Create `kizoven-api/app/auth/google.py` (env-configured Google OAuth2 Authorization Code + PKCE helper + `httpx` token/userinfo exchange), `kizoven-api/app/auth/dependencies.py` (`get_current_user`, `get_optional_user`, and `Origin`/`Referer` CSRF check on cookie-authenticated mutations), and `kizoven-api/app/auth/routes.py` (`/api/auth/providers`, `/signup`, `/login`, `/logout`, `/me`, `/google/start`, `/google/callback`), mounting the router in `kizoven-api/app/main.py`; verify all auth endpoints, PKCE state replay protection, and CSRF origin rejection with mocked Google responses in `kizoven-api/tests/test_auth.py`.
+- [ ] 1.4 Enforce `get_current_user` authentication and strict `job.user_id == current_user.user_id` ownership across `/api/probe`, `POST/GET /api/jobs`, `GET /api/clips`, and all `/api/jobs/{job_id}*` endpoints in `kizoven-api/app/api/routes.py` (ignoring client-supplied `user_id`, scoping deduplication and `1 User = 1 Active Job` per authenticated user, and returning `404` for foreign or `user_id IS NULL` rows), update `kizoven-api/tests/test_api.py` fixtures to authenticate, and verify `401`/`404`/isolation coverage plus full `pytest` pass across `kizoven-api/tests/`.
+- [ ] 1.5 Update `README.md` (auth environment variables and local host-matching note) and `docs/living/ARCHITECTURE.md` backend auth description for Phase 1.
+
+## 2. Frontend Live Auth and Credential Wiring (`kizoven-app` and `kizoven-web`)
+
+- [ ] 2.1 Add `kizoven-app/src/lib/auth-api.ts` and a client session context/provider wiring `GET /api/auth/me`, `GET /api/auth/providers`, `POST /api/auth/signup`, `POST /api/auth/login`, and `POST /api/auth/logout` with `credentials: "include"`, replacing `getWorkspaceSummaryPlaceholder()` usage in `AppShell.tsx`, `UserAvatarMenu.tsx`, and workspace pages with live user identity and real logout; verify TypeScript checks and unit tests for auth route/state helpers pass.
+- [ ] 2.2 Gate `(workspace)/layout.tsx` routes behind authenticated session resolution (redirecting unauthenticated visitors to `/login?next=<encoded_path>`), wire live Email + Password and env-driven Google OAuth in `AuthFormCard.tsx` (hiding Magic Link UI) and `AuthCallbackView.tsx`, and update `kizoven-app/messages/en.json` copy; verify `npm run check` (`typecheck`, `lint`, `format:check`, `spell:check`, `copy:check`, `prose:check`) passes cleanly.
+- [ ] 2.3 Update `kizoven-app/src/lib/clipper-api.ts` (`credentials: "include"` on API `fetch` and `/upload-local`, never on external presigned PUT URLs; `withCredentials: true` on `EventSource`) and media players (`crossOrigin="use-credentials"` when loading `kizoven-api` video/poster artifacts), plus align `kizoven-web/src/lib/auth-hint.ts` with `kizoven_auth_hint`; verify `kizoven-app` and `kizoven-web` `npm run check`, unit tests, and `npm run build` pass.
+- [ ] 2.4 Update `docs/living/ARCHITECTURE.md` frontend auth/workspace flow description and verify login, workspace redirect guard, logout, and responsive desktop + mobile (`375px`) UI in Playwright against local dev servers.
+
+## Workflow follow-up
+
+- Run `openspec verify add-auth-and-job-ownership` after Phases 1 and 2 complete.
+- Archive the completed change via `openspec archive add-auth-and-job-ownership` and commit locally.

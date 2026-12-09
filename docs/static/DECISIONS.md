@@ -55,4 +55,12 @@
 - Rationale: Keep `docs/` minimal for macro product context, architecture, and decisions while using OpenSpec for per-change proposals, deltas, tasks, and verification across compatible workspace agents (such as Antigravity and Codex).
 - Boundaries: Do not duplicate macro context or architectural decisions inside `openspec/`; reference `docs/` from `openspec/config.yaml`.
 
+### D-009 — First-Party Session Authentication in `kizoven-api`
+
+- Date: 2026-12-09
+- Decision: Implement first-party authentication and session management in `kizoven-api` backed by PostgreSQL (`D-005`) using `HttpOnly` opaque session cookies, starting with Email + Password and env-configured Google OAuth (PKCE), with strict backend API authorization and per-user job ownership enforcement.
+- Rationale: Avoids per-MAU vendor lock-in (`D-007`), natively authenticates browser `fetch`, SSE (`EventSource`), and media artifact requests via `HttpOnly` cookies, and keeps users, sessions, jobs, and future credit ledgers inside a single ACID PostgreSQL boundary.
+- Considered alternatives: Authentication in `kizoven-app` (Better Auth / Auth.js) with JWT verification in `kizoven-api`; managed authentication SaaS (Clerk / Amazon Cognito).
+- Boundaries: Email verification and magic-link login are deferred until an email delivery adapter is configured.
+
 ## Inactive

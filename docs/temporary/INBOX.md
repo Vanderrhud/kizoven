@@ -15,7 +15,7 @@
 
 ### Parked — Product, Auth & Infrastructure
 
-- 2026-12-06 — Investigate authentication, API authorization, and job ownership enforcement.
+- 2026-12-09 — [AUTH-2] Frontend live auth & credential wiring (kizoven-app, kizoven-web): implement Phase 2 (tasks 2.1-2.4) of openspec/changes/add-auth-and-job-ownership/ (auth-api.ts, session context & workspace auth guard, live AuthFormCard/AuthCallbackView hiding Magic Link, AppShell/UserAvatarMenu logout, credentialed clipper-api.ts fetch/EventSource/media crossOrigin, kizoven-web auth-hint.ts alignment, docs/living/ARCHITECTURE.md update, tests, npm run check, npm run build, and Playwright verification).
 - 2026-12-06 — Investigate backend integration for account management and credits.
 - 2026-12-07 — Evaluate dedicated yt-dlp proxy (YTDLP_PROXY) for live SaaS launch (external URL probing is routed through E2B sandbox for pre-production).
 - 2026-12-06 — Evaluate hosting providers and deployment topology.
