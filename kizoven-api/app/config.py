@@ -95,6 +95,18 @@ class Settings(BaseSettings):
     modal_token_id: str = ""
     modal_token_secret: str = ""
 
+    # First-party authentication & Google OAuth (PKCE)
+    auth_session_ttl_days: int = 14
+    auth_cookie_name: str = "kizoven_session"
+    auth_hint_cookie_name: str = "kizoven_auth_hint"
+    auth_cookie_domain: str = ""
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_app_base_url: str = "http://localhost:3011"
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_oauth_redirect_uri: str = ""
+
 
 def get_settings() -> Settings:
     """Return a fresh Settings instance from the current environment."""

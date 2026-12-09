@@ -427,6 +427,20 @@ class JobRepository:
                 return None
             return self._hydrate_job(conn, row)
 
+    def get_job_for_user(self, job_id: str, user_id: str) -> dict[str, Any] | None:
+        """Fetch a single job strictly owned by `user_id`."""
+        clean_uid = (user_id or "").strip()
+        if not clean_uid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = %s AND user_id = %s",
+                (job_id, clean_uid),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._hydrate_job(conn, row)
+
     def has_active_job_for_user(
         self, user_id: str, *, exclude_job_id: str | None = None
     ) -> bool:
@@ -868,7 +882,12 @@ class JobRepository:
     ) -> list[dict[str, Any]]:
         """Query `job_clips` fast-history rows directly from PostgreSQL."""
         with self._connect() as conn:
-            if job_id:
+            if job_id and user_id:
+                rows = conn.execute(
+                    "SELECT * FROM job_clips WHERE job_id = %s AND user_id = %s ORDER BY clip_id ASC",
+                    (job_id, user_id),
+                ).fetchall()
+            elif job_id:
                 rows = conn.execute(
                     "SELECT * FROM job_clips WHERE job_id = %s ORDER BY clip_id ASC",
                     (job_id,),
@@ -892,12 +911,27 @@ class JobRepository:
             )
             return (cur.rowcount or 0) > 0
 
-    def delete_job_if_inactive(self, job_id: str, *, in_memory_active: bool = False) -> bool:
+    def delete_job_if_inactive(
+        self,
+        job_id: str,
+        *,
+        in_memory_active: bool = False,
+        user_id: str | None = None,
+    ) -> bool:
         """Delete only if there is no active work after acquiring the job lock."""
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
-            ).fetchone()
+            if user_id is not None:
+                clean_uid = user_id.strip()
+                if not clean_uid:
+                    return False
+                row = conn.execute(
+                    "SELECT status FROM jobs WHERE job_id = %s AND user_id = %s FOR UPDATE",
+                    (job_id, clean_uid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+                ).fetchone()
             if row is None:
                 return False
             if (
@@ -915,7 +949,13 @@ class JobRepository:
                 raise JobActiveError(
                     "Cannot delete an active (queued or running) job; cancel it first."
                 )
-            cur = conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
+            if user_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM jobs WHERE job_id = %s AND user_id = %s",
+                    (job_id, user_id.strip()),
+                )
+            else:
+                cur = conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
             return (cur.rowcount or 0) > 0
 
     @staticmethod
