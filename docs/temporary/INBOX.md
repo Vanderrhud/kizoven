@@ -35,7 +35,6 @@
 
 ## Done
 
-- 2026-12-08 — [UI / P0-2] Clipper UI edit & rerender safety (kizoven-app/src/components/clipper/): handle deduplicated createJob responses before upload/enqueue/delete, send single rerenderClip request instead of PATCH-then-rerender so required_blocks delta is preserved, preserve saved word_edits outside active trim window, stabilize ClipQuickEditDrawer onClose callback to prevent SSE reloads wiping drafts, serialize SSE vs fallback polling with stale-response cancellation, and surface retryable errors when 03_clips_plan.json fails to load in review pause.
 
 
 ## Blocked
