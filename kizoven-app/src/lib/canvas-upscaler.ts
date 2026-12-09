@@ -1,3 +1,4 @@
+import { isApiRequestUrl } from "@/lib/clipper-api";
 import type {
   UpscaleFormat,
   UpscalePreset,
@@ -32,7 +33,9 @@ function estimateDataUrlBytes(dataUrl: string): number {
 function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = "anonymous";
+    if (!src.startsWith("data:")) {
+      img.crossOrigin = isApiRequestUrl(src) ? "use-credentials" : "anonymous";
+    }
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error("Could not decode image"));
     img.src = src;

@@ -510,6 +510,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
                         <video
                           src={videoUrl}
                           poster={posterUrl ?? undefined}
+                          crossOrigin="use-credentials"
                           controls
                           autoPlay
                           playsInline
@@ -523,6 +524,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
                             <img
                               src={posterUrl}
                               alt={clip.title}
+                              crossOrigin="use-credentials"
                               loading="lazy"
                               className="h-full w-full object-cover transition-transform duration-500 hover:scale-[1.03]"
                             />

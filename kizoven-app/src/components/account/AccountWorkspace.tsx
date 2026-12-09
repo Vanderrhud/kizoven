@@ -4,6 +4,7 @@ import * as React from "react";
 import { Bell, Laptop, LogOut, ShieldAlert, User } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Badge } from "@/components/ui/badge";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { Button } from "@/components/ui/button";
@@ -17,7 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { getWorkspaceSummaryPlaceholder } from "@/lib/workspace-adapter";
+import { deriveUserInitials } from "@/lib/workspace-adapter";
 
 interface AccountLocalPrefs {
   displayName: string;
@@ -25,9 +26,16 @@ interface AccountLocalPrefs {
   notifyUpdates: boolean;
 }
 
-const ACCOUNT_PREFS_KEY = "kizoven.account.prefs.v1";
+const ACCOUNT_PREFS_PREFIX = "kizoven.account.prefs.v1";
 
-function readInitialPrefs(defaultName: string): AccountLocalPrefs {
+function prefsStorageKey(userId?: string): string {
+  return userId ? `${ACCOUNT_PREFS_PREFIX}.${userId}` : ACCOUNT_PREFS_PREFIX;
+}
+
+function readInitialPrefs(
+  defaultName: string,
+  userId?: string
+): AccountLocalPrefs {
   if (typeof window === "undefined") {
     return {
       displayName: defaultName,
@@ -36,7 +44,7 @@ function readInitialPrefs(defaultName: string): AccountLocalPrefs {
     };
   }
   try {
-    const raw = window.localStorage.getItem(ACCOUNT_PREFS_KEY);
+    const raw = window.localStorage.getItem(prefsStorageKey(userId));
     if (!raw) {
       return {
         displayName: defaultName,
@@ -68,25 +76,47 @@ function readInitialPrefs(defaultName: string): AccountLocalPrefs {
   }
 }
 
-function deriveInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "KZ";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+export function AccountWorkspace() {
+  const { summary, signOut, signingOut } = useAuthSession();
+  const userId = summary?.userId;
+  const userName = summary?.userName || "";
+  const userEmail = summary?.userEmail || "";
+
+  return (
+    <AccountWorkspaceInner
+      key={userId || "anon"}
+      userId={userId}
+      userName={userName}
+      userEmail={userEmail}
+      signOut={signOut}
+      signingOut={signingOut}
+    />
+  );
 }
 
-export function AccountWorkspace() {
+function AccountWorkspaceInner({
+  userId,
+  userName,
+  userEmail,
+  signOut,
+  signingOut,
+}: {
+  userId?: string;
+  userName: string;
+  userEmail: string;
+  signOut: () => Promise<void>;
+  signingOut: boolean;
+}) {
   const t = useTranslations("account");
-  const summary = React.useMemo(() => getWorkspaceSummaryPlaceholder(), []);
 
   const [displayName, setDisplayName] = React.useState(
-    () => readInitialPrefs(summary.userName).displayName
+    () => readInitialPrefs(userName, userId).displayName
   );
   const [notifyFinished, setNotifyFinished] = React.useState(
-    () => readInitialPrefs(summary.userName).notifyFinished
+    () => readInitialPrefs(userName, userId).notifyFinished
   );
   const [notifyUpdates, setNotifyUpdates] = React.useState(
-    () => readInitialPrefs(summary.userName).notifyUpdates
+    () => readInitialPrefs(userName, userId).notifyUpdates
   );
 
   const [signOutDialogOpen, setSignOutDialogOpen] = React.useState(false);
@@ -95,7 +125,10 @@ export function AccountWorkspace() {
 
   function persistPrefs(next: AccountLocalPrefs) {
     try {
-      window.localStorage.setItem(ACCOUNT_PREFS_KEY, JSON.stringify(next));
+      window.localStorage.setItem(
+        prefsStorageKey(userId),
+        JSON.stringify(next)
+      );
     } catch {
       // ignore local storage write failures
     }
@@ -137,9 +170,9 @@ export function AccountWorkspace() {
     toast.success(t("notificationSavedToast"));
   }
 
-  function handleSignOutAllConfirm() {
+  async function handleSignOutAllConfirm() {
     setSignOutDialogOpen(false);
-    toast.info(t("signOutAllToast"));
+    await signOut();
   }
 
   function handleDeleteAccountConfirm() {
@@ -157,12 +190,6 @@ export function AccountWorkspace() {
             <p className="text-xs font-semibold tracking-wider text-primary uppercase">
               {t("eyebrow")}
             </p>
-            <Badge
-              variant="outline"
-              className="rounded-full border-primary/30 bg-accent text-[11px] font-medium text-accent-foreground"
-            >
-              {t("previewBadge")}
-            </Badge>
           </div>
           <h1 className="font-heading text-2xl font-bold tracking-tight text-foreground sm:text-3xl">
             {t("heading")}
@@ -190,7 +217,7 @@ export function AccountWorkspace() {
 
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
             <div className="flex size-14 shrink-0 items-center justify-center rounded-full bg-primary/15 font-heading text-lg font-bold text-primary">
-              {deriveInitials(displayName)}
+              {deriveUserInitials(displayName, userEmail)}
             </div>
             <div className="grid flex-1 grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
@@ -218,7 +245,7 @@ export function AccountWorkspace() {
                 </label>
                 <Input
                   id="account-email"
-                  value={summary.userEmail}
+                  value={userEmail}
                   readOnly
                   disabled
                   className="h-10 rounded-xl"
@@ -326,7 +353,7 @@ export function AccountWorkspace() {
             <p className="text-sm font-medium text-foreground">
               {t("currentDeviceLabel")}
             </p>
-            <p className="text-xs text-muted-foreground">{summary.userEmail}</p>
+            <p className="text-xs text-muted-foreground">{userEmail}</p>
           </div>
           <Badge
             variant="outline"
@@ -385,7 +412,8 @@ export function AccountWorkspace() {
             </Button>
             <Button
               type="button"
-              onClick={handleSignOutAllConfirm}
+              disabled={signingOut}
+              onClick={() => void handleSignOutAllConfirm()}
               className="cta-pill bg-primary text-primary-foreground hover:bg-primary-hover"
             >
               {t("signOutAllConfirm")}

@@ -3,6 +3,7 @@ import { JetBrains_Mono, Poppins, Syne } from "next/font/google";
 import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages, getTranslations } from "next-intl/server";
 import { NuqsAdapter } from "nuqs/adapters/next/app";
+import { AuthSessionProvider } from "@/components/auth/AuthSessionProvider";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -71,8 +72,10 @@ export default async function RootLayout({
           >
             <NuqsAdapter>
               <TooltipProvider>
-                {children}
-                <Toaster />
+                <AuthSessionProvider>
+                  {children}
+                  <Toaster />
+                </AuthSessionProvider>
               </TooltipProvider>
             </NuqsAdapter>
           </ThemeProvider>

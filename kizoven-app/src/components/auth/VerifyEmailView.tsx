@@ -38,8 +38,7 @@ export function VerifyEmailView() {
   const changeEmailHref = buildAuthRoute("/signup", {
     next: nextParam,
   });
-  const previewCallbackHref = buildAuthRoute("/auth/callback", {
-    provider: "email",
+  const loginHref = buildAuthRoute("/login", {
     next: nextParam,
   });
 
@@ -73,10 +72,10 @@ export function VerifyEmailView() {
         </Button>
 
         <Button
-          render={<Link href={previewCallbackHref} />}
+          render={<Link href={loginHref} />}
           className="cta-pill h-11 w-full bg-primary text-sm font-semibold text-primary-foreground hover:bg-primary-hover"
         >
-          {t("continuePreview")}
+          {t("backToLogin")}
         </Button>
       </div>
 

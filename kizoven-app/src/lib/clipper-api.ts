@@ -1,4 +1,4 @@
-import { getApiUrl } from "@/lib/env";
+import { getApiUrl } from "./env";
 import type {
   ClipEditorPayload,
   ClipOverrides,
@@ -7,7 +7,7 @@ import type {
   PatchClipResponse,
   ProbeResponse,
   SourceType,
-} from "@/types/clipper";
+} from "../types/clipper";
 
 export class ClipperApiError extends Error {
   status: number;
@@ -35,6 +35,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const base = resolveApiBaseUrl();
   const res = await fetch(`${base}${path}`, {
     ...init,
+    credentials: "include",
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...(init?.headers || {}),
@@ -92,6 +93,19 @@ export function toApiUrl(pathOrUrl: string): string {
   return `${resolveApiBaseUrl()}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`;
 }
 
+export function isApiRequestUrl(url: string, apiBaseUrl?: string): boolean {
+  const base = (apiBaseUrl?.trim() || resolveApiBaseUrl()).replace(/\/+$/, "");
+  try {
+    const baseOrigin = new URL(base).origin;
+    const resolved = /^https?:\/\//i.test(url)
+      ? new URL(url)
+      : new URL(url.startsWith("/") ? url : `/${url}`, base);
+    return resolved.origin === baseOrigin;
+  } catch {
+    return false;
+  }
+}
+
 export const clipperApi = {
   probeSource: (
     body: {
@@ -143,7 +157,7 @@ export const clipperApi = {
   uploadLocalFallback: async (jobId: string, file: File): Promise<void> => {
     const res = await fetch(
       `${resolveApiBaseUrl()}/api/jobs/${encodeURIComponent(jobId)}/upload-local?filename=${encodeURIComponent(file.name)}`,
-      { method: "PUT", body: file }
+      { method: "PUT", credentials: "include", body: file }
     );
     if (!res.ok) {
       throw new ClipperApiError(
@@ -160,8 +174,10 @@ export const clipperApi = {
     onProgress: (pct: number) => void
   ): Promise<void> =>
     new Promise((resolve, reject) => {
+      const targetUrl = toApiUrl(uploadUrl);
       const xhr = new XMLHttpRequest();
-      xhr.open("PUT", toApiUrl(uploadUrl), true);
+      xhr.open("PUT", targetUrl, true);
+      xhr.withCredentials = isApiRequestUrl(targetUrl);
       if (contentType) xhr.setRequestHeader("Content-Type", contentType);
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && ev.total > 0) {
@@ -267,7 +283,7 @@ export const clipperApi = {
     onError?: () => void
   ): (() => void) => {
     const url = `${resolveApiBaseUrl()}/api/jobs/${encodeURIComponent(jobId)}/events`;
-    const es = new EventSource(url);
+    const es = new EventSource(url, { withCredentials: true });
     es.addEventListener("job_update", (ev) => {
       try {
         const snap = JSON.parse((ev as MessageEvent).data) as JobSnapshot;
