@@ -362,22 +362,129 @@ def format_compact_transcript(
 _extract_json_dict = extract_json_dict
 
 
+def _merge_time_intervals(
+    intervals: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Sort and merge overlapping or touching positive-length `(start, end)` intervals."""
+    valid = sorted(
+        ((float(s), float(e)) for s, e in intervals if e > s),
+        key=lambda pair: (pair[0], pair[1]),
+    )
+    if not valid:
+        return []
+    merged: list[tuple[float, float]] = [valid[0]]
+    for s, e in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _intervals_duration(intervals: list[tuple[float, float]]) -> float:
+    """Return total duration across a list of intervals."""
+    return sum(max(0.0, e - s) for s, e in intervals)
+
+
+def _intervals_overlap_duration(
+    intervals_a: list[tuple[float, float]],
+    intervals_b: list[tuple[float, float]],
+) -> float:
+    """Compute exact intersection length of two sorted disjoint interval lists."""
+    overlap = 0.0
+    i = 0
+    j = 0
+    while i < len(intervals_a) and j < len(intervals_b):
+        a_s, a_e = intervals_a[i]
+        b_s, b_e = intervals_b[j]
+        inter = min(a_e, b_e) - max(a_s, b_s)
+        if inter > 0.0:
+            overlap += inter
+        if a_e <= b_e:
+            i += 1
+        else:
+            j += 1
+    return overlap
+
+
+def _entry_span_intervals(entry: dict[str, Any]) -> list[tuple[float, float]]:
+    """Extract sorted disjoint `(start, end)` span intervals from a clip entry."""
+    spans = entry.get("spans")
+    if isinstance(spans, list) and spans:
+        return _merge_time_intervals([(sp.start, sp.end) for sp in spans])
+    return _merge_time_intervals([(float(entry["start"]), float(entry["end"]))])
+
+
 def _overlaps_existing(
-    candidate_start: float,
-    candidate_end: float,
+    candidate: dict[str, Any],
     accepted_items: list[dict[str, Any]],
     *,
     threshold: float = ANTI_OVERLAP_RATIO_THRESHOLD,
 ) -> bool:
-    """Return True if `[candidate_start, candidate_end]` overlaps > `threshold` (25%) with any accepted clip."""
-    cand_dur = max(0.1, candidate_end - candidate_start)
-    for acc in accepted_items:
-        overlap = max(
-            0.0, min(candidate_end, acc["end"]) - max(candidate_start, acc["start"])
+    """Return True if candidate's actual span union overlaps > `threshold` (25%) with accepted clips' span unions."""
+    if not accepted_items:
+        return False
+    cand_intervals = _entry_span_intervals(candidate)
+    if not cand_intervals:
+        return False
+    cand_dur = max(0.1, round(_intervals_duration(cand_intervals), 6))
+    accepted_union = _merge_time_intervals(
+        [iv for acc in accepted_items for iv in _entry_span_intervals(acc)]
+    )
+    if not accepted_union:
+        return False
+    overlap = round(_intervals_overlap_duration(cand_intervals, accepted_union), 6)
+    return (overlap / cand_dur) > threshold
+
+
+def _merge_overlapping_spans(
+    spans: list[ClipSpan],
+    seg_by_id: dict[str, tuple[int, TranscriptSegment]],
+    segments: list[TranscriptSegment],
+) -> list[ClipSpan]:
+    """Merge overlapping, touching, or duplicate-segment candidate spans before duration checks."""
+    if len(spans) <= 1:
+        return [sp.model_copy(deep=True) for sp in spans]
+
+    indexed: list[tuple[float, float, int, int]] = []
+    for sp in spans:
+        indices = [seg_by_id[sid][0] for sid in sp.segment_ids if sid in seg_by_id]
+        if not indices:
+            continue
+        indexed.append((float(sp.start), float(sp.end), min(indices), max(indices)))
+    if not indexed:
+        return []
+
+    indexed.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    merged_raw: list[tuple[float, float, int, int]] = [indexed[0]]
+    for s_start, s_end, s_low, s_high in indexed[1:]:
+        p_start, p_end, p_low, p_high = merged_raw[-1]
+        if s_start <= p_end or s_low <= p_high:
+            merged_raw[-1] = (
+                min(p_start, s_start),
+                max(p_end, s_end),
+                min(p_low, s_low),
+                max(p_high, s_high),
+            )
+        else:
+            merged_raw.append((s_start, s_end, s_low, s_high))
+
+    merged: list[ClipSpan] = []
+    for m_start, m_end, m_low, m_high in merged_raw:
+        matched = segments[m_low : m_high + 1]
+        if not matched:
+            continue
+        s_sec = round(m_start, 3)
+        e_sec = round(max(s_sec + 0.5, m_end), 3)
+        merged.append(
+            ClipSpan(
+                start=s_sec,
+                end=e_sec,
+                segment_ids=[seg.id for seg in matched],
+            )
         )
-        if (overlap / cand_dur) > threshold:
-            return True
-    return False
+    return merged
 
 
 def _resolve_span_entry(
@@ -522,7 +629,9 @@ def _classify_llm_candidates(
         if not spans:
             continue
 
-        spans.sort(key=lambda sp: sp.start)
+        spans = _merge_overlapping_spans(spans, seg_by_id, transcript.segments)
+        if not spans:
+            continue
         flat_seg_ids = _flatten_span_segment_ids(spans)
         first_seg_text = seg_by_id[flat_seg_ids[0]][1].text
 
@@ -636,7 +745,7 @@ def _inspect_duration_compliance(
     )
     accepted: list[dict[str, Any]] = []
     for entry in sorted_strict:
-        if not _overlaps_existing(entry["start"], entry["end"], accepted):
+        if not _overlaps_existing(entry, accepted):
             accepted.append(entry)
     return len(accepted), short_summaries
 
@@ -672,7 +781,7 @@ def resolve_clips_from_llm_json(
     if normalized_items:
         normalized_items.sort(key=lambda c: c["virality_score"], reverse=True)
         for entry in normalized_items:
-            if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+            if _overlaps_existing(entry, accepted_items):
                 continue
             accepted_items.append(entry)
             if len(accepted_items) >= max(1, max_clips):
@@ -686,7 +795,7 @@ def resolve_clips_from_llm_json(
                 reverse=True,
             )
             for entry in short_sorted:
-                if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+                if _overlaps_existing(entry, accepted_items):
                     continue
                 accepted_items.append(entry)
                 if len(accepted_items) >= min_target:
@@ -703,7 +812,7 @@ def resolve_clips_from_llm_json(
             else max(1, max_clips)
         )
         for entry in short_sorted:
-            if _overlaps_existing(entry["start"], entry["end"], accepted_items):
+            if _overlaps_existing(entry, accepted_items):
                 continue
             accepted_items.append(entry)
             if len(accepted_items) >= fallback_cap:

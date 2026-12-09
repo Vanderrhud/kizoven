@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -504,7 +505,11 @@ def parse_json3_captions(
     source_duration_sec: float = 0.0,
 ) -> CoarseCaptionArtifact | None:
     """Normalize json3 captions with noise stripping, anti-overlap cue clamping, and density check."""
-    events = raw_data.get("events") or []
+    if not isinstance(raw_data, dict):
+        return None
+    events = raw_data.get("events")
+    if not isinstance(events, list):
+        return None
     raw_cues: list[tuple[float, float, str]] = []
 
     for event in events:
@@ -514,14 +519,33 @@ def parse_json3_captions(
         if not isinstance(segs, list):
             continue
         text = "".join(
-            str(seg.get("utf8", "")) for seg in segs if isinstance(seg, dict)
+            str(seg.get("utf8") or "") for seg in segs if isinstance(seg, dict)
         )
         cleaned = strip_caption_noise(text)
         if not cleaned:
             continue
 
-        start_ms = float(event.get("tStartMs", 0))
-        dur_ms = float(event.get("dDurationMs", 0))
+        raw_start = event.get("tStartMs")
+        if raw_start is None or isinstance(raw_start, bool):
+            continue
+        try:
+            start_ms = float(raw_start)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start_ms):
+            continue
+
+        raw_dur = event.get("dDurationMs")
+        if raw_dur is None or isinstance(raw_dur, bool):
+            dur_ms = 0.0
+        else:
+            try:
+                dur_ms = float(raw_dur)
+            except (TypeError, ValueError):
+                dur_ms = 0.0
+            if not math.isfinite(dur_ms):
+                dur_ms = 0.0
+
         start_sec = max(0.0, round(start_ms / 1000.0, 3))
         end_sec = round(max(start_sec + 0.1, (start_ms + max(dur_ms, 100.0)) / 1000.0), 3)
         raw_cues.append((start_sec, end_sec, cleaned))
@@ -786,14 +810,14 @@ class LiveIngestorAdapter(BlockAdapter):
             else:
                 body = self.http_get(url, timeout)
             raw_json = json.loads(body)
+            return parse_json3_captions(
+                raw_json,
+                language=lang,
+                is_auto_generated=is_auto,
+                source_duration_sec=duration_sec,
+            )
         except Exception:
             return None
-        return parse_json3_captions(
-            raw_json,
-            language=lang,
-            is_auto_generated=is_auto,
-            source_duration_sec=duration_sec,
-        )
 
     def _download_external_audio(
         self,
@@ -803,26 +827,34 @@ class LiveIngestorAdapter(BlockAdapter):
         *,
         audio_format: str = "bestaudio/best",
     ) -> bool:
-        raw_template = str(ctx.workspace.job_dir / "_raw_audio.%(ext)s")
-        cmd = [
-            *self._ytdlp_base_args(),
-            "-f",
-            audio_format,
-            "-o",
-            raw_template,
-            url,
-        ]
-        self._run_cmd(
-            cmd,
-            error_prefix="yt-dlp audio download failed",
-            cancel_check=ctx.cancel_check,
-        )
+        ctx.workspace.job_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=".tmp_raw_audio_", dir=str(ctx.workspace.job_dir)
+        ) as raw_dir_str:
+            raw_dir = Path(raw_dir_str)
+            raw_template = str(raw_dir / "_raw_audio.%(ext)s")
+            cmd = [
+                *self._ytdlp_base_args(),
+                "-f",
+                audio_format,
+                "-o",
+                raw_template,
+                url,
+            ]
+            self._run_cmd(
+                cmd,
+                error_prefix="yt-dlp audio download failed",
+                cancel_check=ctx.cancel_check,
+            )
 
-        candidates = sorted(ctx.workspace.job_dir.glob("_raw_audio.*"))
-        if not candidates:
-            raise RuntimeError("yt-dlp completed but no raw audio file was created")
-        raw_file = candidates[0]
-        try:
+            candidates = sorted(
+                p
+                for p in raw_dir.glob("_raw_audio.*")
+                if p.is_file() and p.suffix not in (".part", ".ytdl")
+            )
+            if not candidates:
+                raise RuntimeError("yt-dlp completed but no raw audio file was created")
+            raw_file = candidates[0]
             try:
                 self._extract_compressed_audio(
                     raw_file, output_mp3, cancel_check=ctx.cancel_check
@@ -834,10 +866,6 @@ class LiveIngestorAdapter(BlockAdapter):
                     output_mp3.unlink(missing_ok=True)
                     return False
                 raise
-        finally:
-            for leftover in candidates:
-                if leftover.exists():
-                    leftover.unlink()
 
     def _probe_local_media(
         self,

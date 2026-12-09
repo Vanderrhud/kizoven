@@ -9,6 +9,7 @@ import pytest
 from app.blocks.base import BlockContext
 from app.blocks.curator import (
     LiveCuratorAdapter,
+    _inspect_duration_compliance,
     build_system_prompt,
     compute_dynamic_clip_ranges,
     compute_segment_density_hint,
@@ -902,5 +903,168 @@ def test_curator_supports_openai_compat_provider_and_sticky_failover_on_repair(
     assert out.provider == "openai_compat"
     assert out.model == "gpt-4o-mini"
     assert [c.title for c in out.clips] == ["Compat Clip 1", "Compat Clip 2"]
+
+
+def test_anti_overlap_uses_actual_span_unions_instead_of_outer_envelopes() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=0.0, end=20.0, text="Part 1 (20s)"),
+            TranscriptSegment(id="S002", start=30.0, end=70.0, text="Middle gap clip (40s)"),
+            TranscriptSegment(id="S003", start=100.0, end=120.0, text="Part 2 (20s)"),
+            TranscriptSegment(id="S004", start=180.0, end=200.0, text="Tail span (20s)"),
+            TranscriptSegment(id="S005", start=220.0, end=240.0, text="Combined A (20s)"),
+            TranscriptSegment(id="S006", start=250.0, end=270.0, text="Combined B (20s)"),
+            TranscriptSegment(id="S007", start=210.0, end=270.0, text="Overlaps A+B (60s)"),
+        ],
+    )
+    # Use segments 1..4 for cases 1 & 2, and separate non-overlapping test for combined union
+    raw = {
+        "clips": [
+            # Accepted jump-cut clip: [0..20] + [100..120], outer envelope 0..120
+            {
+                "title": "Jump Cut Winner",
+                "hook": "H1",
+                "virality_score": 95,
+                "spans": [
+                    {"start_segment_id": "S001", "end_segment_id": "S001"},
+                    {"start_segment_id": "S003", "end_segment_id": "S003"},
+                ],
+            },
+            # Disjoint candidate inside skipped gap [30..70]: 0% real span overlap -> MUST be kept!
+            {
+                "title": "Inside Skipped Gap",
+                "hook": "H2",
+                "virality_score": 90,
+                "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}],
+            },
+            # Multi-span candidate [0..20] + [180..200]: actual duration 40s, overlaps 20s (50% > 25%) -> MUST be dropped!
+            # (Outer envelope 0..200 would have underestimated overlap as 20/200 = 10% <= 25%)
+            {
+                "title": "High Overlap Multi-Span",
+                "hook": "H3",
+                "virality_score": 85,
+                "spans": [
+                    {"start_segment_id": "S001", "end_segment_id": "S001"},
+                    {"start_segment_id": "S004", "end_segment_id": "S004"},
+                ],
+            },
+        ]
+    }
+    plan = resolve_clips_from_llm_json(
+        raw, tx, provider="gemini", model="gemini-flash-latest", max_clips=5, min_clip_sec=30.0, max_clip_sec=75.0
+    )
+    assert [c.title for c in plan.clips] == ["Jump Cut Winner", "Inside Skipped Gap"]
+
+    # Case 3: Candidate overlapping <= 25% of each accepted clip individually, but > 25% against their union
+    tx_union = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=0.0, end=30.0, text="Clip A (0..30)"),
+            TranscriptSegment(id="S002", start=40.0, end=70.0, text="Clip B (40..70)"),
+            TranscriptSegment(id="S003", start=20.0, end=50.0, text="Bridge (20..50)"),
+        ],
+    )
+    raw_union = {
+        "clips": [
+            {"title": "Clip A", "hook": "A", "virality_score": 95, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+            {"title": "Clip B", "hook": "B", "virality_score": 92, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+            # Overlaps 10s with A (33%)... wait: make bridge 50s (15..65) so 15/50=30% each; wait even tighter:
+            # Make Clip A 0..30, Clip B 70..100, Bridge 20..80 (60s): overlaps 10s with A (16.7%) and 10s with B (16.7%), union = 20/60 = 33.3% > 25%!
+        ]
+    }
+    tx_union2 = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=0.0, end=30.0, text="Clip A (0..30)"),
+            TranscriptSegment(id="S002", start=70.0, end=100.0, text="Clip B (70..100)"),
+            TranscriptSegment(id="S003", start=20.0, end=80.0, text="Bridge (20..80)"),
+        ],
+    )
+    raw_union2 = {
+        "clips": [
+            {"title": "Clip A", "hook": "A", "virality_score": 95, "spans": [{"start_segment_id": "S001", "end_segment_id": "S001"}]},
+            {"title": "Clip B", "hook": "B", "virality_score": 92, "spans": [{"start_segment_id": "S002", "end_segment_id": "S002"}]},
+            {"title": "Bridge", "hook": "Br", "virality_score": 88, "spans": [{"start_segment_id": "S003", "end_segment_id": "S003"}]},
+        ]
+    }
+    plan_union = resolve_clips_from_llm_json(
+        raw_union2, tx_union2, provider="gemini", model="gemini-flash-latest", max_clips=5, min_clip_sec=30.0, max_clip_sec=75.0
+    )
+    assert [c.title for c in plan_union.clips] == ["Clip A", "Clip B"]
+
+
+def test_overlapping_and_duplicate_candidate_spans_merge_before_duration_checks() -> None:
+    tx = TranscriptArtifact(
+        provider="deepgram",
+        language="en",
+        stage="word_precise",
+        segments=[
+            TranscriptSegment(id="S001", start=0.0, end=18.0, text="Short segment 1 (18s)"),
+            TranscriptSegment(id="S002", start=12.0, end=28.0, text="Overlapping segment 2 (12..28)"),
+            TranscriptSegment(id="S003", start=28.0, end=42.0, text="Adjacent segment 3 (28..42)"),
+            TranscriptSegment(id="S004", start=80.0, end=95.0, text="Disjoint segment 4 (80..95)"),
+        ],
+    )
+    # 1. Duplicate short span [S001] + [S001] (18s each) MUST merge into single 18s span -> fails strict 24s floor
+    raw_dup = {
+        "clips": [
+            {
+                "title": "Duplicate Short",
+                "hook": "Dup",
+                "virality_score": 94,
+                "spans": [
+                    {"start_segment_id": "S001", "end_segment_id": "S001"},
+                    {"start_segment_id": "S001", "end_segment_id": "S001"},
+                ],
+            }
+        ]
+    }
+    strict_count, short_summaries = _inspect_duration_compliance(
+        raw_dup, tx, min_clip_sec=30.0, max_clip_sec=75.0
+    )
+    assert strict_count == 0
+    assert len(short_summaries) == 1
+    assert "18.0s" in short_summaries[0]
+
+    plan_dup = resolve_clips_from_llm_json(
+        raw_dup, tx, provider="gemini", model="gemini-flash-latest", max_clips=3, min_clip_sec=30.0, max_clip_sec=75.0
+    )
+    assert len(plan_dup.clips[0].spans) == 1
+    assert plan_dup.clips[0].spans[0].start == 0.0
+    assert plan_dup.clips[0].spans[0].end == 18.0
+
+    # 2. Overlapping spans [S001..S002] + [S002..S003] + disjoint [S004]:
+    #    [S001..S002] (0..28) and [S002..S003] (12..42) merge to 0..42 (42s),
+    #    and disjoint [S004] (15s) survives MAX_SPANS_PER_CLIP=2!
+    raw_overlap = {
+        "clips": [
+            {
+                "title": "Merged + Disjoint",
+                "hook": "Merged",
+                "virality_score": 91,
+                "spans": [
+                    {"start_segment_id": "S001", "end_segment_id": "S002"},
+                    {"start_segment_id": "S002", "end_segment_id": "S003"},
+                    {"start_segment_id": "S004", "end_segment_id": "S004"},
+                ],
+            }
+        ]
+    }
+    plan_overlap = resolve_clips_from_llm_json(
+        raw_overlap, tx, provider="gemini", model="gemini-flash-latest", max_clips=3, min_clip_sec=30.0, max_clip_sec=75.0
+    )
+    clip = plan_overlap.clips[0]
+    assert len(clip.spans) == 2
+    assert clip.spans[0].start == 0.0 and clip.spans[0].end == 42.0
+    assert clip.spans[0].segment_ids == ["S001", "S002", "S003"]
+    assert clip.spans[1].start == 80.0 and clip.spans[1].end == 95.0
+    assert clip.spans[1].segment_ids == ["S004"]
 
 

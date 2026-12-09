@@ -563,9 +563,9 @@ def _parse_deepgram_payload_with_confidence(
                 segments.extend(split_segs)
                 if eff_conf is not None:
                     accepted_confs.append(eff_conf)
-    elif channels:
+    elif channels and isinstance(channels[0], dict):
         alts = channels[0].get("alternatives") or []
-        if alts:
+        if alts and isinstance(alts[0], dict):
             alt = alts[0]
             text = str(alt.get("transcript") or "").strip()
             raw_words = alt.get("words") or []
@@ -581,20 +581,21 @@ def _parse_deepgram_payload_with_confidence(
                 filter_hallucinations=filter_hallucinations,
             ):
                 words = _parse_deepgram_words(raw_words, default_speaker=None)
-                start = words[0].start if words else 0.0
-                end = words[-1].end if words else max(0.1, start + 0.1)
-                speaker = words[0].speaker if words else None
-                split_segs = segment_utterance_by_sentences(
-                    words=words or interpolate_words(text, start, end, speaker=speaker),
-                    text=text,
-                    speaker=speaker,
-                    start=start,
-                    end=end,
-                )
-                if split_segs:
-                    segments.extend(split_segs)
-                    if eff_conf is not None:
-                        accepted_confs.append(eff_conf)
+                if words and words[-1].end > words[0].start:
+                    start = words[0].start
+                    end = words[-1].end
+                    speaker = words[0].speaker
+                    split_segs = segment_utterance_by_sentences(
+                        words=words,
+                        text=text,
+                        speaker=speaker,
+                        start=start,
+                        end=end,
+                    )
+                    if split_segs:
+                        segments.extend(split_segs)
+                        if eff_conf is not None:
+                            accepted_confs.append(eff_conf)
 
     if not segments:
         return None, None
@@ -662,8 +663,24 @@ def _parse_deepgram_words(
         token = str(item.get("punctuated_word") or item.get("word") or "").strip()
         if not token:
             continue
-        start = max(0.0, float(item.get("start", 0.0)))
-        end = max(start, float(item.get("end", start)))
+        raw_start = item.get("start")
+        raw_end = item.get("end")
+        if (
+            raw_start is None
+            or raw_end is None
+            or isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+        ):
+            continue
+        try:
+            start_val = float(raw_start)
+            end_val = float(raw_end)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_val) and math.isfinite(end_val)):
+            continue
+        start = max(0.0, start_val)
+        end = max(start, end_val)
         spk_raw = item.get("speaker")
         spk = f"speaker_{spk_raw}" if spk_raw is not None else default_speaker
         parsed.append(

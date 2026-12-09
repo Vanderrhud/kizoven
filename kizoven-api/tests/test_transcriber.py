@@ -610,3 +610,104 @@ def test_transcriber_forwards_sanitized_job_config_keyterms(tmp_path: Path) -> N
     assert "keyterm=Klipers" in seen_urls[0]
     assert "bad" not in seen_urls[0]
     assert tx.language == "id"
+
+
+def test_untimed_channel_alternatives_are_rejected_and_timed_alternatives_preserved() -> None:
+    # 1. Transcript with empty words list must NOT be compressed into 0..0.1s
+    payload_no_words = {
+        "results": {
+            "channels": [
+                {
+                    "detected_language": "en",
+                    "alternatives": [
+                        {"transcript": "Untimed whole text without word timestamps.", "confidence": 0.9, "words": []}
+                    ],
+                }
+            ],
+            "utterances": [],
+        }
+    }
+    with pytest.raises(RuntimeError, match="empty transcript"):
+        parse_deepgram_response(payload_no_words)
+
+    # 2. Words missing start/end or containing null/zero-duration timestamps must be rejected
+    for bad_words in (
+        [{"word": "hello"}, {"word": "world"}],
+        [{"word": "hello", "start": None, "end": 1.0}, {"word": "world", "start": 1.0, "end": None}],
+        [{"word": "hello", "start": 0.0, "end": 0.0}, {"word": "world", "start": 0.0, "end": 0.0}],
+    ):
+        payload_bad_words = {
+            "results": {
+                "channels": [
+                    {
+                        "detected_language": "en",
+                        "alternatives": [
+                            {"transcript": "hello world", "confidence": 0.9, "words": bad_words}
+                        ],
+                    }
+                ],
+                "utterances": [],
+            }
+        }
+        with pytest.raises(RuntimeError, match="empty transcript"):
+            parse_deepgram_response(payload_bad_words)
+
+    # 3. Properly timed channel alternative (when utterances is empty) still parses normally
+    payload_timed = {
+        "results": {
+            "channels": [
+                {
+                    "detected_language": "en",
+                    "alternatives": [
+                        {
+                            "transcript": "Timed fallback sentence.",
+                            "confidence": 0.92,
+                            "words": [
+                                {"punctuated_word": "Timed", "start": 2.0, "end": 2.5},
+                                {"punctuated_word": "fallback", "start": 2.5, "end": 3.1},
+                                {"punctuated_word": "sentence.", "start": 3.1, "end": 4.0},
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "utterances": [],
+        }
+    }
+    tx = parse_deepgram_response(payload_timed)
+    assert len(tx.segments) == 1
+    assert tx.segments[0].start == 2.0
+    assert tx.segments[0].end == 4.0
+
+
+def test_untimed_channel_alternative_triggers_fallback_in_live_adapter(tmp_path: Path) -> None:
+    ws, ctx = _setup_audio_job(tmp_path, "job_dg_untimed_alt")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": {
+                    "channels": [
+                        {
+                            "detected_language": "en",
+                            "alternatives": [
+                                {
+                                    "transcript": "Untimed phantom line.",
+                                    "confidence": 0.85,
+                                    "words": [],
+                                }
+                            ],
+                        }
+                    ],
+                    "utterances": [],
+                }
+            },
+        )
+
+    adapter = LiveTranscriberAdapter(
+        settings_provider=lambda: Settings(storage_backend="local", deepgram_api_key="dg_key"),
+        http_client_factory=_make_client_factory(handler),
+    )
+    tx = adapter.run(ctx)
+    assert tx.provider == "visual_timeline"
