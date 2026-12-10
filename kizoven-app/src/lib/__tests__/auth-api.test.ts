@@ -26,7 +26,10 @@ const SAMPLE_USER: AuthUser = {
   email: "alex@studio.com",
   name: "Alex Rivera",
   avatar_url: null,
-  auth_providers: ["email_password"],
+  auth_providers: ["email"],
+  notify_job_finished: true,
+  notify_product_updates: false,
+  has_password: true,
 };
 
 describe("auth-handoff helpers", () => {
@@ -70,7 +73,10 @@ describe("workspace-adapter helpers", () => {
     assert.equal(summary.userName, "Alex Rivera");
     assert.equal(summary.userEmail, "alex@studio.com");
     assert.equal(summary.userInitials, "AR");
-    assert.deepEqual(summary.authProviders, ["email_password"]);
+    assert.deepEqual(summary.authProviders, ["email"]);
+    assert.equal(summary.notifyJobFinished, true);
+    assert.equal(summary.notifyProductUpdates, false);
+    assert.equal(summary.hasPassword, true);
     assert.deepEqual(summary.activeJob, {
       id: "job_1",
       title: "Launch Clip",

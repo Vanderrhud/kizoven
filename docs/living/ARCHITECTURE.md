@@ -11,7 +11,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Public Website | `kizoven-web/` | Product discovery, public pages, and workspace handoff. |
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
 | Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
-| Auth Module | `kizoven-api/app/auth/` | First-party user accounts, `HttpOnly` session cookies, Google OAuth PKCE, and CSRF origin checks. |
+| Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and deactivation under `/api/account/*`. |
 | Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, queue dispatch, recovery, and job lifecycle management. |
 | Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing. |
 | LLM Adapter | `kizoven-api/app/llm/` | Provider-agnostic language model execution and fallback routing. |
@@ -30,6 +30,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 2. Users sign up or sign in through `/api/auth/*` (Email + Password, plus env-configured Google OAuth PKCE), establishing an `HttpOnly` `kizoven_session` cookie and a companion non-sensitive `kizoven_auth_hint` cookie read by `kizoven-web`.
 3. `AuthSessionProvider` hydrates user identity via `GET /api/auth/me` and wires `UserAvatarMenu` logout to `POST /api/auth/logout`.
 4. `kizoven-app` sends browser credentials on `fetch` (`credentials: "include"`), SSE (`withCredentials: true`), and `kizoven-api` media artifact elements (`crossOrigin="use-credentials"`), while omitting credentials on direct external presigned object-storage uploads.
+5. The account API uses the same session cookie and CSRF origin checks. Password rotation preserves the requesting session and revokes other active sessions. Deactivation disables sign-in and revokes active sessions while preserving job and clip history.
 
 ### Video Clipper
 
@@ -51,9 +52,9 @@ The workspace retrieves video job data from the backend and combines it with loc
 
 ## Data Storage
 
-- PostgreSQL stores users, auth identities, sessions, OAuth PKCE states, video jobs, processing block states, queue entries, and clip metadata.
+- PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
 - Media files and processing artifacts are stored through the storage adapter, using either local filesystem storage or Cloudflare R2.
-- Browser local storage holds saved image assets and local user preferences.
+- Browser local storage holds saved image assets.
 
 Database schemas and artifact contracts are defined in the code.
 

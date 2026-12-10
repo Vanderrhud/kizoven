@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router as api_router
+from app.auth.account_routes import router as account_router
 from app.auth.routes import router as auth_router
 from app.auth.store import AuthRepository
 from app.blocks.stubs import create_default_registry
@@ -100,6 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.runner = runner
 
     app.include_router(auth_router)
+    app.include_router(account_router)
     app.include_router(api_router)
 
     static_dir = Path(cfg.static_dir)

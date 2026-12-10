@@ -53,6 +53,8 @@ interface AuthSessionContextValue {
   signingOut: boolean;
   refreshSession: () => Promise<AuthUser | null>;
   setAuthenticatedUser: (user: AuthUser) => void;
+  updateAuthenticatedUser: (user: AuthUser) => void;
+  clearAuthenticatedSession: (toastMessage?: string) => void;
   signOut: () => Promise<void>;
 }
 
@@ -103,26 +105,37 @@ export function AuthSessionProvider({
     setStatus("authenticated");
   }, []);
 
+  const updateAuthenticatedUser = React.useCallback((nextUser: AuthUser) => {
+    setUser((current) =>
+      current?.user_id === nextUser.user_id ? nextUser : current
+    );
+  }, []);
+
+  const clearAuthenticatedSession = React.useCallback(
+    (toastMessage?: string) => {
+      React.startTransition(() => {
+        setUser(null);
+        setActiveJob(null);
+        setStatus("unauthenticated");
+        router.replace("/login");
+      });
+      if (toastMessage) toast.success(toastMessage);
+    },
+    [router]
+  );
+
   const signOut = React.useCallback(async () => {
     if (signingOut) return;
     setSigningOut(true);
     try {
       await logoutSession();
-      setUser(null);
-      setActiveJob(null);
-      setStatus("unauthenticated");
-      toast.success(tAvatar("signedOutToast"));
-      router.replace("/login");
     } catch {
-      setUser(null);
-      setActiveJob(null);
-      setStatus("unauthenticated");
-      toast.success(tAvatar("signedOutToast"));
-      router.replace("/login");
+      // Complete local sign-out even when the request fails.
     } finally {
+      clearAuthenticatedSession(tAvatar("signedOutToast"));
       setSigningOut(false);
     }
-  }, [router, signingOut, tAvatar]);
+  }, [clearAuthenticatedSession, signingOut, tAvatar]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -188,9 +201,12 @@ export function AuthSessionProvider({
       signingOut,
       refreshSession,
       setAuthenticatedUser,
+      updateAuthenticatedUser,
+      clearAuthenticatedSession,
       signOut,
     }),
     [
+      clearAuthenticatedSession,
       refreshSession,
       resolvedActiveJob,
       setAuthenticatedUser,
@@ -198,6 +214,7 @@ export function AuthSessionProvider({
       signingOut,
       status,
       summary,
+      updateAuthenticatedUser,
       user,
     ]
   );

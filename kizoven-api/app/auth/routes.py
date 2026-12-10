@@ -10,7 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.auth.dependencies import enforce_cookie_csrf_origin, get_current_user
+from app.auth.dependencies import (
+    enforce_cookie_csrf_origin,
+    get_current_user,
+    get_session_client_metadata,
+)
 from app.auth.google import (
     GoogleOAuthError,
     build_google_authorize_url,
@@ -187,7 +191,9 @@ def signup(payload: SignupRequest, request: Request) -> JSONResponse:
         ) from exc
 
     raw_token, _session = auth_repo.create_session(
-        user.user_id, ttl_days=cfg.auth_session_ttl_days
+        user.user_id,
+        ttl_days=cfg.auth_session_ttl_days,
+        **get_session_client_metadata(request),
     )
     response = JSONResponse(
         status_code=status.HTTP_201_CREATED,
@@ -219,9 +225,17 @@ def login(payload: LoginRequest, request: Request) -> JSONResponse:
             detail="Invalid email or password.",
         )
 
-    raw_token, _session = auth_repo.create_session(
-        user.user_id, ttl_days=cfg.auth_session_ttl_days
-    )
+    try:
+        raw_token, _session = auth_repo.create_session(
+            user.user_id,
+            ttl_days=cfg.auth_session_ttl_days,
+            **get_session_client_metadata(request),
+        )
+    except UserInactiveError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        ) from exc
     response = JSONResponse(
         status_code=status.HTTP_200_OK,
         content=user.to_public_dict(),
@@ -343,12 +357,14 @@ async def google_oauth_callback(
             name=userinfo.name,
             avatar_url=userinfo.avatar_url,
         )
+        raw_token, _session = auth_repo.create_session(
+            user.user_id,
+            ttl_days=cfg.auth_session_ttl_days,
+            **get_session_client_metadata(request),
+        )
     except UserInactiveError:
         return _callback_error_redirect(cfg, "account_disabled", next_path=safe_next)
 
-    raw_token, _session = auth_repo.create_session(
-        user.user_id, ttl_days=cfg.auth_session_ttl_days
-    )
     target_url = f"{cfg.auth_app_base_url.rstrip('/')}{safe_next}"
     response = RedirectResponse(url=target_url, status_code=status.HTTP_302_FOUND)
     _set_auth_cookies(response, cfg, raw_token)

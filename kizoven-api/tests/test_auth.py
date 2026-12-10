@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.rows import dict_row
 from pydantic import ValidationError
 
 from app.auth.google import exchange_code_for_userinfo, sanitize_next_path
 from app.auth.passwords import hash_password, verify_password
-from app.auth.store import AuthRepository
+from app.auth.store import AuthRepository, hash_session_token
 from app.blocks.stubs import create_default_registry
 from app.config import Settings
 from app.contracts.workspace import JobWorkspace
@@ -177,6 +181,80 @@ def test_auth_schema_session_and_oauth_state_lifecycle() -> None:
         auth_repo.close()
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "legacy"])
+def test_auth_account_schema_initializes_idempotently(legacy: bool) -> None:
+    with psycopg.connect(TEST_POSTGRES_URL, row_factory=dict_row) as conn:
+        with conn.transaction(force_rollback=True):
+            conn.execute("CREATE SCHEMA account_schema_test")
+            conn.execute("SET LOCAL search_path TO account_schema_test")
+            token = "account-schema-test-session"
+            if legacy:
+                conn.execute(
+                    """
+                    CREATE TABLE users (
+                        user_id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        avatar_url TEXT,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    );
+                    CREATE TABLE auth_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        revoked_at TIMESTAMPTZ,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        last_seen_at TIMESTAMPTZ NOT NULL
+                    );
+                    INSERT INTO users (user_id, email, name, created_at, updated_at)
+                    VALUES ('usr_legacy', 'legacy@example.com', 'Legacy User', NOW(), NOW());
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO auth_sessions
+                        (session_id, token_hash, user_id, expires_at, created_at, last_seen_at)
+                    VALUES ('ses_legacy', %s, 'usr_legacy', NOW() + INTERVAL '1 day', NOW(), NOW())
+                    """,
+                    (hash_session_token(token),),
+                )
+
+            pool = SimpleNamespace(dsn=TEST_POSTGRES_URL, connection=lambda: nullcontext(conn))
+            repo = AuthRepository(pool=pool)
+            if not legacy:
+                user = repo.create_email_user(
+                    email="fresh@example.com", name="Fresh User", password_hash="test-hash"
+                )
+                token, _ = repo.create_session(user.user_id)
+
+            session, user = repo.get_active_session_user(token, touch=False)
+            assert user.notify_job_finished is True
+            assert user.notify_product_updates is False
+            assert session["user_agent"] is None
+            assert session["ip_address"] is None
+            if legacy:
+                assert user.user_id == "usr_legacy"
+                assert session["session_id"] == "ses_legacy"
+
+            updated_user = repo.update_user_profile(
+                user.user_id, notify_job_finished=False, notify_product_updates=True
+            )
+            token, _ = repo.create_session(
+                user.user_id, user_agent=" Migration test ", ip_address="192.0.2.50"
+            )
+            repo.init_db()
+            session, user = repo.get_active_session_user(token, touch=False)
+            assert user == updated_user
+            assert session["user_agent"] == "Migration test"
+            assert session["ip_address"] == "192.0.2.50"
+            assert conn.execute(
+                "SELECT deactivated_at FROM users WHERE user_id = %s", (user.user_id,)
+            ).fetchone() == {"deactivated_at": None}
+
+
 def test_auth_providers_reflects_google_env(tmp_path: Path) -> None:
     app_off = _make_auth_app(tmp_path)
     try:
@@ -217,6 +295,10 @@ def test_email_signup_login_me_and_logout(tmp_path: Path) -> None:
         # Signup -> 201 with HttpOnly session cookie + non-HttpOnly hint cookie
         signup_res = client.post(
             "/api/auth/signup",
+            headers={
+                "User-Agent": f"  {'A' * 520}  ",
+                "X-Forwarded-For": "invalid, 2001:db8::2, 192.0.2.60",
+            },
             json={
                 "name": "Ada Lovelace",
                 "email": "Ada.Lovelace@Example.COM",
@@ -228,8 +310,16 @@ def test_email_signup_login_me_and_logout(tmp_path: Path) -> None:
         assert profile["email"] == "ada.lovelace@example.com"
         assert profile["name"] == "Ada Lovelace"
         assert profile["auth_providers"] == ["email"]
+        assert profile["has_password"] is True
+        assert profile["notify_job_finished"] is True
+        assert profile["notify_product_updates"] is False
         assert "password_hash" not in profile
         assert "token_hash" not in profile
+        signup_session, _ = app.state.auth_repo.get_active_session_user(
+            client.cookies["kizoven_session"], touch=False
+        )
+        assert signup_session["user_agent"] == "A" * 512
+        assert signup_session["ip_address"] == "2001:db8::2"
 
         set_cookie_headers = signup_res.headers.get_list("set-cookie")
         session_header = next(h for h in set_cookie_headers if h.startswith("kizoven_session="))
@@ -255,10 +345,10 @@ def test_email_signup_login_me_and_logout(tmp_path: Path) -> None:
         # /me works with active session
         me_res = client.get("/api/auth/me")
         assert me_res.status_code == 200
-        assert me_res.json()["user_id"] == profile["user_id"]
+        assert me_res.json() == profile
 
         # Unknown email and wrong password both return 401 with identical message
-        login_client = TestClient(app)
+        login_client = TestClient(app, client=("192.0.2.61", 50000))
         unknown = login_client.post(
             "/api/auth/login",
             json={"email": "missing@example.com", "password": "WrongPassword1"},
@@ -274,15 +364,21 @@ def test_email_signup_login_me_and_logout(tmp_path: Path) -> None:
         # Valid login -> 200
         ok_login = login_client.post(
             "/api/auth/login",
+            headers={"User-Agent": "  ", "X-Forwarded-For": "invalid"},
             json={
                 "email": "ADA.lovelace@example.com",
                 "password": "CorrectHorseBattery9",
             },
         )
         assert ok_login.status_code == 200
-        assert ok_login.json()["user_id"] == profile["user_id"]
+        assert ok_login.json() == profile
         token_before_logout = login_client.cookies.get("kizoven_session")
         assert token_before_logout
+        login_session, _ = app.state.auth_repo.get_active_session_user(
+            token_before_logout, touch=False
+        )
+        assert login_session["user_agent"] is None
+        assert login_session["ip_address"] == "192.0.2.61"
 
         # Logout revokes DB session and clears cookies
         logout_res = login_client.post("/api/auth/logout")
@@ -377,6 +473,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         cb = client.get(
             "/api/auth/google/callback",
             params={"state": state, "code": "google-auth-code-1"},
+            headers={"User-Agent": "  OAuth Browser  ", "X-Forwarded-For": "192.0.2.62"},
             follow_redirects=False,
         )
         assert cb.status_code == 302
@@ -386,11 +483,19 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         )
         assert client.cookies.get("kizoven_session")
         assert client.cookies.get("kizoven_auth_hint") == "1"
+        oauth_session, _ = app.state.auth_repo.get_active_session_user(
+            client.cookies["kizoven_session"], touch=False
+        )
+        assert oauth_session["user_agent"] == "OAuth Browser"
+        assert oauth_session["ip_address"] == "192.0.2.62"
 
         me = client.get("/api/auth/me")
         assert me.status_code == 200
         assert me.json()["email"] == "guser@example.com"
         assert me.json()["auth_providers"] == ["google"]
+        assert me.json()["has_password"] is False
+        assert me.json()["notify_job_finished"] is True
+        assert me.json()["notify_product_updates"] is False
 
         # Replay of consumed state must fail without setting a session
         replay_client = TestClient(app)
@@ -448,6 +553,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         hybrid_me = hybrid_client.get("/api/auth/me").json()
         assert hybrid_me["user_id"] == existing["user_id"]
         assert hybrid_me["auth_providers"] == ["email", "google"]
+        assert hybrid_me["has_password"] is True
     finally:
         app.state.repo.close()
 

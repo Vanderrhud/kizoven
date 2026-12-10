@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,15 @@ class EmailAlreadyExistsError(RuntimeError):
 
 
 class UserInactiveError(RuntimeError):
-    """Raised when attempting to authenticate a deactivated user."""
+    """Raised when an operation requires an active user."""
+
+
+class EmailPasswordUnavailableError(RuntimeError):
+    """Raised when the account has no email password to change."""
+
+
+class IncorrectCurrentPasswordError(RuntimeError):
+    """Raised when the supplied current password does not match."""
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,14 @@ class AuthenticatedUser:
     name: str
     avatar_url: str | None
     auth_providers: tuple[str, ...]
+    notify_job_finished: bool = True
+    notify_product_updates: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+
+    @property
+    def has_password(self) -> bool:
+        return "email" in self.auth_providers
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize public profile fields without exposing credentials."""
@@ -43,6 +60,11 @@ class AuthenticatedUser:
             "name": self.name,
             "avatar_url": self.avatar_url,
             "auth_providers": list(self.auth_providers),
+            "notify_job_finished": self.notify_job_finished,
+            "notify_product_updates": self.notify_product_updates,
+            "has_password": self.has_password,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
         }
 
 
@@ -53,6 +75,12 @@ def hash_session_token(raw_token: str) -> str:
 
 def _utc_now_dt() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def sanitize_session_metadata(value: str | None, limit: int) -> str | None:
+    """Remove control characters and bound the length of stored client metadata."""
+    printable = "".join(char for char in (value or "") if char.isprintable())
+    return printable.strip()[:limit].rstrip() or None
 
 
 class AuthRepository:
@@ -96,7 +124,7 @@ class AuthRepository:
             yield conn
 
     def init_db(self) -> None:
-        """Create auth tables and indexes idempotently."""
+        """Create and migrate auth tables and indexes idempotently."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -151,6 +179,21 @@ class AuthRepository:
                 """
             )
             conn.execute(
+                """
+                ALTER TABLE users
+                    ADD COLUMN IF NOT EXISTS notify_job_finished BOOLEAN NOT NULL DEFAULT TRUE,
+                    ADD COLUMN IF NOT EXISTS notify_product_updates BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ;
+                """
+            )
+            conn.execute(
+                """
+                ALTER TABLE auth_sessions
+                    ADD COLUMN IF NOT EXISTS user_agent TEXT,
+                    ADD COLUMN IF NOT EXISTS ip_address TEXT;
+                """
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_auth_identities_user_id ON auth_identities (user_id);"
             )
             conn.execute(
@@ -194,6 +237,10 @@ class AuthRepository:
             name=str(row["name"]),
             avatar_url=row.get("avatar_url"),
             auth_providers=cls._load_providers(conn, uid),
+            notify_job_finished=row["notify_job_finished"],
+            notify_product_updates=row["notify_product_updates"],
+            created_at=row["created_at"].astimezone(timezone.utc).isoformat(),
+            updated_at=row["updated_at"].astimezone(timezone.utc).isoformat(),
         )
 
     def create_email_user(
@@ -268,6 +315,75 @@ class AuthRepository:
             if row is None:
                 return None
             return self._build_user(conn, dict(row))
+
+    def update_user_profile(
+        self,
+        user_id: str,
+        *,
+        name: str | None = None,
+        notify_job_finished: bool | None = None,
+        notify_product_updates: bool | None = None,
+    ) -> AuthenticatedUser:
+        """Update the supplied profile fields for an active user."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE users
+                SET name = COALESCE(%s, name),
+                    notify_job_finished = COALESCE(%s, notify_job_finished),
+                    notify_product_updates = COALESCE(%s, notify_product_updates),
+                    updated_at = NOW()
+                WHERE user_id = %s AND is_active
+                RETURNING *
+                """,
+                (name, notify_job_finished, notify_product_updates, user_id),
+            ).fetchone()
+            if row is None:
+                raise UserInactiveError("An active user account is required.")
+            return self._build_user(conn, row)
+
+    @staticmethod
+    def _lock_active_user(
+        conn: psycopg.Connection[dict[str, Any]], user_id: str
+    ) -> None:
+        row = conn.execute(
+            "SELECT user_id FROM users WHERE user_id = %s AND is_active FOR UPDATE",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            raise UserInactiveError("An active user account is required.")
+
+    def change_email_password(
+        self,
+        user_id: str,
+        *,
+        current_password: str,
+        new_password_hash_fn: Callable[[], str],
+        verify_password_fn: Callable[[str, str], bool],
+        current_session_id: str | None = None,
+    ) -> int:
+        """Verify and rotate an email password, revoking the user's other sessions."""
+        with self._connect() as conn:
+            self._lock_active_user(conn, user_id)
+            identity = conn.execute(
+                """
+                SELECT identity_id, password_hash
+                FROM auth_identities
+                WHERE user_id = %s AND provider = 'email'
+                """,
+                (user_id,),
+            ).fetchone()
+            if identity is None or not identity["password_hash"]:
+                raise EmailPasswordUnavailableError("This account signs in via Google OAuth.")
+            if not verify_password_fn(current_password, identity["password_hash"]):
+                raise IncorrectCurrentPasswordError("Current password is incorrect.")
+
+            conn.execute(
+                "UPDATE auth_identities SET password_hash = %s WHERE identity_id = %s",
+                (new_password_hash_fn(), identity["identity_id"]),
+            )
+            conn.execute("UPDATE users SET updated_at = NOW() WHERE user_id = %s", (user_id,))
+            return self._revoke_active_sessions(conn, user_id, except_session_id=current_session_id)
 
     def upsert_google_user(
         self,
@@ -360,24 +476,33 @@ class AuthRepository:
             return self._build_user(conn, dict(created_user))
 
     def create_session(
-        self, user_id: str, *, ttl_days: int = 14
+        self,
+        user_id: str,
+        *,
+        ttl_days: int = 14,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Create a persisted session storing only the SHA-256 token digest."""
+        """Create a session with client metadata and a SHA-256 digest of the token."""
         raw_token = secrets.token_urlsafe(32)
         token_hash = hash_session_token(raw_token)
         session_id = f"ses_{uuid.uuid4().hex[:16]}"
         now = _utc_now_dt()
         expires_at = now + timedelta(days=max(1, int(ttl_days)))
+        user_agent = sanitize_session_metadata(user_agent, 512)
+        ip_address = sanitize_session_metadata(ip_address, 64)
         with self._connect() as conn:
+            self._lock_active_user(conn, user_id)
             row = conn.execute(
                 """
                 INSERT INTO auth_sessions (
-                    session_id, token_hash, user_id, expires_at, revoked_at, created_at, last_seen_at
+                    session_id, token_hash, user_id, expires_at, created_at, last_seen_at,
+                    user_agent, ip_address
                 )
-                VALUES (%s, %s, %s, %s, NULL, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (session_id, token_hash, user_id, expires_at, now, now),
+                (session_id, token_hash, user_id, expires_at, now, now, user_agent, ip_address),
             ).fetchone()
             assert row is not None
             return raw_token, dict(row)
@@ -402,10 +527,15 @@ class AuthRepository:
                     s.revoked_at,
                     s.created_at AS session_created_at,
                     s.last_seen_at,
+                    s.user_agent,
+                    s.ip_address,
                     u.email,
                     u.name,
                     u.avatar_url,
-                    u.is_active
+                    u.notify_job_finished,
+                    u.notify_product_updates,
+                    u.created_at,
+                    u.updated_at
                 FROM auth_sessions s
                 JOIN users u ON u.user_id = s.user_id
                 WHERE s.token_hash = %s
@@ -431,9 +561,74 @@ class AuthRepository:
                 "revoked_at": row["revoked_at"],
                 "created_at": row["session_created_at"],
                 "last_seen_at": now if touch else row["last_seen_at"],
+                "user_agent": row["user_agent"],
+                "ip_address": row["ip_address"],
             }
             user = self._build_user(conn, dict(row))
             return session_dict, user
+
+    def list_active_sessions(
+        self, user_id: str, *, current_session_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List active sessions with client metadata safe for API serialization."""
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT session_id, created_at, last_seen_at, expires_at, user_agent, ip_address,
+                       session_id IS NOT DISTINCT FROM %s AS is_current
+                FROM auth_sessions
+                WHERE user_id = %s AND revoked_at IS NULL AND expires_at > NOW()
+                ORDER BY last_seen_at DESC, created_at DESC
+                """,
+                (current_session_id, user_id),
+            ).fetchall()
+
+    def revoke_session_by_id(self, user_id: str, session_id: str) -> bool:
+        """Revoke an active session owned by the user."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE auth_sessions SET revoked_at = NOW()
+                WHERE user_id = %s AND session_id = %s
+                  AND revoked_at IS NULL AND expires_at > NOW()
+                """,
+                (user_id, session_id),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _revoke_active_sessions(
+        conn: psycopg.Connection[dict[str, Any]],
+        user_id: str,
+        *,
+        except_session_id: str | None = None,
+    ) -> int:
+        cur = conn.execute(
+            """
+            UPDATE auth_sessions SET revoked_at = NOW()
+            WHERE user_id = %s AND revoked_at IS NULL AND expires_at > NOW()
+              AND session_id IS DISTINCT FROM %s
+            """,
+            (user_id, except_session_id),
+        )
+        return cur.rowcount
+
+    def revoke_all_sessions(self, user_id: str) -> int:
+        """Revoke the user's active sessions in a single transaction."""
+        with self._connect() as conn:
+            return self._revoke_active_sessions(conn, user_id)
+
+    def deactivate_account(self, user_id: str) -> int:
+        """Disable the account and revoke its active sessions atomically."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE users SET is_active = FALSE, deactivated_at = NOW(), updated_at = NOW()
+                WHERE user_id = %s AND is_active
+                """,
+                (user_id,),
+            )
+            return self._revoke_active_sessions(conn, user_id)
 
     def revoke_session_by_token(self, raw_token: str) -> bool:
         """Revoke an active session matching `raw_token`."""

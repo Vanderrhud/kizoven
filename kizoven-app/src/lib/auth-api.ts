@@ -7,6 +7,11 @@ export interface AuthUser {
   name: string;
   avatar_url: string | null;
   auth_providers: string[];
+  notify_job_finished: boolean;
+  notify_product_updates: boolean;
+  has_password: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface AuthProviders {
@@ -89,10 +94,11 @@ async function readErrorDetail(
   }
 }
 
-async function requestAuthJson<T>(
+export async function requestAuthJson<T>(
   path: string,
   init: RequestInit,
-  options?: AuthRequestOptions
+  options?: AuthRequestOptions,
+  fallback?: string
 ): Promise<T> {
   const base = resolveAuthApiBaseUrl(options?.apiBaseUrl);
   const fetcher = options?.fetchImpl ?? fetch;
@@ -109,7 +115,7 @@ async function requestAuthJson<T>(
   if (!res.ok) {
     const detail = await readErrorDetail(
       res,
-      `Authentication request failed (HTTP ${res.status})`
+      fallback ?? `Authentication request failed (HTTP ${res.status})`
     );
     throw new AuthApiError(res.status, detail);
   }

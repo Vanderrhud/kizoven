@@ -13,6 +13,9 @@ export interface WorkspaceSessionSummary {
   userInitials: string;
   avatarUrl?: string | null;
   authProviders?: string[];
+  notifyJobFinished: boolean;
+  notifyProductUpdates: boolean;
+  hasPassword: boolean;
   creditsRemaining: number;
   creditsMonthlyLimit: number;
   activeJob: WorkspaceActiveJob | null;
@@ -59,6 +62,9 @@ export function buildWorkspaceSessionSummary(
     userInitials: deriveUserInitials(userName, user.email),
     avatarUrl: user.avatar_url,
     authProviders: [...user.auth_providers],
+    notifyJobFinished: user.notify_job_finished,
+    notifyProductUpdates: user.notify_product_updates,
+    hasPassword: user.has_password,
     creditsRemaining: 240,
     creditsMonthlyLimit: 300,
     activeJob: activeJob ?? null,
