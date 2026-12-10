@@ -63,4 +63,11 @@
 - Considered alternatives: Authentication in `kizoven-app` (Better Auth / Auth.js) with JWT verification in `kizoven-api`; managed authentication SaaS (Clerk / Amazon Cognito).
 - Boundaries: Email verification and magic-link login are deferred until an email delivery adapter is configured.
 
+### D-010 — Credit-Only Billing with a Fixed Credit Anchor
+
+- Date: 2026-12-10
+- Decision: Bill all Kizoven tools exclusively through prepaid credits, with no subscriptions or hybrid plans. One credit is anchored at USD 0.005 (200 credits = USD 1), and credit amounts are always integers.
+- Rationale: A single shared currency lets every current and future tool price its usage consistently, and an integer ledger keeps balances exact inside the PostgreSQL ACID boundary (`D-005`, `D-009`).
+- Boundaries: Not yet decided — signup free credit amount, free re-render policy, and micro-transaction packs. Per-tool credit rates are defined in OpenSpec specs, not here.
+
 ## Inactive
