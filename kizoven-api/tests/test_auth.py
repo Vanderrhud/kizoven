@@ -832,6 +832,9 @@ def test_job_ownership_isolation_legacy_null_and_spoof_protection(
         assert app.state.repo.get_job(job_a_id)["status"] == "running"
 
         # User A running a job does NOT block User B under '1 User = 1 Active Job'
+        app.state.billing.grant(
+            user_b["user_id"], 7, reason="test_funding", idempotency_key=f"test:{user_b['user_id']}"
+        )
         enqueue_b = client_b.post(f"/api/jobs/{job_b_id}/enqueue")
         assert enqueue_b.status_code == 202
     finally:

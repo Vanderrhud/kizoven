@@ -4,6 +4,7 @@ import * as React from "react";
 import { Loader2, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Button } from "@/components/ui/button";
 import {
   Drawer,
@@ -14,6 +15,7 @@ import {
   DrawerTitle,
 } from "@/components/ui/drawer";
 import { Input } from "@/components/ui/input";
+import { InsufficientCreditsError } from "@/lib/billing-api";
 import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
 import { buildMergedWordEdits } from "@/components/clipper/clipper-helpers";
 import { cn } from "@/lib/utils";
@@ -41,6 +43,8 @@ export function ClipQuickEditDrawer({
 }: ClipQuickEditDrawerProps) {
   const t = useTranslations("project.editor");
   const tClipper = useTranslations("clipper");
+  const tCredits = useTranslations("credits");
+  const { refreshBilling } = useAuthSession();
 
   const [loading, setLoading] = React.useState(false);
   const [payload, setPayload] = React.useState<ClipEditorPayload | null>(null);
@@ -146,8 +150,15 @@ export function ClipQuickEditDrawer({
       onUpdated(updatedSnapshot);
       onClose();
     } catch (err) {
-      toast.error(err instanceof ClipperApiError ? err.detail : t("subtitle"));
+      toast.error(
+        err instanceof InsufficientCreditsError
+          ? tCredits("insufficient")
+          : err instanceof ClipperApiError
+            ? err.detail
+            : t("subtitle")
+      );
     } finally {
+      refreshBilling();
       setSaving(false);
     }
   }

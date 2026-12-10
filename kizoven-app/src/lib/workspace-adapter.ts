@@ -16,8 +16,7 @@ export interface WorkspaceSessionSummary {
   notifyJobFinished: boolean;
   notifyProductUpdates: boolean;
   hasPassword: boolean;
-  creditsRemaining: number;
-  creditsMonthlyLimit: number;
+  creditsRemaining: number | null;
   activeJob: WorkspaceActiveJob | null;
 }
 
@@ -48,11 +47,12 @@ export function deriveUserInitials(name: string, email?: string): string {
 
 /**
  * Maps an authenticated user record into the workspace summary shape consumed
- * by AppShell, UserAvatarMenu, AccountWorkspace, and BillingWorkspace.
+ * by AppShell and UserAvatarMenu.
  */
 export function buildWorkspaceSessionSummary(
   user: AuthUser,
-  activeJob?: WorkspaceActiveJob | null
+  activeJob?: WorkspaceActiveJob | null,
+  creditsRemaining: number | null = null
 ): WorkspaceSessionSummary {
   const userName = user.name.trim() || user.email;
   return {
@@ -65,8 +65,7 @@ export function buildWorkspaceSessionSummary(
     notifyJobFinished: user.notify_job_finished,
     notifyProductUpdates: user.notify_product_updates,
     hasPassword: user.has_password,
-    creditsRemaining: 240,
-    creditsMonthlyLimit: 300,
+    creditsRemaining,
     activeJob: activeJob ?? null,
   };
 }

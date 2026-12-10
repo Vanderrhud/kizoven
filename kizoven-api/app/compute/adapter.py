@@ -493,6 +493,8 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
             "AUTOCLIPPER_JOB_CONFIG_JSON": ctx.job_config.model_dump_json(),
             "AUTOCLIPPER_ALLOW_SOURCE_CACHE": "1",
         }
+        if ctx.billing_keys:
+            envs["AUTOCLIPPER_BILLING_KEYS_JSON"] = json.dumps(ctx.billing_keys)
         if ctx.target_clip_id:
             envs["AUTOCLIPPER_TARGET_CLIP_ID"] = ctx.target_clip_id
         if ctx.clip_overrides is not None:

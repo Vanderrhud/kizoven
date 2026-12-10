@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertCircle,
   Check,
@@ -12,9 +13,14 @@ import {
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { Button } from "@/components/ui/button";
 import { TextShimmer } from "@/components/ui/text-shimmer";
+import {
+  InsufficientCreditsError,
+  quoteClipSelection,
+} from "@/lib/billing-api";
 import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
 import { cn } from "@/lib/utils";
 import type {
@@ -42,17 +48,32 @@ export function ProjectProcessingStage({
   onJobUpdated,
 }: ProjectProcessingStageProps) {
   const t = useTranslations("project");
+  const tCredits = useTranslations("credits");
+  const { billing, billingError, refreshBilling } = useAuthSession();
   const [cancelling, setCancelling] = React.useState(false);
   const [candidates, setCandidates] = React.useState<CuratedClipCandidate[]>(
     []
   );
   const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
   const [confirming, setConfirming] = React.useState(false);
+  const [selectionRejected, setSelectionRejected] = React.useState(false);
   const [planLoading, setPlanLoading] = React.useState(false);
   const [planError, setPlanError] = React.useState<string | null>(null);
   const [planReloadTick, setPlanReloadTick] = React.useState(0);
 
   const isReviewPause = job.status === "awaiting_selection";
+  const resolution = job.job_config?.output_resolution;
+  const quote =
+    billing && resolution
+      ? quoteClipSelection(billing, resolution, selectedIds.length)
+      : null;
+  const cannotAffordSelection = quote?.canAfford === false;
+  const confirmDisabled =
+    planLoading ||
+    confirming ||
+    cancelling ||
+    selectedIds.length === 0 ||
+    !quote?.canAfford;
 
   const tRef = React.useRef(t);
   React.useEffect(() => {
@@ -130,24 +151,35 @@ export function ProjectProcessingStage({
       onJobUpdated(updated);
     } catch (err) {
       toast.error(
-        err instanceof ClipperApiError ? err.detail : t("failedTitle")
+        err instanceof InsufficientCreditsError
+          ? tCredits("insufficient")
+          : err instanceof ClipperApiError
+            ? err.detail
+            : t("failedTitle")
       );
     } finally {
+      refreshBilling();
       setCancelling(false);
     }
   }
 
   async function handleConfirmSelection() {
-    if (selectedIds.length === 0) return;
+    if (confirmDisabled) return;
+    setSelectionRejected(false);
     setConfirming(true);
     try {
       const updated = await clipperApi.selectClips(job.job_id, selectedIds);
       onJobUpdated(updated);
     } catch (err) {
-      toast.error(
-        err instanceof ClipperApiError ? err.detail : t("failedTitle")
-      );
+      if (err instanceof InsufficientCreditsError) {
+        setSelectionRejected(true);
+      } else {
+        toast.error(
+          err instanceof ClipperApiError ? err.detail : t("failedTitle")
+        );
+      }
     } finally {
+      refreshBilling();
       setConfirming(false);
     }
   }
@@ -215,7 +247,10 @@ export function ProjectProcessingStage({
                 <button
                   key={cand.clip_id}
                   type="button"
+                  aria-pressed={checked}
+                  disabled={confirming}
                   onClick={() => {
+                    setSelectionRejected(false);
                     setSelectedIds((prev) =>
                       prev.includes(cand.clip_id)
                         ? prev.filter((id) => id !== cand.clip_id)
@@ -257,27 +292,68 @@ export function ProjectProcessingStage({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-3">
-          <Button
-            type="button"
-            size="lg"
-            disabled={planLoading || confirming || selectedIds.length === 0}
-            onClick={() => void handleConfirmSelection()}
-            className="cta-pill h-11 px-7 font-semibold hover:bg-[var(--primary-hover)]"
-          >
-            {confirming && <Loader2 className="size-4 animate-spin" />}
-            <span>{t("confirmSelection", { count: selectedIds.length })}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="lg"
-            disabled={cancelling}
-            onClick={() => void handleCancel()}
-            className="h-11 rounded-full border-border/80 px-5 font-medium"
-          >
-            {t("cancelAction")}
-          </Button>
+        <div className="space-y-3">
+          {(cannotAffordSelection || selectionRejected) && (
+            <p role="status" className="text-sm text-destructive">
+              {tCredits("insufficient")}{" "}
+              <Link
+                href="/billing"
+                className="font-medium underline underline-offset-2"
+              >
+                {tCredits("viewBilling")}
+              </Link>
+            </p>
+          )}
+          {!quote && selectedIds.length > 0 && (
+            <div className="flex flex-wrap items-center gap-3">
+              <p role="status" className="text-sm text-muted-foreground">
+                {t(
+                  !resolution || billingError
+                    ? "selectionCostError"
+                    : "selectionCostLoading"
+                )}
+              </p>
+              {billingError && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={refreshBilling}
+                >
+                  {t("retryLoad")}
+                </Button>
+              )}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              size="lg"
+              disabled={confirmDisabled}
+              onClick={() => void handleConfirmSelection()}
+              className="cta-pill h-11 px-7 font-semibold hover:bg-[var(--primary-hover)]"
+            >
+              {confirming && <Loader2 className="size-4 animate-spin" />}
+              <span>
+                {quote && selectedIds.length > 0
+                  ? t("confirmSelectionWithCost", {
+                      count: selectedIds.length,
+                      credits: quote.cost,
+                    })
+                  : t("confirmSelection")}
+              </span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              disabled={cancelling || confirming}
+              onClick={() => void handleCancel()}
+              className="h-11 rounded-full border-border/80 px-5 font-medium"
+            >
+              {t("cancelAction")}
+            </Button>
+          </div>
         </div>
       </div>
     );

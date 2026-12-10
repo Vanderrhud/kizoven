@@ -953,6 +953,7 @@ class LiveCuratorAdapter(BlockAdapter):
             angle_preset=jcfg.angle_preset,
             custom_brief=jcfg.custom_brief,
         )
+        artifact.billing_key = ctx.billing_keys.get("")
         ctx.workspace.write_json_artifact(self.output_artifact, artifact)
         return artifact
 

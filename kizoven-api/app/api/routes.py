@@ -394,7 +394,7 @@ async def enqueue_job(
         return runner.enrich_job(refreshed) if refreshed else snapshot
     except UserActiveJobLimitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except JobNotFoundError as exc:
+    except (JobNotFoundError, UnknownBlockError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
@@ -424,15 +424,14 @@ async def select_clips(
     runner = _get_runner(request)
     _require_owned_job(runner.repo, job_id, current_user)
     try:
-        runner.select_clips_and_prepare(job_id, payload.selected_clip_ids)
         if payload.async_mode:
-            snapshot = runner.enqueue(job_id, action="resume_from_clip_fetcher")
+            snapshot = runner.select_clips_and_prepare(job_id, payload.selected_clip_ids, enqueue=True)
             await runner.drain_queue_once()
             return JSONResponse(
                 status_code=status.HTTP_202_ACCEPTED, content=snapshot
             )
-        return await runner.run_all(job_id, start_from="clip_fetcher")
-    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+        return await runner.render_selected_clips(job_id, payload.selected_clip_ids)
+    except (WorkerBusyError, UserActiveJobLimitError, JobStateConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except JobNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -562,7 +561,7 @@ async def run_block(
                 status_code=status.HTTP_202_ACCEPTED, content=snapshot
             )
         return await runner.run_block(job_id, block_name)
-    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+    except (WorkerBusyError, UserActiveJobLimitError, JobStateConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (JobNotFoundError, UnknownBlockError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -588,7 +587,7 @@ async def run_all(
                 status_code=status.HTTP_202_ACCEPTED, content=snapshot
             )
         return await runner.run_all(job_id)
-    except (WorkerBusyError, UserActiveJobLimitError) as exc:
+    except (WorkerBusyError, UserActiveJobLimitError, JobStateConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except JobNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

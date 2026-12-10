@@ -725,6 +725,7 @@ class LiveRendererAdapter(BlockAdapter):
             poster_path=f"output/{item.clip_id}.jpg" if poster_path is not None else None,
             duration_sec=clip_dur,
             file_size_bytes=mp4_abs.stat().st_size,
+            billing_key=ctx.billing_keys.get(item.clip_id),
         )
 
     def _extract_poster(

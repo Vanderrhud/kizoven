@@ -30,6 +30,8 @@ class BlockContext:
     clip_overrides: ClipOverrides | None = None
     allow_source_cache: bool | None = None
     cancel_check: Callable[[], bool] | None = None
+    # Per-clip charge keys. The empty key is reserved for the analysis charge.
+    billing_keys: dict[str, str] = field(default_factory=dict)
 
 
 class BlockAdapter(ABC):

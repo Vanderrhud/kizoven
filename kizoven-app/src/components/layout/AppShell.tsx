@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { LayoutGroup, motion } from "motion/react";
-import { useTranslations } from "next-intl";
+import { useFormatter, useTranslations } from "next-intl";
 import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { KizovenLogo } from "@/components/brand/KizovenLogo";
 import { UserAvatarMenu } from "@/components/layout/UserAvatarMenu";
@@ -80,19 +80,7 @@ function SidebarContent({
   const tNav = useTranslations("nav");
   const tCredits = useTranslations("credits");
   const tJob = useTranslations("jobIndicator");
-
-  const creditPct =
-    summary.creditsMonthlyLimit > 0
-      ? Math.min(
-          100,
-          Math.max(
-            0,
-            Math.round(
-              (summary.creditsRemaining / summary.creditsMonthlyLimit) * 100
-            )
-          )
-        )
-      : 0;
+  const format = useFormatter();
 
   function renderNavLink(item: NavItemConfig) {
     const active = isRouteActive(pathname, item);
@@ -180,31 +168,18 @@ function SidebarContent({
           </Link>
         )}
 
-        {/* Clean Progress Line */}
         <Link
           href="/billing"
           onClick={onNavigate}
-          className="group flex flex-col gap-2 px-1.5 py-1 transition-opacity hover:opacity-85"
+          className="flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs transition-colors hover:bg-muted/70"
         >
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-muted-foreground">
-              {tCredits("label")}
-            </span>
-            <span className="font-tabular font-semibold text-foreground">
-              {tCredits("ratio", {
-                remaining: summary.creditsRemaining,
-                total: summary.creditsMonthlyLimit,
-              })}
-            </span>
-          </div>
-          <div className="h-1 w-full overflow-hidden rounded-full bg-border">
-            <div
-              className="h-full rounded-full bg-primary shadow-[0_0_10px_rgba(59,130,246,0.65)] transition-all"
-              style={{ width: `${creditPct}%` }}
-            />
-          </div>
-          <span className="text-[11px] font-medium text-primary">
-            {tCredits("upgrade")}
+          <span className="font-medium text-muted-foreground">
+            {tCredits("label")}
+          </span>
+          <span className="font-tabular font-semibold text-foreground">
+            {summary.creditsRemaining === null
+              ? tCredits("unknown")
+              : format.number(summary.creditsRemaining)}
           </span>
         </Link>
 

@@ -19,6 +19,7 @@ import {
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { ClipQuickEditDrawer } from "@/components/clipper/ClipQuickEditDrawer";
 import { ProjectProcessingStage } from "@/components/clipper/ProjectProcessingStage";
 import {
@@ -36,6 +37,10 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import {
+  INSUFFICIENT_CREDITS_CODE,
+  InsufficientCreditsError,
+} from "@/lib/billing-api";
 import {
   ClipperApiError,
   clipperApi,
@@ -66,6 +71,8 @@ function formatClipDuration(sec: number): string {
 
 export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
   const t = useTranslations("project");
+  const tCredits = useTranslations("credits");
+  const { refreshBilling } = useAuthSession();
   const router = useRouter();
 
   const [job, setJob] = React.useState<JobSnapshot | null>(null);
@@ -143,11 +150,28 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
 
   React.useEffect(() => {
     if (!shouldListen) return;
+    let previousState: string | undefined;
     const sync = startJobLiveSync({
       jobId: projectId,
       subscribeJobEvents: clipperApi.subscribeJobEvents,
       getJob: clipperApi.getJob,
-      onSnapshot: (snap) => setJob(snap),
+      onSnapshot: (snap) => {
+        setJob(snap);
+        // Charges and refunds can land after the job action returns.
+        const state = [
+          snap.status,
+          snap.blocks.find((block) => block.block_name === "transcriber")
+            ?.status,
+          snap.blocks.find((block) => block.block_name === "clip_fetcher")
+            ?.status,
+          snap.clips.filter((clip) => clip.render_status === "rendering")
+            .length,
+        ].join(":");
+        if (state !== previousState) {
+          previousState = state;
+          refreshBilling();
+        }
+      },
       pollIntervalMs: 5000,
     });
     liveSyncRef.current = sync;
@@ -158,7 +182,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
         liveSyncRef.current = null;
       }
     };
-  }, [projectId, shouldListen]);
+  }, [projectId, refreshBilling, shouldListen]);
 
   async function handleStartDraft() {
     setStartingDraft(true);
@@ -167,9 +191,14 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
       handleJobUpdated(updated);
     } catch (err) {
       toast.error(
-        err instanceof ClipperApiError ? err.detail : t("failedTitle")
+        err instanceof InsufficientCreditsError
+          ? tCredits("insufficient")
+          : err instanceof ClipperApiError
+            ? err.detail
+            : t("failedTitle")
       );
     } finally {
+      refreshBilling();
       setStartingDraft(false);
     }
   }
@@ -321,6 +350,7 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
   }
 
   if (job.status === "failed" || job.status === "cancelled") {
+    const insufficientCredits = job.error_code === INSUFFICIENT_CREDITS_CODE;
     return (
       <div className="mx-auto max-w-3xl px-4 py-16 sm:px-8">
         <div className="studio-surface space-y-6 p-6 sm:p-8">
@@ -333,20 +363,22 @@ export function ProjectWorkspace({ projectId }: ProjectWorkspaceProps) {
               ? t("cancelledTitle")
               : t("failedTitle")}
           </h1>
-          {job.user_message && (
+          {(insufficientCredits || job.user_message) && (
             <p className="text-[15px] leading-relaxed text-muted-foreground">
-              {job.user_message}
+              {insufficientCredits
+                ? tCredits("insufficient")
+                : job.user_message}
             </p>
           )}
           <div className="flex flex-wrap gap-3">
             <Link
-              href="/clipper"
+              href={insufficientCredits ? "/billing" : "/clipper"}
               className={cn(
                 buttonVariants({ variant: "default", size: "lg" }),
                 "cta-pill h-11 px-6 font-semibold hover:bg-[var(--primary-hover)]"
               )}
             >
-              {t("tryAgain")}
+              {insufficientCredits ? tCredits("viewBilling") : t("tryAgain")}
             </Link>
             <Link
               href="/"

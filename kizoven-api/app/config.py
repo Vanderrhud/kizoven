@@ -2,6 +2,8 @@
 
 from pathlib import Path
 from typing import Literal
+
+from pydantic import PositiveInt, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper"
@@ -94,6 +96,19 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     modal_token_id: str = ""
     modal_token_secret: str = ""
+
+    credit_analysis_per_minute: PositiveInt = 7
+    credit_render_720p: PositiveInt = 3
+    credit_render_1080p: PositiveInt = 4
+
+    @field_validator("credit_analysis_per_minute", "credit_render_720p", "credit_render_1080p", mode="before")
+    @classmethod
+    def validate_credit_rate(cls, value: object) -> int:
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+            return int(value)
+        raise ValueError("Credit rate must be a positive integer")
 
     # First-party authentication & Google OAuth (PKCE)
     auth_session_ttl_days: int = 14

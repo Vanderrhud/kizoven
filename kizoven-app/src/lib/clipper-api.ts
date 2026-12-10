@@ -1,4 +1,8 @@
 import { getApiUrl } from "./env";
+import {
+  INSUFFICIENT_CREDITS_CODE,
+  InsufficientCreditsError,
+} from "./billing-api";
 import type {
   ClipEditorPayload,
   ClipOverrides,
@@ -47,6 +51,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     let errorCode: string | undefined;
     try {
       const data = await res.json();
+      if (typeof data?.code === "string") errorCode = data.code;
       if (typeof data?.detail === "string") {
         detail = data.detail;
       } else if (
@@ -65,6 +70,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       }
     } catch {
       // ignore non-json responses
+    }
+    if (res.status === 402 && errorCode === INSUFFICIENT_CREDITS_CODE) {
+      throw new InsufficientCreditsError();
     }
     throw new ClipperApiError(res.status, detail, errorCode);
   }

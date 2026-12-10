@@ -425,6 +425,7 @@ class ClipsPlanArtifact(BaseModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     target_max_clips: int | None = Field(default=None, ge=1, le=100)
+    billing_key: str | None = None
     clips: list[ClipCandidate] = Field(min_length=1)
 
 
@@ -513,6 +514,7 @@ class RenderedClipItem(BaseModel):
     poster_path: str | None = None
     duration_sec: float = Field(gt=0.0)
     file_size_bytes: int = Field(ge=0)
+    billing_key: str | None = None
 
 
 class RenderManifestArtifact(BaseModel):

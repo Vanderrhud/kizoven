@@ -173,6 +173,7 @@ def execute_sandbox_block(
     target_clip_id: str | None = None,
     clip_overrides: ClipOverrides | None = None,
     allow_source_cache: bool | None = None,
+    billing_keys: dict[str, str] | None = None,
     settings: Settings | None = None,
     storage: StorageAdapter | None = None,
     registry: Any | None = None,
@@ -214,6 +215,7 @@ def execute_sandbox_block(
         target_clip_id=target_clip_id,
         clip_overrides=clip_overrides,
         allow_source_cache=allow_source_cache,
+        billing_keys=billing_keys or {},
     )
 
     t0 = time.monotonic()
@@ -324,6 +326,7 @@ def main() -> None:
         target_clip_id=target_clip_id,
         clip_overrides=clip_overrides,
         allow_source_cache=allow_source_cache,
+        billing_keys=json.loads(os.environ.get("AUTOCLIPPER_BILLING_KEYS_JSON", "{}")),
     )
     print(f"{RESULT_MARKER}{json.dumps(result)}", flush=True)
 

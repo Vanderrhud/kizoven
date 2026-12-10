@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { type AuthUser, fetchAuthMe, logoutSession } from "@/lib/auth-api";
+import { fetchBillingBalance, type BillingBalance } from "@/lib/billing-api";
 import { clipperApi } from "@/lib/clipper-api";
 import {
   buildWorkspaceSessionSummary,
@@ -50,7 +51,10 @@ interface AuthSessionContextValue {
   user: AuthUser | null;
   activeJob: WorkspaceActiveJob | null;
   summary: WorkspaceSessionSummary | null;
+  billing: BillingBalance | null;
+  billingError: boolean;
   signingOut: boolean;
+  refreshBilling: () => void;
   refreshSession: () => Promise<AuthUser | null>;
   setAuthenticatedUser: (user: AuthUser) => void;
   updateAuthenticatedUser: (user: AuthUser) => void;
@@ -76,6 +80,52 @@ export function AuthSessionProvider({
     null
   );
   const [signingOut, setSigningOut] = React.useState(false);
+  const [billingResult, setBillingResult] = React.useState<{
+    userId: string;
+    data: BillingBalance | null;
+  } | null>(null);
+  const billingSession = React.useRef<{
+    userId: string;
+    request: AbortController | null;
+  } | null>(null);
+  const billingUserId = status === "authenticated" ? user?.user_id : undefined;
+
+  const refreshBilling = React.useCallback(() => {
+    const session = billingSession.current;
+    if (!session) return;
+
+    session.request?.abort();
+    const request = new AbortController();
+    session.request = request;
+
+    void fetchBillingBalance({ signal: request.signal }).then(
+      (data) => {
+        if (!request.signal.aborted) {
+          setBillingResult({ userId: session.userId, data });
+        }
+      },
+      () => {
+        if (!request.signal.aborted) {
+          setBillingResult({ userId: session.userId, data: null });
+        }
+      }
+    );
+  }, []);
+
+  React.useEffect(() => {
+    if (!billingUserId) return;
+    const session = {
+      userId: billingUserId,
+      request: null as AbortController | null,
+    };
+    billingSession.current = session;
+    refreshBilling();
+
+    return () => {
+      session.request?.abort();
+      billingSession.current = null;
+    };
+  }, [billingUserId, refreshBilling]);
 
   const refreshSession =
     React.useCallback(async (): Promise<AuthUser | null> => {
@@ -89,11 +139,13 @@ export function AuthSessionProvider({
         }
         setUser(null);
         setActiveJob(null);
+        setBillingResult(null);
         setStatus("unauthenticated");
         return null;
       } catch {
         setUser(null);
         setActiveJob(null);
+        setBillingResult(null);
         setStatus("error");
         return null;
       }
@@ -116,6 +168,7 @@ export function AuthSessionProvider({
       React.startTransition(() => {
         setUser(null);
         setActiveJob(null);
+        setBillingResult(null);
         setStatus("unauthenticated");
         router.replace("/login");
       });
@@ -186,10 +239,21 @@ export function AuthSessionProvider({
   }, [status, user?.user_id]);
 
   const resolvedActiveJob = status === "authenticated" ? activeJob : null;
+  const currentBilling =
+    billingResult?.userId === billingUserId ? billingResult : null;
+  const billing = currentBilling?.data ?? null;
+  const billingError = currentBilling !== null && billing === null;
 
   const summary = React.useMemo(
-    () => (user ? buildWorkspaceSessionSummary(user, resolvedActiveJob) : null),
-    [resolvedActiveJob, user]
+    () =>
+      user
+        ? buildWorkspaceSessionSummary(
+            user,
+            resolvedActiveJob,
+            billing?.balance
+          )
+        : null,
+    [billing?.balance, resolvedActiveJob, user]
   );
 
   const value = React.useMemo<AuthSessionContextValue>(
@@ -198,7 +262,10 @@ export function AuthSessionProvider({
       user,
       activeJob: resolvedActiveJob,
       summary,
+      billing,
+      billingError,
       signingOut,
+      refreshBilling,
       refreshSession,
       setAuthenticatedUser,
       updateAuthenticatedUser,
@@ -206,7 +273,10 @@ export function AuthSessionProvider({
       signOut,
     }),
     [
+      billing,
+      billingError,
       clearAuthenticatedSession,
+      refreshBilling,
       refreshSession,
       resolvedActiveJob,
       setAuthenticatedUser,

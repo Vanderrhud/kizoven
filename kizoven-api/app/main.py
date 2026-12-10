@@ -5,15 +5,18 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router as api_router
 from app.auth.account_routes import router as account_router
 from app.auth.routes import router as auth_router
 from app.auth.store import AuthRepository
+from app.billing.errors import InsufficientCreditsError
+from app.billing.routes import router as billing_router
+from app.billing.store import BillingStore
 from app.blocks.stubs import create_default_registry
 from app.compute.adapter import create_compute_adapter
 from app.config import Settings, get_settings
@@ -38,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database_url=cfg.database_url,
         pool=repo._pool,
     )
+    billing = BillingStore(connect=repo._connect)
     registry = create_default_registry(cfg)
     storage = create_storage_adapter(cfg)
     compute = create_compute_adapter(cfg)
@@ -47,6 +51,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs_dir=cfg.jobs_dir,
         storage=storage,
         compute=compute,
+        billing=billing,
+        settings=cfg,
         stale_after_sec=int(cfg.e2b_sandbox_timeout_sec) + 120,
     )
     # Perform immediate startup crash recovery for any orphaned running jobs/blocks
@@ -95,6 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.repo = repo
     app.state.auth_repo = auth_repo
+    app.state.billing = billing
     app.state.registry = registry
     app.state.storage = storage
     app.state.compute = compute
@@ -103,6 +110,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(account_router)
     app.include_router(api_router)
+    app.include_router(billing_router)
+
+    @app.exception_handler(InsufficientCreditsError)
+    async def insufficient_credits(_request: Request, exc: InsufficientCreditsError) -> JSONResponse:
+        return JSONResponse(status_code=402, content={"code": exc.code})
 
     static_dir = Path(cfg.static_dir)
     if static_dir.is_dir():

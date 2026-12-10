@@ -106,6 +106,7 @@ class StubCuratorAdapter(BlockAdapter):
         first = transcript.segments[0]
         last = transcript.segments[-1]
         artifact = ClipsPlanArtifact(
+            billing_key=ctx.billing_keys.get(""),
             provider="stub_llm",
             model="stub-curator",
             clips=[
@@ -215,6 +216,7 @@ class StubRendererAdapter(BlockAdapter):
                     output_path=f"output/{plan.clip_id}.mp4",
                     duration_sec=round(duration, 2),
                     file_size_bytes=0,
+                    billing_key=ctx.billing_keys.get(plan.clip_id),
                 )
             )
         artifact = RenderManifestArtifact(

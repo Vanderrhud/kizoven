@@ -12,6 +12,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
 | Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
 | Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and deactivation under `/api/account/*`. |
+| Billing Module | `kizoven-api/app/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, and balance and ledger reads under `/api/billing/*`. The job runner charges Video Clipper analysis and render work and refunds failed or cancelled work. |
 | Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, queue dispatch, recovery, and job lifecycle management. |
 | Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing. |
 | LLM Adapter | `kizoven-api/app/llm/` | Provider-agnostic language model execution and fallback routing. |
@@ -20,7 +21,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Storage Layer | `kizoven-api/app/storage/` | Database persistence and media artifact storage. |
 | Image Processing | `kizoven-app/src/lib/canvas-upscaler.ts` | Browser-based image enhancement. |
 
-`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Credit balances are not yet wired.
+`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Credit balances and charges are enforced by the Billing Module; purchasing credits is not yet available.
 
 ## Primary Flows
 
@@ -52,7 +53,7 @@ The workspace retrieves video job data from the backend and combines it with loc
 
 ## Data Storage
 
-- PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
+- PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
 - Media files and processing artifacts are stored through the storage adapter, using either local filesystem storage or Cloudflare R2.
 - Browser local storage holds saved image assets.
 

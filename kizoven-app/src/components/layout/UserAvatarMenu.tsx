@@ -2,8 +2,16 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { ChevronUp, Globe, LogOut, Moon, Sun, UserCog } from "lucide-react";
-import { useTranslations } from "next-intl";
+import {
+  ChevronUp,
+  Coins,
+  Globe,
+  LogOut,
+  Moon,
+  Sun,
+  UserCog,
+} from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
@@ -42,6 +50,8 @@ export function UserAvatarMenu({
   compact = false,
 }: UserAvatarMenuProps) {
   const t = useTranslations("avatar");
+  const tCredits = useTranslations("credits");
+  const format = useFormatter();
   const { resolvedTheme, setTheme } = useTheme();
   const [localeCode, setLocaleCode] = React.useState("en");
   const mounted = React.useSyncExternalStore(
@@ -149,6 +159,19 @@ export function UserAvatarMenu({
         </DropdownMenuSub>
 
         <DropdownMenuSeparator />
+
+        <DropdownMenuItem
+          render={<Link href="/billing" />}
+          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2"
+        >
+          <Coins className="size-4 text-muted-foreground" />
+          <span>{tCredits("label")}</span>
+          <span className="font-tabular ml-auto text-xs font-medium">
+            {summary.creditsRemaining === null
+              ? tCredits("unknown")
+              : format.number(summary.creditsRemaining)}
+          </span>
+        </DropdownMenuItem>
 
         <DropdownMenuItem
           render={<Link href="/account" />}

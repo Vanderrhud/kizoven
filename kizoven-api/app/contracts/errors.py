@@ -7,6 +7,11 @@ from typing import Any
 
 _ERROR_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
+        ("insufficient_credits",),
+        "insufficient_credits",
+        "Kredit tidak cukup untuk melanjutkan proses.",
+    ),
+    (
         ("audio_only_not_supported", "does not contain any video stream", "audio-only"),
         "AUDIO_ONLY_NOT_SUPPORTED",
         "File audio murni belum didukung. Silakan unggah file video (.mp4, .mov, atau .webm).",

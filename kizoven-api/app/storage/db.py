@@ -12,9 +12,18 @@ from typing import Any, Callable, Iterator
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
+from app.billing.store import BillingStore, Charge, Connection
 from app.config import DEFAULT_POSTGRES_URL
-from app.contracts.schemas import BLOCK_ORDER, BlockRunStatus, JobConfig, SourceType
+from app.contracts.schemas import (
+    BLOCK_ORDER,
+    BlockRunStatus,
+    ClipOverrides,
+    JobConfig,
+    OutputResolution,
+    SourceType,
+)
 
 
 class JobRecordNotFoundError(KeyError):
@@ -186,6 +195,7 @@ class JobRepository:
         self._pool = _PostgresConnectionPool(
             self.database_url, min_size=self.pool_min, max_size=self.pool_max
         )
+        self.billing: BillingStore | None = None
         self.init_db()
 
     def close(self) -> None:
@@ -317,6 +327,170 @@ class JobRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_job_clips_user_created ON job_clips (user_id, created_at DESC);"
             )
+
+            conn.execute(
+                "ALTER TABLE job_queue ADD COLUMN IF NOT EXISTS render_resolution TEXT"
+            )
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS billing_pending JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+
+    @staticmethod
+    def _lock_job(conn: Connection, job_id: str) -> dict[str, Any]:
+        job = conn.execute("SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)).fetchone()
+        if job is None:
+            raise JobRecordNotFoundError(f"Job not found: {job_id}")
+        return job
+
+    @staticmethod
+    def _write_pending(conn: Connection, job: dict[str, Any]) -> None:
+        conn.execute(
+            "UPDATE jobs SET billing_pending = %s WHERE job_id = %s",
+            (Jsonb(job["billing_pending"]), job["job_id"]),
+        )
+
+    def charge_analysis(self, job_id: str, amount: int) -> str | None:
+        assert self.billing is not None
+        with self._connect() as conn:
+            job = self._lock_job(conn, job_id)
+            if job["status"] == "cancelled":
+                raise JobStateConflictError("Job was cancelled")
+            key = f"analysis:{job_id}"
+            if self.billing.get_entry(conn, job["user_id"], key) is None:
+                self.billing.debit_many(conn, job["user_id"], [Charge(amount, "analysis", key, job_id)])
+                job["billing_pending"][key] = "analysis"
+                self._write_pending(conn, job)
+            return key if key in job["billing_pending"] else None
+
+    def _charge_render_in_tx(
+        self,
+        conn: Connection,
+        job: dict[str, Any],
+        scopes: dict[str, str],
+        amount: int,
+        *,
+        attempt: str,
+        reason: str = "render",
+    ) -> dict[str, str]:
+        if self.billing is None or not job["user_id"]:
+            return {}
+        job_id = job["job_id"]
+        keys = {clip_id: f"render:{job_id}:{clip_id}:{attempt}" for clip_id in scopes}
+        self.billing.debit_many(conn, job["user_id"], [
+            Charge(amount, reason, key, job_id, clip_id) for clip_id, key in keys.items()
+        ])
+        job["billing_pending"].update({key: scopes[clip_id] for clip_id, key in keys.items()})
+        if keys:
+            self._write_pending(conn, job)
+        return keys
+
+    def charge_render_batch(self, job_id: str, clip_ids: list[str], amount: int) -> dict[str, str]:
+        """Keep existing charges for this batch and exchange any skipped clips for reserves."""
+        with self._connect() as conn:
+            job = self._lock_job(conn, job_id)
+            if job["status"] == "cancelled":
+                raise JobStateConflictError("Job was cancelled")
+            assert self.billing is not None
+            pending: dict[str, str] = {}
+            for key, scope in job["billing_pending"].items():
+                if scope == "render":
+                    charge = self.billing.get_entry(conn, job["user_id"], key)
+                    assert charge is not None
+                    pending[key] = charge["clip_id"]
+            wanted = set(clip_ids)
+            obsolete = {key for key, clip_id in pending.items() if clip_id not in wanted}
+            retained = {clip_id: key for key, clip_id in pending.items() if key not in obsolete}
+            if obsolete:
+                self._settle_billing_in_tx(conn, job, scopes={"render"}, keys=obsolete)
+            added = self._charge_render_in_tx(
+                conn, job, {clip_id: "render" for clip_id in clip_ids if clip_id not in retained},
+                amount, attempt=uuid.uuid4().hex,
+            )
+            return retained | added
+
+    def select_clips_for_render(
+        self, job_id: str, clip_ids: list[str], price: Callable[[JobConfig], int], *, enqueue: bool
+    ) -> dict[str, Any]:
+        """Commit selection, charges, and the render start together under the job lock."""
+        with self._connect() as conn:
+            job = self._lock_job(conn, job_id)
+            if job["status"] != "awaiting_selection" and not (
+                job["status"] == "failed" and conn.execute(
+                    "SELECT 1 FROM job_blocks WHERE job_id = %s AND block_name = 'curator' AND status = 'completed'",
+                    (job_id,),
+                ).fetchone()
+            ):
+                raise JobStateConflictError("Job is not awaiting clip selection")
+            cfg = JobConfig.model_validate(_parse_job_config(job["job_config"]))
+            cfg.selected_clip_ids = clip_ids
+            self._charge_render_in_tx(
+                conn, job, dict.fromkeys(clip_ids, "render"), price(cfg), attempt=uuid.uuid4().hex
+            )
+            now = _utc_now()
+            conn.execute(
+                "UPDATE jobs SET job_config = %s, status = %s, updated_at = %s WHERE job_id = %s",
+                (Jsonb(cfg.model_dump()), "queued" if enqueue else "running", now, job_id),
+            )
+            if enqueue:
+                self._enqueue_in_tx(
+                    conn, job_id=job_id, action="resume_from_clip_fetcher",
+                    preserve_job_status=True, now=now,
+                )
+        updated = self.get_job(job_id)
+        assert updated is not None
+        return updated
+
+    def _settle_billing_in_tx(
+        self,
+        conn: Connection,
+        job: dict[str, Any],
+        *,
+        scopes: set[str],
+        completed: set[str] | None = None,
+        keys: set[str] | None = None,
+    ) -> None:
+        if self.billing is None:
+            return
+        pending = job["billing_pending"]
+        settled = [
+            key for key, scope in pending.items()
+            if scope in scopes and (keys is None or key in keys)
+        ]
+        if not settled:
+            return
+        for key in settled:
+            if completed is None or key not in completed:
+                self.billing.refund_in_tx(conn, job["user_id"], key)
+            del pending[key]
+        self._write_pending(conn, job)
+
+    def settle_billing(
+        self, job_id: str, scopes: set[str], completed: set[str] | None = None
+    ) -> None:
+        with self._connect() as conn:
+            job = self._lock_job(conn, job_id)
+            self._settle_billing_in_tx(conn, job, scopes=scopes, completed=completed)
+
+    def _settle_orphaned_billing(
+        self,
+        conn: Connection,
+        job_id: str,
+        completed_charges: Callable[[str], set[str]] | None,
+    ) -> None:
+        if self.billing is None:
+            return
+        job = self._lock_job(conn, job_id)
+        if not job["billing_pending"]:
+            return
+        queued = conn.execute(
+            "SELECT queue_id, action FROM job_queue WHERE job_id = %s AND status = 'queued'", (job_id,)
+        ).fetchall()
+        scopes = set(job["billing_pending"].values()) - {row["queue_id"] for row in queued}
+        if any(row["action"] == "resume_from_clip_fetcher" for row in queued):
+            scopes.discard("render")
+        if scopes:
+            completed = completed_charges(job_id) if completed_charges else set()
+            self._settle_billing_in_tx(conn, job, scopes=scopes, completed=completed)
 
     def clear_all(self) -> None:
         """Remove all rows from `jobs` (cascading to `job_blocks`, `job_queue`, and `job_clips`)."""
@@ -627,13 +801,16 @@ class JobRepository:
                 ),
             )
 
-    def update_job_status(self, job_id: str, status: str) -> None:
+    def update_job_status(self, job_id: str, status: str, *, unless_cancelled: bool = False) -> None:
         """Update the aggregate job status."""
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE jobs SET status = %s, updated_at = %s WHERE job_id = %s",
-                (status, now, job_id),
+                """
+                UPDATE jobs SET status = %s, updated_at = %s
+                WHERE job_id = %s AND (NOT %s OR status <> 'cancelled')
+                """,
+                (status, now, job_id, unless_cancelled),
             )
 
     def update_job_title(self, job_id: str, title: str) -> None:
@@ -925,12 +1102,12 @@ class JobRepository:
                 if not clean_uid:
                     return False
                 row = conn.execute(
-                    "SELECT status FROM jobs WHERE job_id = %s AND user_id = %s FOR UPDATE",
+                    "SELECT * FROM jobs WHERE job_id = %s AND user_id = %s FOR UPDATE",
                     (job_id, clean_uid),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+                    "SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
                 ).fetchone()
             if row is None:
                 return False
@@ -949,6 +1126,7 @@ class JobRepository:
                 raise JobActiveError(
                     "Cannot delete an active (queued or running) job; cancel it first."
                 )
+            self._settle_billing_in_tx(conn, row, scopes=set(row["billing_pending"].values()))
             if user_id is not None:
                 cur = conn.execute(
                     "DELETE FROM jobs WHERE job_id = %s AND user_id = %s",
@@ -981,7 +1159,8 @@ class JobRepository:
         return {row["job_id"] for row in rows}
 
     def recover_orphaned_jobs(
-        self, reason: str = "Interrupted by server restart"
+        self, reason: str = "Interrupted by server restart",
+        *, completed_charges: Callable[[str], set[str]] | None = None,
     ) -> int:
         """Reset any orphaned `running` jobs, blocks, and claimed queue items on startup."""
         now = _utc_now()
@@ -1033,6 +1212,8 @@ class JobRepository:
             ).fetchall()
             recovered.update(row["job_id"] for row in queue_rows)
             recovered.update(row["job_id"] for row in job_rows)
+            for job_id in job_ids:
+                self._settle_orphaned_billing(conn, job_id, completed_charges)
             return len(recovered)
 
     def reconcile_stale_jobs(
@@ -1041,6 +1222,7 @@ class JobRepository:
         stale_after_sec: int,
         exclude_job_ids: set[str] | frozenset[str] = frozenset(),
         reason: str = "Interrupted: stale running job reconciled",
+        completed_charges: Callable[[str], set[str]] | None = None,
     ) -> list[str]:
         """Fail orphaned `running` jobs/blocks and `claimed` queue items older than `stale_after_sec`."""
         now = _utc_now()
@@ -1101,6 +1283,7 @@ class JobRepository:
                     (now, jid),
                 )
                 if blocks.rowcount or clips or queue.rowcount or cur.rowcount:
+                    self._settle_orphaned_billing(conn, jid, completed_charges)
                     reconciled.append(jid)
         return reconciled
 
@@ -1139,7 +1322,8 @@ class JobRepository:
         queue_id = f"q_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         is_clip_rerender = action.startswith("rerender_clip:")
         should_preserve = preserve_job_status or is_clip_rerender
-        if is_clip_rerender:
+        # Review confirmation may race the analysis worker marking its queue item complete.
+        if is_clip_rerender or action == "resume_from_clip_fetcher":
             existing = conn.execute(
                 """
                 SELECT * FROM job_queue
@@ -1187,6 +1371,7 @@ class JobRepository:
         job_id: str,
         clip_id: str,
         prepare_rerender: Callable[[dict[str, Any], dict[str, Any]], tuple[dict[str, Any], str]],
+        price: Callable[[OutputResolution], int] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Commit the clip's rendering state and its queue item together."""
         with self._connect() as conn:
@@ -1234,6 +1419,23 @@ class JobRepository:
                 preserve_job_status=True,
                 now=now,
             )
+            if price is not None and self.billing is not None and job_row["user_id"]:
+                resolution = (
+                    ClipOverrides.model_validate(merged_overrides).output_resolution
+                    or JobConfig.model_validate(job_dict["job_config"]).output_resolution
+                )
+                queue_id = q_item["queue_id"]
+                if q_item["render_resolution"] != resolution:
+                    self._settle_billing_in_tx(conn, job_row, scopes={queue_id})
+                    self._charge_render_in_tx(
+                        conn, job_row, {clip_id: queue_id}, price(resolution),
+                        attempt=uuid.uuid4().hex, reason="rerender",
+                    )
+                    conn.execute(
+                        "UPDATE job_queue SET render_resolution = %s WHERE queue_id = %s",
+                        (resolution, queue_id),
+                    )
+                    q_item["render_resolution"] = resolution
             return self._normalize_clip_row(dict(updated_clip)), q_item
 
     def claim_next_queue_item(
@@ -1288,7 +1490,9 @@ class JobRepository:
                 (status, error_message, now, now, queue_id),
             )
 
-    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+    def cancel_job(
+        self, job_id: str, *, completed_charges: Callable[[str], set[str]] | None = None
+    ) -> dict[str, Any] | None:
         """Mark a job, its queued/claimed items, and any running block as `cancelled`."""
         now = _utc_now()
         with self._connect() as conn:
@@ -1315,6 +1519,18 @@ class JobRepository:
             )
             conn.execute(
                 "UPDATE jobs SET status = 'cancelled', updated_at = %s WHERE job_id = %s",
+                (now, job_id),
+            )
+            if self.billing is not None and row["billing_pending"]:
+                completed = completed_charges(job_id) if completed_charges else set()
+                self._settle_billing_in_tx(
+                    conn, row, scopes=set(row["billing_pending"].values()), completed=completed
+                )
+            conn.execute(
+                """
+                UPDATE job_clips SET render_status = 'cancelled', render_error = NULL, updated_at = %s
+                WHERE job_id = %s AND render_status = 'rendering'
+                """,
                 (now, job_id),
             )
         return self.get_job(job_id)

@@ -109,12 +109,17 @@ def _issue_auth_cookies(
     *,
     email: str = "owner@example.com",
     name: str = "Test Owner",
+    credits: int = 5000,
 ) -> tuple[dict[str, str], AuthenticatedUser]:
     user = app.state.auth_repo.create_email_user(
         email=email,
         name=name,
         password_hash=hash_password("strongpass123"),
     )
+    if credits:
+        app.state.billing.grant(
+            user.user_id, credits, reason="test_funding", idempotency_key=f"test:{user.user_id}"
+        )
     raw_token, _session = app.state.auth_repo.create_session(user.user_id)
     cookie_name = app.state.settings.auth_cookie_name
     return {cookie_name: raw_token}, user

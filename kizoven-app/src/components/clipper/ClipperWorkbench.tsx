@@ -23,6 +23,7 @@ import {
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { Button } from "@/components/ui/button";
 import { DotPattern } from "@/components/ui/dot-pattern";
@@ -31,6 +32,7 @@ import { ShimmerButton } from "@/components/ui/shimmer-button";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TextShimmer } from "@/components/ui/text-shimmer";
+import { InsufficientCreditsError } from "@/lib/billing-api";
 import { ClipperApiError, clipperApi } from "@/lib/clipper-api";
 import { isDeduplicatedOrExistingJob } from "@/components/clipper/clipper-helpers";
 import { cn } from "@/lib/utils";
@@ -95,6 +97,8 @@ function formatFileSize(bytes: number): string {
 
 export function ClipperWorkbench() {
   const t = useTranslations("clipper");
+  const tCredits = useTranslations("credits");
+  const { refreshBilling } = useAuthSession();
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialUrlParam = searchParams.get("url")?.trim() ?? "";
@@ -327,11 +331,18 @@ export function ClipperWorkbench() {
       if (ownedCreatedJobId) {
         void clipperApi.deleteJob(ownedCreatedJobId).catch(() => {});
       }
-      const msg = err instanceof ClipperApiError ? err.detail : t("probeError");
+      const msg =
+        err instanceof InsufficientCreditsError
+          ? tCredits("insufficient")
+          : err instanceof ClipperApiError
+            ? err.detail
+            : t("probeError");
       setFormError(msg);
       toast.error(msg);
       setSubmitting(false);
       setSubmitStatusText(null);
+    } finally {
+      refreshBilling();
     }
   }
 
