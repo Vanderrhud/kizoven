@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Badge } from "@/components/ui/badge";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { Button } from "@/components/ui/button";
@@ -74,6 +75,12 @@ function formatBytes(bytes: number): string {
 }
 
 export function ImageUpscalerWorkbench() {
+  const { user } = useAuthSession();
+  const userId = user?.user_id;
+  return <ImageUpscalerWorkspace key={userId} userId={userId} />;
+}
+
+function ImageUpscalerWorkspace({ userId }: { userId?: string }) {
   const t = useTranslations("upscaler");
   const searchParams = useSearchParams();
 
@@ -94,7 +101,7 @@ export function ImageUpscalerWorkbench() {
 
   const savedHistory = React.useSyncExternalStore(
     subscribeUpscaledAssets,
-    loadSavedUpscaledAssets,
+    () => loadSavedUpscaledAssets(userId),
     getSavedUpscaledAssetsServerSnapshot
   );
   const [sessionHistory, setSessionHistory] = React.useState<
@@ -281,7 +288,7 @@ export function ImageUpscalerWorkbench() {
   }
 
   function handleSaveToAssets() {
-    if (!source || !result) return;
+    if (!userId || !source || !result) return;
     const entry: SavedUpscaledAsset = {
       id: `upscale_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       name: source.name,
@@ -297,7 +304,7 @@ export function ImageUpscalerWorkbench() {
       fileSizeBytes: result.fileSizeBytes,
       createdAt: new Date().toISOString(),
     };
-    saveUpscaledAsset(entry);
+    saveUpscaledAsset(entry, userId);
     setSavedCurrent(true);
     toast.success(t("savedToast"));
   }
@@ -758,7 +765,7 @@ export function ImageUpscalerWorkbench() {
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={savedCurrent}
+                  disabled={!userId || savedCurrent}
                   onClick={handleSaveToAssets}
                   className="rounded-full"
                 >

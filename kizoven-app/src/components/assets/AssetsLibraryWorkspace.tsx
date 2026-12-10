@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useAuthSession } from "@/components/auth/AuthSessionProvider";
 import { Badge } from "@/components/ui/badge";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { Button } from "@/components/ui/button";
@@ -138,12 +139,18 @@ function statusLabelText(status: JobStatus): string {
 }
 
 export function AssetsLibraryWorkspace() {
+  const { user } = useAuthSession();
+  const userId = user?.user_id;
+  return <AssetsLibrary key={userId} userId={userId} />;
+}
+
+function AssetsLibrary({ userId }: { userId?: string }) {
   const t = useTranslations("assets");
 
   const [jobs, setJobs] = React.useState<JobSnapshot[]>([]);
   const savedImages = React.useSyncExternalStore(
     subscribeUpscaledAssets,
-    loadSavedUpscaledAssets,
+    () => loadSavedUpscaledAssets(userId),
     getSavedUpscaledAssetsServerSnapshot
   );
   const [loading, setLoading] = React.useState(true);
@@ -338,7 +345,7 @@ export function AssetsLibraryWorkspace() {
   }
 
   function handleDeleteImage(id: string) {
-    removeUpscaledAsset(id);
+    removeUpscaledAsset(id, userId);
     if (previewTarget?.kind === "image" && previewTarget.item.id === id) {
       setPreviewTarget(null);
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any
 from urllib.parse import urlencode
 
@@ -41,6 +42,7 @@ from app.auth.store import (
 from app.config import Settings, get_settings
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+OAUTH_STATE_COOKIE = "kizoven_oauth_state"
 
 
 class SignupRequest(BaseModel):
@@ -148,6 +150,16 @@ def _clear_auth_cookies(response: Response, cfg: Settings) -> None:
     )
 
 
+def _clear_oauth_state_cookie(response: Response, cfg: Settings) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE,
+        path="/",
+        secure=cfg.auth_cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
 def _callback_error_redirect(
     cfg: Settings, error_code: str, *, next_path: str = "/"
 ) -> RedirectResponse:
@@ -155,10 +167,12 @@ def _callback_error_redirect(
     params: dict[str, str] = {"error": error_code}
     if next_path and next_path != "/":
         params["next"] = next_path
-    return RedirectResponse(
+    response = RedirectResponse(
         url=f"{base}/auth/callback?{urlencode(params)}",
         status_code=status.HTTP_302_FOUND,
     )
+    _clear_oauth_state_cookie(response, cfg)
+    return response
 
 
 @router.get("/providers")
@@ -300,7 +314,17 @@ def google_oauth_start(
         state=state,
         code_challenge=code_challenge,
     )
-    return RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
+    response = RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE,
+        value=state,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=cfg.auth_cookie_secure,
+        path="/",
+    )
+    return response
 
 
 @router.get("/google/callback", name="google_oauth_callback")
@@ -315,24 +339,22 @@ async def google_oauth_callback(
     if not is_google_oauth_configured(cfg):
         return _callback_error_redirect(cfg, "oauth_not_configured")
 
-    auth_repo = _get_auth_repo(request)
-    if error:
-        state_record = auth_repo.consume_oauth_state(state) if state else None
-        safe_next = (
-            sanitize_next_path(state_record.get("next_path"))
-            if state_record
-            else "/"
-        )
-        return _callback_error_redirect(cfg, "oauth_denied", next_path=safe_next)
-
-    if not state or not code:
+    state_cookie = request.cookies.get(OAUTH_STATE_COOKIE)
+    if not state or not state_cookie or not hmac.compare_digest(
+        state.encode("utf-8"), state_cookie.encode("utf-8")
+    ):
+        return _callback_error_redirect(cfg, "oauth_state_invalid")
+    if not code and not error:
         return _callback_error_redirect(cfg, "oauth_state_invalid")
 
+    auth_repo = _get_auth_repo(request)
     state_record = auth_repo.consume_oauth_state(state)
     if state_record is None:
         return _callback_error_redirect(cfg, "oauth_state_invalid")
 
     safe_next = sanitize_next_path(state_record.get("next_path"))
+    if error:
+        return _callback_error_redirect(cfg, "oauth_denied", next_path=safe_next)
     redirect_uri = resolve_google_redirect_uri(cfg, request)
 
     try:
@@ -368,4 +390,5 @@ async def google_oauth_callback(
     target_url = f"{cfg.auth_app_base_url.rstrip('/')}{safe_next}"
     response = RedirectResponse(url=target_url, status_code=status.HTTP_302_FOUND)
     _set_auth_cookies(response, cfg, raw_token)
+    _clear_oauth_state_cookie(response, cfg)
     return response

@@ -15,8 +15,8 @@ A creator and content workspace focused on making content creation more affordab
 
 ### 1. Prerequisites
 
-- Python and pip
-- Node.js and npm
+- Python 3.10 or later and pip
+- Node.js 22.18.0 or later and npm for `npm run check` (`cspell`)
 - PostgreSQL
 - FFmpeg and FFprobe for local media processing
 - Vale CLI for frontend prose checks
@@ -88,19 +88,34 @@ Ensure PostgreSQL is available and the configured database exists. Run each comp
 | App | `npm run dev` | 3011 |
 | Web | `npm run dev` | 3012 |
 
+Run `npm run build` from each of `kizoven-app/` and `kizoven-web/` to create its production build.
+
 ## Testing
 
 **Backend tests (`kizoven-api/`):**
 
-Run inside the active virtual environment (or via `.venv/bin/python`):
+Create a disposable local PostgreSQL database named `autoclipper_test`. Set the shell variable `TEST_DSN` to its DSN, matching the `TEST_POSTGRES_URL` connection settings in the test files. Tests use those fixture constants directly. `DATABASE_URL` points the app initialized at import time at the same test database.
+
+Run with the API virtual environment active and leave `PROBE_TIMEOUT_SEC` unset in the test environment and API `.env` so the default-value test sees the built-in setting.
 
 ```bash
-python -m pytest
+DATABASE_URL="${TEST_DSN:?Set TEST_DSN to the local autoclipper_test DSN}" \
+  STORAGE_BACKEND=local COMPUTE_BACKEND=local python -m pytest
 ```
 
-API and database integration tests require an isolated PostgreSQL test database named `autoclipper_test`. Match the connection settings defined in the test files.
+The local test run requires no R2 or E2B credentials. Tests can clear database tables, so use the disposable database only.
 
-Follow the database safety rules in [AGENTS.md](AGENTS.md).
+**Frontend unit tests**
+
+Run the TypeScript `node:test` suites through `tsx` using `npx`.
+
+```bash
+# From kizoven-app/
+npx --yes tsx --test src/lib/__tests__/*.test.ts src/components/clipper/__tests__/*.test.ts
+
+# From kizoven-web/
+npx --yes tsx --test src/lib/__tests__/*.test.ts
+```
 
 **Frontend quality checks (`kizoven-app/` and `kizoven-web/`):**
 

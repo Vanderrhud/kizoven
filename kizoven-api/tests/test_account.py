@@ -331,11 +331,12 @@ def test_deactivation_preserves_history_and_blocks_sign_in(account_app, account,
         response = client.get(
             "/api/auth/google/callback",
             params={"state": state, "code": google_subject},
+            cookies={"kizoven_oauth_state": state},
             follow_redirects=False,
         )
         assert response.status_code == 302
         assert response.headers["location"].endswith("/auth/callback?error=account_disabled")
-        assert "set-cookie" not in response.headers
+        assert "kizoven_session" not in response.cookies
     assert jobs.get_job(job_id) == before_job
     assert jobs.get_job_clip(job_id, "clip_01") == before_clip
 

@@ -1223,13 +1223,16 @@ class LiveClipFetcherAdapter(BlockAdapter):
     def _run_cmd(
         self, cmd: list[str], *, timeout: int, error_prefix: str
     ) -> subprocess.CompletedProcess[str]:
-        proc = self.cmd_runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            proc = self.cmd_runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{error_prefix}: timed out after {timeout}s") from None
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             snippet = detail[-400:] if len(detail) > 400 else detail

@@ -357,7 +357,9 @@ def test_failed_analysis_is_refunded_once_across_retry(billing_app, owner, monke
     assert _accounting(billing_app, user) == expected
     assert client.post(url + "/run-all").json()["status"] == "awaiting_selection"
     assert billing_app.state.runner.startup_recover() == 0
-    assert _accounting(billing_app, user) == expected
+    job_id = url.rsplit("/", 1)[-1]
+    assert billing_app.state.repo.charge_analysis(job_id, 21) is None
+    assert _accounting(billing_app, user) == [*expected, ("charge", -21, None)]
 
 
 def test_partial_render_only_refunds_unfinished_clip(billing_app, owner, monkeypatch):

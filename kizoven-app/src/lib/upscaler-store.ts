@@ -18,38 +18,43 @@ export interface SavedUpscaledAsset {
   createdAt: string;
 }
 
-const STORAGE_KEY = "kizoven.upscaler.assets.v1";
+const STORAGE_KEY_PREFIX = "kizoven.upscaler.assets.v2:";
 const MAX_STORED_ITEMS = 8;
 const EMPTY_ASSETS: SavedUpscaledAsset[] = [];
 
 export const UPSCALER_STORE_EVENT = "kizoven:upscaler-assets-updated";
 
-let cachedRaw: string | null = null;
-let cachedAssets: SavedUpscaledAsset[] = EMPTY_ASSETS;
+const cachedSnapshots = new Map<
+  string,
+  { raw: string; assets: SavedUpscaledAsset[] }
+>();
 
-export function loadSavedUpscaledAssets(): SavedUpscaledAsset[] {
-  if (typeof window === "undefined") return EMPTY_ASSETS;
+export function loadSavedUpscaledAssets(
+  userId?: string | null
+): SavedUpscaledAsset[] {
+  if (!userId || typeof window === "undefined") return EMPTY_ASSETS;
+  const key = `${STORAGE_KEY_PREFIX}${userId}`;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw === cachedRaw) return cachedAssets;
-    cachedRaw = raw;
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
-      cachedAssets = EMPTY_ASSETS;
-      return cachedAssets;
+      cachedSnapshots.delete(key);
+      return EMPTY_ASSETS;
     }
+    const cached = cachedSnapshots.get(key);
+    if (cached?.raw === raw) return cached.assets;
+
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      cachedAssets = EMPTY_ASSETS;
-      return cachedAssets;
-    }
-    cachedAssets = parsed.filter(
-      (item): item is SavedUpscaledAsset =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as SavedUpscaledAsset).id === "string" &&
-        typeof (item as SavedUpscaledAsset).enhancedDataUrl === "string"
-    );
-    return cachedAssets;
+    const assets = Array.isArray(parsed)
+      ? parsed.filter(
+          (item): item is SavedUpscaledAsset =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as SavedUpscaledAsset).id === "string" &&
+            typeof (item as SavedUpscaledAsset).enhancedDataUrl === "string"
+        )
+      : EMPTY_ASSETS;
+    cachedSnapshots.set(key, { raw, assets });
+    return assets;
   } catch {
     return EMPTY_ASSETS;
   }
@@ -71,10 +76,12 @@ export function subscribeUpscaledAssets(onStoreChange: () => void): () => void {
 }
 
 export function saveUpscaledAsset(
-  asset: SavedUpscaledAsset
+  asset: SavedUpscaledAsset,
+  userId?: string | null
 ): SavedUpscaledAsset[] {
-  if (typeof window === "undefined") return [asset];
-  const existing = loadSavedUpscaledAssets().filter(
+  if (!userId || typeof window === "undefined") return EMPTY_ASSETS;
+  const key = `${STORAGE_KEY_PREFIX}${userId}`;
+  const existing = loadSavedUpscaledAssets(userId).filter(
     (item) => item.id !== asset.id
   );
   let next = [asset, ...existing].slice(0, MAX_STORED_ITEMS);
@@ -82,7 +89,7 @@ export function saveUpscaledAsset(
   // Gracefully trim oldest items if localStorage quota is exceeded by large data URLs.
   while (next.length > 0) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      window.localStorage.setItem(key, JSON.stringify(next));
       window.dispatchEvent(new CustomEvent(UPSCALER_STORE_EVENT));
       return next;
     } catch {
@@ -93,11 +100,17 @@ export function saveUpscaledAsset(
   return [];
 }
 
-export function removeUpscaledAsset(assetId: string): SavedUpscaledAsset[] {
-  if (typeof window === "undefined") return [];
-  const next = loadSavedUpscaledAssets().filter((item) => item.id !== assetId);
+export function removeUpscaledAsset(
+  assetId: string,
+  userId?: string | null
+): SavedUpscaledAsset[] {
+  if (!userId || typeof window === "undefined") return EMPTY_ASSETS;
+  const key = `${STORAGE_KEY_PREFIX}${userId}`;
+  const next = loadSavedUpscaledAssets(userId).filter(
+    (item) => item.id !== assetId
+  );
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(key, JSON.stringify(next));
     window.dispatchEvent(new CustomEvent(UPSCALER_STORE_EVENT));
   } catch {
     // ignore storage errors on removal

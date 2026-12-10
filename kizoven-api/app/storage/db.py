@@ -355,12 +355,35 @@ class JobRepository:
             job = self._lock_job(conn, job_id)
             if job["status"] == "cancelled":
                 raise JobStateConflictError("Job was cancelled")
+            for key, scope in job["billing_pending"].items():
+                if scope == "analysis":
+                    return key
+
+            user_id = job["user_id"]
+            active_charge = conn.execute(
+                """
+                SELECT 1 FROM credit_ledger AS charge
+                WHERE charge.user_id = %s AND charge.job_id = %s
+                  AND charge.entry_type = 'charge' AND charge.reason = 'analysis'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM credit_ledger AS refund
+                      WHERE refund.user_id = charge.user_id AND refund.entry_type = 'refund'
+                        AND refund.idempotency_key = 'refund:' || charge.idempotency_key
+                  )
+                LIMIT 1
+                """,
+                (user_id, job_id),
+            ).fetchone()
+            if active_charge is not None:
+                return None
+
             key = f"analysis:{job_id}"
-            if self.billing.get_entry(conn, job["user_id"], key) is None:
-                self.billing.debit_many(conn, job["user_id"], [Charge(amount, "analysis", key, job_id)])
-                job["billing_pending"][key] = "analysis"
-                self._write_pending(conn, job)
-            return key if key in job["billing_pending"] else None
+            if self.billing.get_entry(conn, user_id, key) is not None:
+                key = f"{key}:{uuid.uuid4().hex[:12]}"
+            self.billing.debit_many(conn, user_id, [Charge(amount, "analysis", key, job_id)])
+            job["billing_pending"][key] = "analysis"
+            self._write_pending(conn, job)
+            return key
 
     def _charge_render_in_tx(
         self,

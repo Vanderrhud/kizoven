@@ -455,6 +455,10 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         assert q["code_challenge_method"] == ["S256"]
         assert q["client_id"] == ["google-client-123"]
         state = q["state"][0]
+        assert client.cookies["kizoven_oauth_state"] == state
+        state_cookie = start.headers["set-cookie"]
+        for attribute in ("HttpOnly", "Max-Age=600", "SameSite=lax", "Path=/"):
+            assert attribute.lower() in state_cookie.lower()
 
         async def _fake_exchange(**kwargs: Any):
             assert kwargs["code"] == "google-auth-code-1"
@@ -470,6 +474,22 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
 
         monkeypatch.setattr("app.auth.routes.exchange_code_for_userinfo", _fake_exchange)
 
+        # An unbound callback must leave the state available for the browser that started OAuth.
+        mismatched_client = TestClient(app)
+        mismatched_client.get("/api/auth/google/start", follow_redirects=False)
+        assert mismatched_client.cookies["kizoven_oauth_state"] != state
+        for unbound_client in (TestClient(app), mismatched_client):
+            unbound = unbound_client.get(
+                "/api/auth/google/callback",
+                params={"state": state, "code": "google-auth-code-1"},
+                follow_redirects=False,
+            )
+            assert unbound.status_code == 302
+            assert unbound.headers["location"].endswith("?error=oauth_state_invalid")
+            assert "kizoven_session" not in unbound_client.cookies
+            assert "kizoven_oauth_state" not in unbound_client.cookies
+            assert "Max-Age=0" in unbound.headers["set-cookie"]
+
         cb = client.get(
             "/api/auth/google/callback",
             params={"state": state, "code": "google-auth-code-1"},
@@ -483,6 +503,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         )
         assert client.cookies.get("kizoven_session")
         assert client.cookies.get("kizoven_auth_hint") == "1"
+        assert "kizoven_oauth_state" not in client.cookies
         oauth_session, _ = app.state.auth_repo.get_active_session_user(
             client.cookies["kizoven_session"], touch=False
         )
@@ -498,7 +519,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         assert me.json()["notify_product_updates"] is False
 
         # Replay of consumed state must fail without setting a session
-        replay_client = TestClient(app)
+        replay_client = TestClient(app, cookies={"kizoven_oauth_state": state})
         replay = replay_client.get(
             "/api/auth/google/callback",
             params={"state": state, "code": "google-auth-code-1"},
@@ -512,7 +533,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         assert "kizoven_session" not in replay.cookies
 
         # Unknown state also fails cleanly
-        unknown = TestClient(app).get(
+        unknown = TestClient(app, cookies={"kizoven_oauth_state": "unknown-state"}).get(
             "/api/auth/google/callback",
             params={"state": "unknown-state", "code": "abc"},
             follow_redirects=False,
@@ -527,7 +548,8 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         _email_client, existing = _signup_client(
             app, name="Hybrid User", email="hybrid@example.com"
         )
-        start_hybrid = TestClient(app).get("/api/auth/google/start", follow_redirects=False)
+        hybrid_client = TestClient(app)
+        start_hybrid = hybrid_client.get("/api/auth/google/start", follow_redirects=False)
         hybrid_state = parse_qs(urlsplit(start_hybrid.headers["location"]).query)["state"][0]
 
         async def _fake_hybrid_exchange(**kwargs: Any):
@@ -543,7 +565,6 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         monkeypatch.setattr(
             "app.auth.routes.exchange_code_for_userinfo", _fake_hybrid_exchange
         )
-        hybrid_client = TestClient(app)
         cb_hybrid = hybrid_client.get(
             "/api/auth/google/callback",
             params={"state": hybrid_state, "code": "hybrid-code"},
@@ -554,6 +575,38 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         assert hybrid_me["user_id"] == existing["user_id"]
         assert hybrid_me["auth_providers"] == ["email", "google"]
         assert hybrid_me["has_password"] is True
+    finally:
+        app.state.repo.close()
+
+
+def test_google_oauth_error_requires_bound_state_and_clears_cookie(tmp_path: Path) -> None:
+    app = _make_auth_app(
+        tmp_path,
+        google_client_id="google-client-123",
+        google_client_secret="google-secret-456",
+    )
+    try:
+        client = TestClient(app)
+        start = client.get(
+            "/api/auth/google/start", params={"next": "/clipper"}, follow_redirects=False
+        )
+        assert start.status_code == 302
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        params = {"state": state, "error": "access_denied"}
+        unbound = TestClient(app).get(
+            "/api/auth/google/callback", params=params, follow_redirects=False
+        )
+        assert unbound.status_code == 302
+        assert unbound.headers["location"].endswith("?error=oauth_state_invalid")
+
+        denied = client.get(
+            "/api/auth/google/callback", params=params, follow_redirects=False
+        )
+        assert denied.status_code == 302
+        assert denied.headers["location"].endswith("?error=oauth_denied&next=%2Fclipper")
+        assert "kizoven_session" not in client.cookies
+        assert "kizoven_oauth_state" not in client.cookies
+        assert app.state.auth_repo.consume_oauth_state(state) is None
     finally:
         app.state.repo.close()
 
@@ -608,6 +661,7 @@ async def test_google_oauth_callback_rejects_unverified_email_via_http_transport
                 == "http://localhost:3011/auth/callback?error=oauth_email_unverified"
             )
             assert "kizoven_session" not in cb.cookies
+            assert "kizoven_oauth_state" not in client.cookies
         await mock_http.aclose()
     finally:
         app.state.repo.close()

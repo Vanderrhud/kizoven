@@ -449,6 +449,8 @@ def create_upload_url(
     """Generate a presigned upload URL for `uploaded_media` jobs."""
     runner = _get_runner(request)
     job = _require_owned_job(runner.repo, job_id, current_user)
+    if job.get("status") != "created":
+        raise HTTPException(status_code=409, detail="Upload is locked once job processing has started")
     if job.get("source_type") != "uploaded_media":
         raise HTTPException(status_code=400, detail="Upload URL is only available for uploaded_media jobs")
     try:
@@ -470,6 +472,8 @@ async def upload_local_file(
     """Accept direct binary upload into `jobs/<job_id>/uploads/` with local storage."""
     runner = _get_runner(request)
     job = _require_owned_job(runner.repo, job_id, current_user)
+    if job.get("status") != "created":
+        raise HTTPException(status_code=409, detail="Upload is locked once job processing has started")
     if runner.storage.backend_name != "local":
         raise HTTPException(
             status_code=400,
