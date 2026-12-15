@@ -31,8 +31,7 @@ Other problems include:
 
 The initial release is intended to enable users to:
 
-- Convert long-form videos into short-form clips.
-- Enhance and upscale images.
+- Convert long-form videos with intelligible speech (speech-led content and narrated tutorials/demos) into short-form, captioned clips.
 - Manage content assets through an assets library.
 - Manage their accounts and preferences.
 - Access tools through a credit system.
@@ -40,7 +39,10 @@ The initial release is intended to enable users to:
 
 ## Out of Scope
 
-No explicit product exclusions have been defined.
+- Pure visual-only or silent highlight discovery (deferred until after Auto Clipper launch gates pass).
+- Server-backed Image Upscaling and Video Upscaling (deferred until after Auto Clipper launch gates pass; temporary browser-canvas upscaler creation is being removed while preserving read-only download access to previously saved local images).
+- Full multitrack/manual timeline video editing, subtitle translation/dubbing, and custom brand kits in V1.
+- Subscription or hybrid recurring billing plans (credit-only per `D-010`).
 
 ## Success Criteria
 

@@ -70,4 +70,20 @@
 - Rationale: A single shared currency lets every current and future tool price its usage consistently, and an integer ledger keeps balances exact inside the PostgreSQL ACID boundary (`D-005`, `D-009`).
 - Boundaries: Not yet decided — signup free credit amount, free re-render policy, and micro-transaction packs. Per-tool credit rates are defined in OpenSpec specs, not here.
 
+### D-011 — Auto Clipper-First V1 Release Boundary
+
+- Date: 2026-12-15
+- Decision: Scope Kizoven's initial release strictly to Auto Clipper for video sources with intelligible speech (speech-led content and narrated hybrid tutorials/demos whose moments stand on speech). Remove the experimental browser-canvas Image Upscaler from all new-project and marketing surfaces while preserving owner-scoped download access for previously saved browser-local images. Park pure visual-only/silent highlight discovery and server-backed Image/Video Upscaling until after Auto Clipper passes its launch readiness gates.
+- Rationale: Delivering one dependable, creator-ready Auto Clipper avoids stalling launch behind a separate visual-only AI discovery pipeline or maintaining an unvalidated secondary tool.
+- Considered alternatives: Blocking public launch until speech-led, hybrid, and visual-only/silent discovery all pass automated benchmarks; shipping the lightweight browser-canvas Image Upscaler alongside Auto Clipper.
+- Boundaries: Existing user-saved local upscaler images remain readable and downloadable on the original browser/origin; serious Image/Video Upscaling starts only after Auto Clipper passes its launch readiness gates.
+
+### D-012 — Incremental Reconstruction and Single-Executor Pre-Launch Baseline
+
+- Date: 2026-12-15
+- Decision: Stabilize and evolve Kizoven incrementally on top of the existing three applications (`D-002`), PostgreSQL database (`D-005`), six modular video processing responsibilities (`D-006`), provider-agnostic boundaries (`D-007`), and credit-only immediate-debit/idempotent-refund ledger (`D-010`). Run a single execution instance with PostgreSQL-backed job leases and attempt-fenced artifact publication during pre-launch founder self-testing (with operator credit grants, uniform 72-hour project retention window, bounded Auto-Export option alongside playable drafts, and free/refunded valid zero-match outcomes), deferring multi-worker fleet expansion and public checkout until real self-testing evidence validates quality and unit economics.
+- Rationale: Sequential additive changes deliver a testable, working system at every phase without the multi-month stall and dual-writer overhead of a ground-up platform rewrite.
+- Considered alternatives: Full multi-wave platform rewrite with dual-cohort writers and separate worker pools prior to launch; switching immediately to a reserve/capture/release credit model before validating core creator demand.
+- Boundaries: Per-phase behavioral contracts, pre-launch bounds, and billing/curation/storage deltas live in OpenSpec (`D-008`), not here.
+
 ## Inactive

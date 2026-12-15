@@ -15,11 +15,9 @@
 
 ### Parked — Product, Auth & Infrastructure
 
-- 2026-12-10 — [Stage 3] Google OAuth Activation & Anti-Abuse: activate Google OAuth credentials (test on preview `dev.kizoven.com` first, migrate to production domain later) and evaluate Email Verification adapter before opening signup grants to public users.
-- 2026-12-10 — [Stage 4] Production Hosting, Domain & Media Proxy: evaluate hosting providers, production domain (`kizoven.com` / `app.kizoven.com`), deployment topology, dedicated `YTDLP_PROXY` for live SaaS launch, and multi-worker `startup_recover` leases/heartbeat renewal once multi-worker topology is defined.
-- 2026-12-10 — [Stage 5] Payment Gateway & Public Launch: finalize top-up packs (including whether to offer micro-transaction packs like QRIS Rp10k) and integrate payment gateway webhooks into `payg_balance` (R2 storage retention add-ons and AI GPU Image Upscaler stay post-launch).
-- 2026-12-06 — Verify project setup, build, and testing instructions in a clean development environment.
-- 2026-12-06 — Evaluate Image Upscaler architecture.
+- 2026-12-15 — [Master Reconstruction Tracker] Consolidated decisions (`D-011`, `D-012`), Step 0 baseline verified; ready for Phase 1, deferred pre-launch items, retained technical contracts, and Phases 1–6 execution roadmap: see [production-architecture-rethink.md](./research/production-architecture-rethink.md).
+- 2026-12-15 — [Milestone 2 / Pre-Launch] Public launch readiness: activate Google OAuth & Email Verification abuse controls (test on `dev.kizoven.com` first), finalize payment gateway / 1 prepaid credit pack (`payg_balance`), finalize commercial production hosting/domain/dedicated `YTDLP_PROXY`, and scale multi-worker dispatch once measured pre-launch bottlenecks justify it.
+- 2026-12-15 — [Milestone 3 / Post-Clipper] Expansion tools: evaluate pure visual-only/silent highlight discovery and build server-backed GPU Image/Video Upscaling after Auto Clipper passes Milestone 2 pilot gates (extends [multi-worker-lease-and-upscaler-notes.md](./research/multi-worker-lease-and-upscaler-notes.md)).
 
 ## Ready
 
