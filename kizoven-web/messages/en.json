@@ -1,14 +1,12 @@
 {
   "meta": {
-    "title": "Kizoven — Video Clipper & Image Upscaler",
-    "description": "Turn long videos into viral Shorts and sharpen images up to 4x in one creator workspace."
+    "title": "Kizoven — Video Clipper for Creators",
+    "description": "Turn long videos into captioned vertical clips in one creator workspace."
   },
   "nav": {
     "tools": "Tools",
     "videoClipper": "Video Clipper",
     "videoClipperDesc": "Cut long videos into vertical clips with captions.",
-    "imageUpscaler": "Image Upscaler",
-    "imageUpscalerDesc": "Sharpen thumbnails, portraits, and graphics up to 4x.",
     "allTools": "All tools",
     "pricing": "Pricing",
     "signIn": "Sign in",
@@ -20,8 +18,8 @@
   },
   "hero": {
     "eyebrow": "Creator Studio",
-    "heading": "Long video in. Viral Shorts & 4K visuals out.",
-    "body": "Drop a video link or portrait image. Kizoven finds standout moments, styles crisp captions, and sharpens frames up to 4x.",
+    "heading": "Long video in. Ready-to-post Shorts out.",
+    "body": "Drop a video link or upload footage. Kizoven finds standout moments, keeps speakers centered, and styles crisp captions.",
     "primaryAction": "Start Free",
     "secondaryAction": "See Tools",
     "stageClipLabel": "Highlight #1",
@@ -31,7 +29,7 @@
     "stageCaption3": "Word-level captions styled automatically"
   },
   "showcase": {
-    "sectionTitle": "Two focused tools. One studio.",
+    "sectionTitle": "One focused tool. One studio.",
     "sectionSubtitle": "Built for speed without cluttered timelines or heavy editors.",
     "video": {
       "index": "01 · VIDEO",
@@ -41,18 +39,10 @@
       "previewBadge": "Vertical 9:16",
       "previewMetric": "3 clips ready · 94 score",
       "previewSubtitle": "Clean hook right at 00:08"
-    },
-    "image": {
-      "index": "02 · IMAGE",
-      "title": "Image Upscaler",
-      "body": "Bring back texture and crisp edges on blurry thumbnails, product shots, and portraits in seconds using one credit balance.",
-      "cta": "Try Image Upscaler",
-      "beforeLabel": "Original 480p",
-      "afterLabel": "Upscaled 4x"
     }
   },
   "footer": {
-    "tagline": "Video clipping and image upscaling in one clean studio.",
+    "tagline": "Speech-led video clipping in one clean studio.",
     "toolsHeading": "Tools",
     "productHeading": "Product",
     "legalHeading": "Legal",
@@ -64,12 +54,12 @@
   },
   "toolsHub": {
     "metaTitle": "Creator Tools",
-    "metaDescription": "Explore Kizoven tools: turn long videos into viral Shorts and sharpen images up to 4x under one shared workspace.",
+    "metaDescription": "Explore Kizoven tools: turn long videos into captioned vertical clips in one creator workspace.",
     "breadcrumbHome": "Home",
     "breadcrumbTools": "Tools",
     "eyebrow": "Studio Directory",
     "heading": "Every tool in Kizoven.",
-    "body": "Two fast creative engines sharing one account, one credit balance, and one universal Assets library.",
+    "body": "A focused video clipping engine with one account, one credit balance, and one universal Assets library.",
     "openPricing": "View Early Access Pricing"
   },
   "videoClipperPage": {
@@ -113,64 +103,29 @@
     "faq3Q": "How long are exported clips kept?",
     "faq3A": "Generated clips stay available in your workspace Assets for 72 hours so you have plenty of time to download."
   },
-  "imageUpscalerPage": {
-    "metaTitle": "Image Upscaler — Sharpen Photos & Thumbnails Up to 4x",
-    "metaDescription": "Restore crisp edges and facial detail on blurry thumbnails, portraits, and product photos up to 4x resolution inside Kizoven.",
-    "breadcrumb": "Image Upscaler",
-    "eyebrow": "02 · IMAGE ENGINE",
-    "heading": "Restore crisp detail up to 4x resolution.",
-    "body": "Turn compressed thumbnails, low-res portraits, and product shots into sharp 4K visuals using your shared Kizoven credits.",
-    "primaryAction": "Open Image Upscaler",
-    "secondaryAction": "See Early Access",
-    "sliderLabel": "Drag slider to compare clarity",
-    "beforeTag": "480p Source",
-    "afterTag": "4x Sharp",
-    "stepsTitle": "How Image Upscaler works",
-    "step1Index": "01",
-    "step1Title": "Pick or upload image",
-    "step1Body": "Upload PNG, JPG, or WebP from your device or grab a frame straight from Assets.",
-    "step2Index": "02",
-    "step2Title": "Choose 2x or 4x scale",
-    "step2Body": "Select target resolution and clarity strength tailored for portraits or graphics.",
-    "step3Index": "03",
-    "step3Title": "Compare & download",
-    "step3Body": "Inspect detail side-by-side and save crisp output straight to your Assets library.",
-    "useCasesTitle": "Where crisp scaling matters",
-    "useCase1Title": "YouTube & Shorts Thumbnails",
-    "useCase1Body": "Rescue blurry frame captures and make cover text razor sharp before publishing.",
-    "useCase2Title": "Creator Portraits",
-    "useCase2Body": "Clean up grain and compression artifacts on profile images and guest avatars.",
-    "useCase3Title": "Product & Promo Graphics",
-    "useCase3Body": "Prepare crisp social creatives and hero banners from compact source files.",
-    "faqTitle": "Questions about Image Upscaler",
-    "faq1Q": "Do upscaled images save to the same library as video clips?",
-    "faq1A": "Yes. Video clips and enhanced images live together in one universal Assets library.",
-    "faq2Q": "Are external upscaling calls run on this preview page?",
-    "faq2A": "No. This landing comparison runs locally so you can test the slider cleanly at zero cost."
-  },
   "pricingPage": {
-    "metaTitle": "Pricing & Early Access",
-    "metaDescription": "Transparent Early Access access for Kizoven Video Clipper and Image Upscaler under one shared credit wallet.",
+    "metaTitle": "Prepaid Credit Pricing",
+    "metaDescription": "Kizoven uses prepaid credits for Video Clipper. Buy credits before use; no recurring billing.",
     "eyebrow": "Early Access",
-    "heading": "Simple credits across both tools. Paid plans open soon.",
-    "body": "Kizoven is currently in Early Access. Commercial subscription tiers and final credit packs are not locked yet—every credit rule will be published openly right here before billing starts.",
+    "heading": "Prepaid credits for video clipping.",
+    "body": "Kizoven uses prepaid credits. Credit amounts are integers, and one credit is anchored at USD 0.005. There are no subscriptions or recurring charges.",
     "primaryAction": "Open Early Access Studio",
     "secondaryAction": "Contact Support",
-    "walletTitle": "One shared workspace wallet",
-    "walletBody": "When paid plans open, Video Clipper and Image Upscaler will draw from a single unified balance—no separate subscriptions per tool.",
+    "walletTitle": "One prepaid credit balance",
+    "walletBody": "Video Clipper usage is charged in credits from your balance. Credits are prepaid and shared across supported tools.",
     "point1Label": "Transparent metering",
     "point1Value": "See estimated credit usage before starting a long video job.",
     "point2Label": "Failure protection",
     "point2Value": "Failed system jobs never consume permanent credits—see our refund rules.",
-    "point3Label": "No locked contracts",
-    "point3Value": "Upcoming plans will remain self-serve with hosted invoice management.",
-    "faqTitle": "Early Access & billing questions",
-    "faq1Q": "Are paid plans live right now?",
-    "faq1A": "Not yet. We are finishing active studio testing during Early Access before publishing final plan tiers and prices.",
-    "faq2Q": "Will one balance cover both Video Clipper and Image Upscaler?",
-    "faq2A": "Yes. Both tools share one workspace balance and one unified Assets library.",
-    "faq3Q": "Where can I read cancellation and credit protection rules?",
-    "faq3A": "Review our transparent policy anytime on the Refund Policy page.",
+    "point3Label": "Prepaid only",
+    "point3Value": "No subscriptions, recurring plans, or recurring billing.",
+    "faqTitle": "Credits & billing questions",
+    "faq1Q": "How does billing work?",
+    "faq1A": "Kizoven uses prepaid credits. Credits are whole numbers and are charged for eligible usage.",
+    "faq2Q": "Do credits renew automatically?",
+    "faq2A": "No. Kizoven does not offer subscriptions or recurring credit plans.",
+    "faq3Q": "Where can I read credit protection rules?",
+    "faq3A": "Review our credit return policy on the Refund Policy page.",
     "refundLink": "Read Refund Policy"
   },
   "contactPage": {
@@ -205,10 +160,10 @@
     "privacyTitle": "Privacy Policy",
     "privacyDescription": "How Kizoven handles account details, uploaded media, and automatic 72-hour file expiry.",
     "refundTitle": "Refund & Credit Protection Policy",
-    "refundDescription": "Clear rules for Early Access access, failed job credit returns, and future subscription cancellations.",
+    "refundDescription": "Rules for prepaid credits and returns for eligible failed jobs.",
     "terms": {
       "s1Title": "1. Your content belongs to you",
-      "s1Body": "You keep full ownership and rights to every video, audio track, caption edit, and upscaled image you bring into or export from Kizoven.",
+      "s1Body": "You keep full ownership and rights to every video, audio track, and caption edit you bring into or export from Kizoven.",
       "s2Title": "2. Responsible use",
       "s2Body": "Only upload or link footage and images that you own or hold permission to edit. Automated scraping, abusive traffic, or illegal content is prohibited.",
       "s3Title": "3. Service availability",
@@ -218,17 +173,17 @@
       "s1Title": "1. Account information",
       "s1Body": "We collect only the minimum details needed to run your creator workspace, such as your sign-in email address and workspace preferences.",
       "s2Title": "2. Media processing & third-party speech tools",
-      "s2Body": "Video and image inputs are processed securely through cloud compute and speech-recognition providers solely to generate your clips, captions, and enhanced images.",
+      "s2Body": "Video inputs are processed securely through cloud compute and speech-recognition providers solely to generate your clips and captions.",
       "s3Title": "3. Automatic 72-hour retention",
       "s3Body": "Generated clips and temporary source media expire automatically after 72 hours. Delete any project earlier at any time, or delete your account permanently to erase associated workspace records."
     },
     "refund": {
-      "s1Title": "1. Early Access billing status",
-      "s1Body": "Paid subscription plans are not yet active during Early Access. No recurring card charges happen unless you explicitly confirm an active plan once commercial billing launches.",
+      "s1Title": "1. Prepaid credits",
+      "s1Body": "Kizoven uses prepaid credits. Credits are charged only for eligible usage, and no subscriptions or recurring charges are offered.",
       "s2Title": "2. System failure credit protection",
-      "s2Body": "If a video clipping or image upscaling job stops due to a system fault on our side, affected credits are protected or returned automatically without manual ticket delays.",
-      "s3Title": "3. Future cancellations & questions",
-      "s3Body": "When commercial billing launches, self-serve cancellations stop future renewals cleanly. Reach out to support@kizoven.com anytime for help."
+      "s2Body": "If a video clipping job stops due to a system fault on our side, affected credits are protected or returned automatically without manual ticket delays.",
+      "s3Title": "3. Questions about credit returns",
+      "s3Body": "For questions about a credit return, contact support@kizoven.com."
     }
   },
   "errors": {

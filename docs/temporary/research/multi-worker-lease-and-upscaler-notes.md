@@ -155,7 +155,7 @@ Give local workspaces and object keys an attempt namespace, such as `<job_id>/at
 
 ### GPU Image Upscaler integration points
 
-The workbench currently calls `enhanceImageLocally` and saves image data URLs with the browser asset store. The following are candidate integration points for a server-backed workflow. [Canvas upscaler](../../../kizoven-app/src/lib/canvas-upscaler.ts), [Browser asset store](../../../kizoven-app/src/lib/upscaler-store.ts)
+The retired browser-canvas workbench called `enhanceImageLocally` and saved image data URLs with the browser asset store. The asset store remains the read path for existing local images. [Browser asset store](../../../kizoven-app/src/lib/upscaler-store.ts)
 
 | Area | Integration point |
 | --- | --- |
@@ -164,7 +164,7 @@ The workbench currently calls `enhanceImageLocally` and saves image data URLs wi
 | `storage/` | Reuse upload, fetch, and download contracts. Validate uploaded image type and decoded dimensions, enforce byte and pixel limits, and authorize input and output access against job ownership. Stage GPU outputs by attempt and publish via the lease-protected reference. [Storage adapters](../../../kizoven-api/app/storage/adapter.py), [Job repository](../../../kizoven-api/app/storage/db.py) |
 | `orchestrator/` | Dispatch an explicit upscaler action or tool type through the queue. Add tool-specific job options and state transitions for upload, GPU execution, and result readiness. Reuse lease, cancellation, and progress handling. Authenticate and authorize create, status, and download entry points. [Job runner](../../../kizoven-api/app/orchestrator/runner.py) |
 | `billing/` | Define an integer credit quote separately from clipper rates. Use a stable idempotency key for the logical upscale request across attempts. Coordinate the debit and job state in one transaction, and use ledger settlement or an idempotent refund for a terminal failure or cancellation according to the eventual pricing rules. [Billing store](../../../kizoven-api/app/billing/store.py), [Active decisions](../../static/DECISIONS.md) |
-| `kizoven-app/src/components/upscaler/` | Connect the workbench's run handler to authenticated upload and submission, show queued and processing states, and load the authorized output into the comparison and download UI. Keep scale, detail preset, and format in the request. Decide how remotely saved results appear alongside existing browser-local assets. [Image Upscaler Workbench](../../../kizoven-app/src/components/upscaler/ImageUpscalerWorkbench.tsx) |
+| `kizoven-app` | A future server-backed image tool would need authenticated upload and submission, queued and processing states, and authorized output access. Decide how remote results should coexist with existing browser-local assets. |
 
 ## Conclusion
 

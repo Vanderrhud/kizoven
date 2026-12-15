@@ -7,7 +7,7 @@ import {
   SiTiktok,
   SiYoutube,
 } from "@icons-pack/react-simple-icons";
-import { Scissors, Sparkles } from "lucide-react";
+import { Scissors } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
 import { BorderBeam } from "@/components/ui/border-beam";
@@ -160,88 +160,6 @@ export function WorkspaceHomeStage() {
             </div>
             <p className="text-[15px] leading-relaxed text-muted-foreground">
               {t("clipperBody")}
-            </p>
-          </div>
-        </motion.article>
-
-        <motion.article
-          initial={{ opacity: 0, y: 16 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.42, delay: 0.14, ease }}
-          className="studio-surface studio-surface-interactive group relative flex flex-col overflow-hidden hover:-translate-y-1"
-        >
-          <Spotlight
-            size={240}
-            className="from-primary/20 via-primary/10 to-transparent"
-          />
-          <BorderBeam
-            size={150}
-            duration={8}
-            delay={4}
-            borderWidth={1.5}
-            colorFrom="#3B82F6"
-            colorTo="#93C5FD"
-          />
-
-          <Link
-            href="/upscaler"
-            className="relative grid aspect-[16/10] w-full grid-cols-2 overflow-hidden border-b border-border/60 bg-slate-950 text-white"
-          >
-            {/* Animated 4x Scan Beam */}
-            <motion.div
-              aria-hidden="true"
-              animate={{ left: ["18%", "82%", "18%"] }}
-              transition={{
-                duration: 4.5,
-                repeat: Infinity,
-                ease: "easeInOut",
-              }}
-              className="pointer-events-none absolute inset-y-0 z-10 w-px bg-primary shadow-[0_0_16px_2px_rgba(59,130,246,0.9)]"
-            />
-
-            <div className="flex flex-col justify-between bg-slate-900/80 p-5">
-              <span className="font-tabular text-[11px] font-medium text-slate-400 uppercase">
-                {t("upscalerBefore")}
-              </span>
-              <div className="mx-auto size-12 rounded-full bg-white/10 blur-[2px]" />
-              <span className="font-tabular text-[11px] text-slate-500">
-                480p
-              </span>
-            </div>
-
-            <div className="relative flex flex-col justify-between bg-slate-950 p-5">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(59,130,246,0.32),transparent_65%)]"
-              />
-              <span className="font-tabular relative inline-flex items-center gap-1 text-[11px] font-semibold text-primary uppercase">
-                <Sparkles className="size-3" />
-                {t("upscalerAfter")}
-              </span>
-              <div className="relative mx-auto size-12 rounded-full bg-white/25 ring-2 ring-primary/80 transition-transform duration-300 group-hover:scale-105" />
-              <span className="font-tabular relative text-[11px] text-slate-200">
-                1920p
-              </span>
-            </div>
-          </Link>
-
-          <div className="relative z-10 flex flex-1 flex-col gap-3 p-6">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-heading text-xl font-bold tracking-[-0.02em] text-foreground">
-                {t("upscalerTitle")}
-              </h2>
-              <Link
-                href="/upscaler"
-                className={cn(
-                  buttonVariants({ variant: "outline", size: "sm" }),
-                  "h-9 rounded-full border-border/80 px-4 text-xs font-semibold hover:border-primary/40"
-                )}
-              >
-                {t("upscalerAction")}
-              </Link>
-            </div>
-            <p className="text-[15px] leading-relaxed text-muted-foreground">
-              {t("upscalerBody")}
             </p>
           </div>
         </motion.article>

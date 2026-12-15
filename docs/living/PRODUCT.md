@@ -40,7 +40,7 @@ The initial release is intended to enable users to:
 ## Out of Scope
 
 - Pure visual-only or silent highlight discovery (deferred until after Auto Clipper launch gates pass).
-- Server-backed Image Upscaling and Video Upscaling (deferred until after Auto Clipper launch gates pass; temporary browser-canvas upscaler creation is being removed while preserving read-only download access to previously saved local images).
+- Server-backed Image Upscaling and Video Upscaling (deferred until after Auto Clipper launch gates pass; browser-canvas upscaler creation is retired; read-only access to download and delete previously saved local images is preserved on the original browser and origin).
 - Full multitrack/manual timeline video editing, subtitle translation/dubbing, and custom brand kits in V1.
 - Subscription or hybrid recurring billing plans (credit-only per `D-010`).
 

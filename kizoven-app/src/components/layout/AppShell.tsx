@@ -11,7 +11,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Scissors,
-  Sparkles,
   X,
 } from "lucide-react";
 import { LayoutGroup, motion } from "motion/react";
@@ -33,7 +32,7 @@ import { cn } from "@/lib/utils";
 
 interface NavItemConfig {
   href: string;
-  labelKey: "home" | "videoClipper" | "imageUpscaler" | "assets";
+  labelKey: "home" | "videoClipper" | "assets";
   icon: React.ComponentType<{ className?: string }>;
   matchExact?: boolean;
 }
@@ -44,7 +43,6 @@ const PRIMARY_NAV: NavItemConfig[] = [
 
 const TOOLS_NAV: NavItemConfig[] = [
   { href: "/clipper", labelKey: "videoClipper", icon: Scissors },
-  { href: "/upscaler", labelKey: "imageUpscaler", icon: Sparkles },
 ];
 
 const WORKSPACE_NAV: NavItemConfig[] = [

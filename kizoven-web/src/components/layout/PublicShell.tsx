@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { ChevronDown, Menu, Scissors, Sparkles, X } from "lucide-react";
+import { ChevronDown, Menu, Scissors, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { KizovenLogo } from "@/components/brand/KizovenLogo";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
@@ -88,23 +88,6 @@ export function PublicShell({ children }: PublicShellProps) {
                       </span>
                       <span className="text-xs leading-snug text-muted-foreground">
                         {tNav("videoClipperDesc")}
-                      </span>
-                    </span>
-                  </DropdownMenuItem>
-
-                  <DropdownMenuItem
-                    render={<Link href="/tools/image-upscaler" />}
-                    className="flex cursor-pointer items-start gap-3 rounded-xl p-2.5"
-                  >
-                    <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent text-primary">
-                      <Sparkles className="size-4" />
-                    </span>
-                    <span className="flex flex-col gap-0.5">
-                      <span className="text-sm font-semibold text-foreground">
-                        {tNav("imageUpscaler")}
-                      </span>
-                      <span className="text-xs leading-snug text-muted-foreground">
-                        {tNav("imageUpscalerDesc")}
                       </span>
                     </span>
                   </DropdownMenuItem>
@@ -224,14 +207,6 @@ export function PublicShell({ children }: PublicShellProps) {
                       <span>{tNav("videoClipper")}</span>
                     </Link>
                     <Link
-                      href="/tools/image-upscaler"
-                      onClick={() => setDrawerOpen(false)}
-                      className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm font-medium transition-colors hover:bg-muted"
-                    >
-                      <Sparkles className="size-4 text-primary" />
-                      <span>{tNav("imageUpscaler")}</span>
-                    </Link>
-                    <Link
                       href="/tools"
                       onClick={() => setDrawerOpen(false)}
                       className="flex items-center rounded-xl px-2.5 py-2 text-sm text-primary transition-colors hover:bg-muted"
@@ -314,12 +289,6 @@ export function PublicShell({ children }: PublicShellProps) {
                 className="text-muted-foreground transition-colors hover:text-primary"
               >
                 {tNav("videoClipper")}
-              </Link>
-              <Link
-                href="/tools/image-upscaler"
-                className="text-muted-foreground transition-colors hover:text-primary"
-              >
-                {tNav("imageUpscaler")}
               </Link>
               <Link
                 href="/tools"

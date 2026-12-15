@@ -2,7 +2,7 @@
 
 ## System Overview
 
-Kizoven is organized as a monorepo containing a public website, a creator workspace, and a backend API. The workspace communicates with the backend for video processing, while image enhancement currently runs in the browser. The video processing backend coordinates modular processing blocks through a job orchestrator, with separate compute and storage adapters.
+Kizoven is organized as a monorepo containing a public website, a creator workspace, and a backend API. The workspace communicates with the backend for video processing and provides read-only access to previously saved browser-local images. The video processing backend coordinates modular processing blocks through a job orchestrator, with separate compute and storage adapters.
 
 ## Components
 
@@ -19,7 +19,6 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Data Contracts | `kizoven-api/app/contracts/` | Shared processing contracts and workspace validation. |
 | Compute Adapter | `kizoven-api/app/compute/` | Abstract execution of processing workloads. |
 | Storage Layer | `kizoven-api/app/storage/` | Database persistence and media artifact storage. |
-| Image Processing | `kizoven-app/src/lib/canvas-upscaler.ts` | Browser-based image enhancement. |
 
 `kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Credit balances and charges are enforced by the Billing Module; purchasing credits is not yet available.
 
@@ -41,21 +40,15 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 4. Auto Mode executes the complete pipeline. Review Mode pauses after curation for user selection before continuing.
 5. The workspace receives job updates through Server-Sent Events and retrieves generated clips and artifacts through the API.
 
-### Image Upscaler
-
-1. The user selects an image.
-2. Browser Canvas performs image resampling and sharpening.
-3. The resulting image can be downloaded or saved to the local assets library.
-
 ### Assets Library
 
-The workspace retrieves video job data from the backend and combines it with locally saved image assets.
+The workspace retrieves video job data from the backend and reads saved browser-local images for owner-scoped preview, download, and deletion. The local image section appears only when the current user has saved items.
 
 ## Data Storage
 
 - PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
 - Media files and processing artifacts are stored through the storage adapter, using either local filesystem storage or Cloudflare R2.
-- Browser local storage holds saved image assets.
+- Browser local storage holds previously saved images under a user-scoped key. These images remain available for preview, download, and deletion only in the original browser and origin; new image creation is not available.
 
 Database schemas and artifact contracts are defined in the code.
 

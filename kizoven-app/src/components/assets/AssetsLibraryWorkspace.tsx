@@ -18,7 +18,6 @@ import {
   RefreshCw,
   Scissors,
   Search,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
@@ -376,14 +375,6 @@ function AssetsLibrary({ userId }: { userId?: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <Button
-              render={<Link href="/upscaler" />}
-              variant="outline"
-              className="rounded-full"
-            >
-              <Sparkles className="size-4 text-primary" />
-              {t("openUpscalerAction")}
-            </Button>
-            <Button
               render={<Link href="/clipper" />}
               className="cta-pill bg-primary text-primary-foreground hover:bg-primary-hover"
             >
@@ -633,14 +624,6 @@ function AssetsLibrary({ userId }: { userId?: string }) {
               <Scissors className="size-4" />
               {t("newVideoAction")}
             </Button>
-            <Button
-              render={<Link href="/upscaler" />}
-              variant="outline"
-              className="rounded-full"
-            >
-              <Sparkles className="size-4 text-primary" />
-              {t("openUpscalerAction")}
-            </Button>
           </div>
         </div>
       )}
@@ -669,7 +652,8 @@ function AssetsLibrary({ userId }: { userId?: string }) {
       {!loading && !loadError && hasAnyAssets && visibleCount > 0 && (
         <div className="flex flex-col gap-8">
           {/* Enhanced Images Section (shown at top when Images filter active, or cleanly below projects) */}
-          {showImages &&
+          {savedImages.length > 0 &&
+            showImages &&
             filteredImages.length > 0 &&
             typeFilter === "images" && (
               <UpscaledImagesSection
@@ -850,7 +834,8 @@ function AssetsLibrary({ userId }: { userId?: string }) {
           )}
 
           {/* Enhanced Images Section when viewing All */}
-          {showImages &&
+          {savedImages.length > 0 &&
+            showImages &&
             filteredImages.length > 0 &&
             typeFilter !== "images" && (
               <UpscaledImagesSection
@@ -1150,22 +1135,6 @@ function ClipAssetCard({
             >
               <Copy className="size-3.5" />
             </Button>
-            {posterUrl && (
-              <Button
-                render={
-                  <Link
-                    href={`/upscaler?src=${encodeURIComponent(posterUrl)}&name=${encodeURIComponent(`${clip.clip_id}-poster.jpg`)}`}
-                  />
-                }
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t("enhancePoster")}
-                title={t("enhancePoster")}
-                className="rounded-full"
-              >
-                <Sparkles className="size-3.5 text-primary" />
-              </Button>
-            )}
           </div>
 
           <button
@@ -1205,15 +1174,6 @@ function UpscaledImagesSection({
             {t("imagesSectionNote")}
           </p>
         </div>
-        <Button
-          render={<Link href="/upscaler" />}
-          variant="outline"
-          size="sm"
-          className="rounded-full"
-        >
-          <Sparkles className="size-3.5 text-primary" />
-          {t("openUpscalerAction")}
-        </Button>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">

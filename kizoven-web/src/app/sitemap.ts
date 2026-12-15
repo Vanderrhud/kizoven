@@ -5,7 +5,6 @@ const PUBLIC_PATHS = [
   "",
   "/tools",
   "/tools/video-clipper",
-  "/tools/image-upscaler",
   "/pricing",
   "/contact",
   "/legal/terms",

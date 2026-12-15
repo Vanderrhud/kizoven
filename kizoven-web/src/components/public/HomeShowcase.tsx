@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { SiInstagram, SiTiktok, SiYoutube } from "@icons-pack/react-simple-icons";
-import { Play, Scissors, Sparkles } from "lucide-react";
+import { Play, Scissors } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslations } from "next-intl";
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text";
@@ -276,90 +276,6 @@ export function HomeShowcase({ appUrl }: HomeShowcaseProps) {
                     className="h-full w-1/2 rounded-full bg-gradient-to-r from-transparent via-primary to-sky-300"
                   />
                 </div>
-              </div>
-            </div>
-          </motion.div>
-
-          <div className="luminous-divider" />
-
-          {/* Row 02: Image Upscaler */}
-          <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.42, delay: 0.22, ease }}
-            className="grid items-center gap-10 md:grid-cols-12"
-          >
-            <div className="order-2 md:order-1 md:col-span-6">
-              <div className="studio-stage relative grid aspect-[16/10] w-full grid-cols-2 overflow-hidden bg-slate-950 text-white hover:-translate-y-1">
-                <BorderBeam
-                  size={160}
-                  duration={8}
-                  delay={4}
-                  borderWidth={1.5}
-                  colorFrom="#3B82F6"
-                  colorTo="#93C5FD"
-                />
-                {/* Animated 4x Scan Beam */}
-                <motion.div
-                  aria-hidden="true"
-                  animate={{ left: ["16%", "84%", "16%"] }}
-                  transition={{
-                    duration: 4.4,
-                    repeat: Infinity,
-                    ease: "easeInOut",
-                  }}
-                  className="pointer-events-none absolute inset-y-0 z-10 w-px bg-primary shadow-[0_0_18px_2px_rgba(59,130,246,0.9)]"
-                />
-
-                <div className="flex flex-col justify-between bg-slate-900/80 p-5">
-                  <span className="font-tabular text-[11px] font-medium text-slate-400 uppercase">
-                    {tShowcase("image.beforeLabel")}
-                  </span>
-                  <div className="mx-auto size-14 rounded-full bg-white/10 blur-[2px]" />
-                  <span className="font-tabular text-xs text-slate-500">
-                    480 × 600
-                  </span>
-                </div>
-
-                <div className="relative flex flex-col justify-between bg-slate-950 p-5">
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(59,130,246,0.3),transparent_65%)]"
-                  />
-                  <span className="relative inline-flex items-center gap-1 font-tabular text-[11px] font-semibold text-primary uppercase">
-                    <Sparkles className="size-3" />
-                    {tShowcase("image.afterLabel")}
-                  </span>
-                  <div className="relative mx-auto size-14 rounded-full bg-white/25 ring-2 ring-primary/80" />
-                  <span className="relative font-tabular text-xs text-slate-200">
-                    1920 × 2400
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="order-1 space-y-4 md:order-2 md:col-span-6">
-              <p className="font-tabular text-xs font-semibold tracking-wider text-primary uppercase">
-                {tShowcase("image.index")}
-              </p>
-              <h3 className="font-heading text-2xl font-bold tracking-[-0.02em] text-foreground">
-                {tShowcase("image.title")}
-              </h3>
-              <p className="text-[15px] leading-relaxed text-muted-foreground">
-                {tShowcase("image.body")}
-              </p>
-              <div className="pt-1">
-                <ShimmerButton
-                  type="button"
-                  onClick={() => router.push("/tools/image-upscaler")}
-                  background="#3B82F6"
-                  shimmerColor="#dbeafe"
-                  borderRadius="9999px"
-                  shimmerDuration="2.8s"
-                  className="h-10 px-6 text-sm font-semibold shadow-[0_8px_24px_-8px_rgba(59,130,246,0.65)]"
-                >
-                  <span>{tShowcase("image.cta")}</span>
-                </ShimmerButton>
               </div>
             </div>
           </motion.div>

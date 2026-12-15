@@ -1,10 +1,5 @@
-import { Suspense } from "react";
-import { ImageUpscalerWorkbench } from "@/components/upscaler/ImageUpscalerWorkbench";
+import { redirect } from "next/navigation";
 
 export default function UpscalerPage() {
-  return (
-    <Suspense fallback={<div className="min-h-[60vh]" />}>
-      <ImageUpscalerWorkbench />
-    </Suspense>
-  );
+  redirect("/assets");
 }

@@ -2,14 +2,7 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import {
-  CreditCard,
-  FolderOpen,
-  Home,
-  Scissors,
-  Sparkles,
-  UserCog,
-} from "lucide-react";
+import { CreditCard, FolderOpen, Home, Scissors, UserCog } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useHotkeys } from "react-hotkeys-hook";
 import {
@@ -69,10 +62,6 @@ export function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
             <CommandItem onSelect={() => goTo("/clipper")}>
               <Scissors className="size-4 text-primary" />
               <span>{tNav("videoClipper")}</span>
-            </CommandItem>
-            <CommandItem onSelect={() => goTo("/upscaler")}>
-              <Sparkles className="size-4 text-primary" />
-              <span>{tNav("imageUpscaler")}</span>
             </CommandItem>
             <CommandItem onSelect={() => goTo("/assets")}>
               <FolderOpen className="size-4 text-primary" />
