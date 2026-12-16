@@ -1297,3 +1297,102 @@ async def test_e2b_cancel_job_surfaces_kill_failure_and_allows_retry(
 
 
 
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("termination_fails", [False, True])
+async def test_remote_writer_guard_is_durable_before_spawn_and_timeout_extension(
+    tmp_path, termination_fails,
+):
+    from unittest.mock import Mock
+
+    guards = {}
+    repo = Mock()
+    job_id = "guarded_remote"
+
+    def set_guard(jid, guard_id, writer, *, lifetime_sec):
+        assert jid == job_id and writer == "e2b"
+        guards[guard_id] = lifetime_sec
+
+    def clear_guard(jid, guard_id):
+        assert jid == job_id
+        guards.pop(guard_id)
+
+    repo.set_erasure_guard.side_effect = set_guard
+    repo.clear_erasure_guard.side_effect = clear_guard
+    storage = LocalStorageAdapter(tmp_path / "jobs")
+    ctx = BlockContext(
+        job_id=job_id, source_type="uploaded_media", source_uri="uploads/input.mp4",
+        title=None, workspace=JobWorkspace(tmp_path / "jobs", job_id),
+    )
+
+    def run(cmd, **kwargs):
+        assert guards
+        return SimpleNamespace(
+            exit_code=0, stdout=f'{RESULT_MARKER}{{"num_clips": 20}}', stderr="",
+        )
+
+    class FakeSandbox:
+        files = SimpleNamespace(write=lambda *_args: None)
+        commands = SimpleNamespace(run=run)
+
+        def __init__(self):
+            assert list(guards.values()) == [60]
+
+        def set_timeout(self, seconds):
+            assert seconds > 60
+            assert list(guards.values()) == [seconds]
+
+        def kill(self):
+            assert guards
+            if termination_fails:
+                raise RuntimeError("provider unavailable")
+
+    adapter = E2BSandboxComputeAdapter(api_key="test-key", sandbox_factory=FakeSandbox, timeout_sec=60)
+    adapter.bind_erasure_repository(repo)
+
+    def check_guard(_name):
+        assert guards
+
+    await adapter.execute_block(
+        "ingestor", ctx, _build_stub_registry(), storage, on_block_complete=check_guard
+    )
+    assert repo.set_erasure_guard.call_count >= 2
+    assert bool(guards) is termination_fails
+    assert repo.clear_erasure_guard.call_count == (0 if termination_fails else 1)
+
+
+@pytest.mark.anyio
+async def test_late_cancelled_sandbox_launch_retains_guard_until_kill_finishes(tmp_path):
+    from threading import Event
+    from unittest.mock import Mock
+
+    entered, release, cleared = Event(), Event(), Event()
+    repo = Mock()
+    repo.clear_erasure_guard.side_effect = lambda *_args: cleared.set()
+    job_id = "late_launch"
+    ctx = BlockContext(
+        job_id=job_id, source_type="uploaded_media", source_uri="uploads/input.mp4",
+        title=None, workspace=JobWorkspace(tmp_path / "jobs", job_id),
+    )
+
+    def factory():
+        assert repo.set_erasure_guard.call_count == 1
+        entered.set()
+        assert release.wait(5)
+        return SimpleNamespace(kill=lambda: None)
+
+    adapter = E2BSandboxComputeAdapter(api_key="test-key", sandbox_factory=factory)
+    adapter.bind_erasure_repository(repo)
+    task = asyncio.create_task(adapter.execute_block(
+        "ingestor", ctx, _build_stub_registry(), LocalStorageAdapter(tmp_path / "jobs"),
+    ))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        repo.clear_erasure_guard.assert_not_called()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(cleared.wait, 5)

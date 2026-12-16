@@ -11,7 +11,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Public Website | `kizoven-web/` | Product discovery, public pages, and workspace handoff. |
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
 | Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
-| Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and deactivation under `/api/account/*`. |
+| Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and permanent account deletion under `/api/account/*`. |
 | Billing Module | `kizoven-api/app/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, and balance and ledger reads under `/api/billing/*`. The job runner charges Video Clipper analysis and render work and refunds failed or cancelled work. |
 | Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, queue dispatch, recovery, and job lifecycle management. |
 | Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing. |
@@ -30,7 +30,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 2. Users sign up or sign in through `/api/auth/*` (Email + Password, plus env-configured Google OAuth PKCE), establishing an `HttpOnly` `kizoven_session` cookie and a companion non-sensitive `kizoven_auth_hint` cookie read by `kizoven-web`.
 3. `AuthSessionProvider` hydrates user identity via `GET /api/auth/me` and wires `UserAvatarMenu` logout to `POST /api/auth/logout`.
 4. `kizoven-app` sends browser credentials on `fetch` (`credentials: "include"`), SSE (`withCredentials: true`), and `kizoven-api` media artifact elements (`crossOrigin="use-credentials"`), while omitting credentials on direct external presigned object-storage uploads.
-5. The account API uses the same session cookie and CSRF origin checks. Password rotation preserves the requesting session and revokes other active sessions. Deactivation disables sign-in and revokes active sessions while preserving job and clip history.
+5. The account API uses the same session cookie and CSRF origin checks. Password rotation preserves the requesting session and revokes other active sessions. Confirmed account deletion rejects active owned work and erases the account, all sessions and identities, owned jobs, and the user’s credit history in one transaction. On success, the workspace clears the requesting user’s saved browser images and returns to sign-in, with a separate message if server media cleanup is pending.
 
 ### Video Clipper
 
@@ -47,7 +47,7 @@ The workspace retrieves video job data from the backend and reads saved browser-
 ## Data Storage
 
 - PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
-- Media files and processing artifacts are stored through the storage adapter, using either local filesystem storage or Cloudflare R2.
+- Media files and processing artifacts are stored through the storage adapter on the local filesystem or in Cloudflare R2. PostgreSQL tracks outstanding writers and commits job-scoped media cleanup records with job and account erasure. A background worker retries and verifies local and configured object storage cleanup after commit. Pending cleanup is tied to its original storage location. Outstanding R2 upload grants keep cleanup pending until write quiescence can be verified.
 - Browser local storage holds previously saved images under a user-scoped key. These images remain available for preview, download, and deletion only in the original browser and origin; new image creation is not available.
 
 Database schemas and artifact contracts are defined in the code.

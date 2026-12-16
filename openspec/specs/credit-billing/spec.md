@@ -20,7 +20,7 @@ The system SHALL keep one credit account per user in PostgreSQL whose balance is
 
 ### Requirement: Append-Only Credit Ledger
 
-The system SHALL record every balance change as an immutable ledger entry containing the signed integer `amount`, the resulting `balance_after`, an `entry_type` of `grant`, `charge`, or `refund`, a machine-readable `reason`, optional `job_id` and `clip_id`, and a unique `idempotency_key`. Ledger entries SHALL NOT be updated or deleted by application code, and each entry SHALL be written in the same transaction as its balance change.
+The system SHALL record every balance change as an immutable ledger entry containing the signed integer `amount`, resulting `balance_after`, `entry_type` (`grant`, `charge`, or `refund`), machine-readable `reason`, optional `job_id` and `clip_id`, and unique `idempotency_key`, in the same transaction as the balance change. Application code SHALL NOT update or directly delete entries. Permanent account erasure SHALL remove entries only through the credit account's database cascade.
 
 #### Scenario: Balance equals the ledger sum
 - **WHEN** any sequence of grants, charges, and refunds has completed for a user
@@ -29,6 +29,14 @@ The system SHALL record every balance change as an immutable ledger entry contai
 #### Scenario: Repeated operation with the same idempotency key
 - **WHEN** a debit, refund, or grant is submitted again with an `idempotency_key` that already exists
 - **THEN** the system applies no second balance change and returns the original ledger entry
+
+#### Scenario: Permanent account erasure cascades the ledger
+- **WHEN** permanent account erasure commits
+- **THEN** the credit account and all its entries are gone in that transaction, other users' balances and entries remain intact, and no final debit or refund entry is created for erasure
+
+#### Scenario: Ordinary project deletion preserves billing history
+- **WHEN** an individual job is deleted outside permanent account erasure
+- **THEN** the ledger retains existing entries, including those referencing the deleted job, and any outstanding charge settlement uses append-only entries
 
 ### Requirement: Credit Rates From Configuration
 

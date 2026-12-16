@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   changeAccountPassword,
-  deactivateAccount,
+  AccountHasActiveJobsError,
+  deleteAccount,
   describeSessionDevice,
   fetchAccountProfile,
   fetchAccountSessions,
@@ -143,15 +144,59 @@ describe("account API client", () => {
     assert.deepEqual(await revokeAllAccountSessions(options), result);
   });
 
-  it("sends DELETE confirmation in the deactivation body", async () => {
-    const result = { deactivated: true };
+  for (const status of [200, 202]) {
+    it(`sends credentialed confirmation and accepts a ${status} deletion`, async () => {
+      const result = { deleted: true, cleanup_pending: status === 202 };
+      const options = mockRequest(
+        "/api/account",
+        "DELETE",
+        Response.json(result, { status }),
+        { confirmation: "DELETE" }
+      );
+      assert.deepEqual(await deleteAccount("DELETE", options), result);
+    });
+  }
+
+  it("exposes the active-job conflict as a typed error", async () => {
     const options = mockRequest(
       "/api/account",
       "DELETE",
-      Response.json(result),
+      Response.json({ detail: "account_has_active_jobs" }, { status: 409 }),
       { confirmation: "DELETE" }
     );
-    assert.deepEqual(await deactivateAccount("DELETE", options), result);
+    await assert.rejects(deleteAccount("DELETE", options), (error) => {
+      assert.ok(error instanceof AccountHasActiveJobsError);
+      assert.equal(error.status, 409);
+      assert.equal(error.detail, "account_has_active_jobs");
+      return true;
+    });
+  });
+
+  it("preserves ordinary errors and requires a committed deletion result", async () => {
+    for (const [response, status, detail] of [
+      [Response.json({ detail: "Conflict" }, { status: 409 }), 409, "Conflict"],
+      [
+        Response.json({ detail: "Authentication required." }, { status: 401 }),
+        401,
+        "Authentication required.",
+      ],
+      [
+        Response.json({ deleted: false }),
+        502,
+        "Could not confirm account deletion.",
+      ],
+    ] as const) {
+      const options = mockRequest("/api/account", "DELETE", response, {
+        confirmation: "DELETE",
+      });
+      await assert.rejects(deleteAccount("DELETE", options), (error) => {
+        assert.ok(error instanceof AuthApiError);
+        assert.ok(!(error instanceof AccountHasActiveJobsError));
+        assert.equal(error.status, status);
+        assert.equal(error.detail, detail);
+        return true;
+      });
+    }
   });
 
   it("propagates the backend password error and status", async () => {

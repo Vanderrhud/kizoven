@@ -13,9 +13,10 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Literal, TypeVar
 
 from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
 from app.compute.sandbox_worker import RESULT_MARKER
@@ -23,6 +24,29 @@ from app.config import Settings, get_settings
 from app.contracts.schemas import ClipsPlanArtifact
 from app.contracts.workspace import JobWorkspace
 from app.storage.adapter import R2StorageAdapter, StorageAdapter
+
+if TYPE_CHECKING:
+    from app.storage.db import JobRepository
+
+T = TypeVar("T")
+
+
+async def drain_on_cancel(work: Coroutine[Any, Any, T]) -> T:
+    """Keep the caller's activity registered until shielded work actually exits."""
+    task = asyncio.create_task(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
 
 # Blocks that process downstream media batches on resume
 SANDBOX_MEDIA_BATCH_BLOCKS: tuple[str, ...] = ("clip_fetcher", "reframer", "renderer")
@@ -124,6 +148,26 @@ class ComputeAdapter(ABC):
 
     backend_name: str
 
+    _erasure_repo: JobRepository | None = None
+
+    def bind_erasure_repository(self, repo: JobRepository) -> None:
+        self._erasure_repo = repo
+
+    def _begin_writer(self, job_id: str, *, lifetime_sec: int | None = None) -> str:
+        guard_id = uuid.uuid4().hex
+        if self._erasure_repo is not None:
+            self._erasure_repo.set_erasure_guard(
+                job_id, guard_id, self.backend_name, lifetime_sec=lifetime_sec
+            )
+        return guard_id
+
+    def _finish_writer(self, job_id: str, guard_id: str) -> None:
+        if self._erasure_repo is not None:
+            try:
+                self._erasure_repo.clear_erasure_guard(job_id, guard_id)
+            except Exception:
+                logger.error("Could not release writer erasure guard, job_id=%s", job_id)
+
     @property
     @abstractmethod
     def active_sandboxes(self) -> int:
@@ -194,13 +238,14 @@ class LocalComputeAdapter(ComputeAdapter):
     def max_sandboxes(self) -> int:
         return self._max
 
-    def _make_slot_releaser(self) -> Callable[[], None]:
+    def _make_slot_releaser(self, job_id: str, guard_id: str) -> Callable[[], None]:
         released = False
 
         def _release_slot() -> None:
             nonlocal released
             if not released:
                 released = True
+                self._finish_writer(job_id, guard_id)
                 self._active -= 1
                 self._sem.release()
 
@@ -246,8 +291,13 @@ class LocalComputeAdapter(ComputeAdapter):
         if on_block_start:
             on_block_start(block_name)
         await self._sem.acquire()
+        try:
+            guard_id = self._begin_writer(ctx.job_id)
+        except BaseException:
+            self._sem.release()
+            raise
         self._active += 1
-        release_slot = self._make_slot_releaser()
+        release_slot = self._make_slot_releaser(ctx.job_id, guard_id)
         deferred_release = False
         try:
             try:
@@ -275,8 +325,13 @@ class LocalComputeAdapter(ComputeAdapter):
         cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         await self._sem.acquire()
+        try:
+            guard_id = self._begin_writer(ctx.job_id)
+        except BaseException:
+            self._sem.release()
+            raise
         self._active += 1
-        release_slot = self._make_slot_releaser()
+        release_slot = self._make_slot_releaser(ctx.job_id, guard_id)
         deferred_release = False
         try:
             for block_name in block_names:
@@ -370,24 +425,19 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
 
     @staticmethod
     def _terminate_sandbox(sbx: Any, *, raise_on_error: bool = False) -> bool:
-        for method_name in ("kill", "close"):
-            fn = getattr(sbx, method_name, None)
-            if callable(fn):
-                try:
-                    fn()
-                    return True
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to terminate E2B sandbox via %s(): %s",
-                        method_name,
-                        exc,
-                    )
-                    if raise_on_error:
-                        raise
-                    return False
-        return False
+        kill = getattr(sbx, "kill", None)
+        if not callable(kill):
+            return False
+        try:
+            kill()  # E2B also reports an already absent sandbox via a successful API response.
+            return True
+        except Exception:
+            logger.warning("Failed to terminate E2B sandbox via kill()")
+            if raise_on_error:
+                raise
+            return False
 
-    async def _spawn_sandbox(self) -> Any:
+    async def _spawn_sandbox(self, on_late_termination: Callable[[], None] | None = None) -> Any:
         """Spawn a sandbox while ensuring cancellation never leaks a late-created VM."""
         loop = asyncio.get_running_loop()
         state_lock = threading.Lock()
@@ -404,7 +454,8 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     created_sbx = sbx
                     should_terminate = False
             if should_terminate:
-                self._terminate_sandbox(sbx)
+                if self._terminate_sandbox(sbx) and on_late_termination is not None:
+                    on_late_termination()
                 return None
             return sbx
 
@@ -420,11 +471,11 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     created_sbx = None
             if sbx_to_terminate is not None:
                 try:
-                    await asyncio.shield(
-                        loop.run_in_executor(
-                            None, self._terminate_sandbox, sbx_to_terminate
-                        )
-                    )
+                    def terminate() -> None:
+                        if self._terminate_sandbox(sbx_to_terminate) and on_late_termination is not None:
+                            on_late_termination()
+
+                    await asyncio.shield(loop.run_in_executor(None, terminate))
                 except asyncio.CancelledError:
                     pass
 
@@ -646,15 +697,16 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                 ) from exc
             raise RuntimeError(f"Sandbox probe failed: {err_detail}") from exc
 
-    def _extend_sandbox_timeout(self, sbx: Any, num_clips: int) -> int:
+    def _extend_sandbox_timeout(self, sbx: Any, num_clips: int, job_id: str, guard_id: str) -> int:
         if num_clips <= 0:
             return self.timeout_sec
         desired = max(self.timeout_sec, 300 + int(num_clips) * 45)
         if not hasattr(sbx, "set_timeout"):
             return desired
+        if self._erasure_repo is not None:
+            self._erasure_repo.set_erasure_guard(job_id, guard_id, self.backend_name, lifetime_sec=desired)
         try:
             sbx.set_timeout(desired)
-            return desired
         except Exception:
             capped = min(desired, 3600)
             try:
@@ -662,6 +714,9 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                 return max(self.timeout_sec, capped)
             except Exception:
                 return self.timeout_sec
+        if self._erasure_repo is not None:
+            self._erasure_repo.confirm_writer_timeout(job_id, guard_id)
+        return desired
 
     def _run_ephemeral_vps_fetch(
         self,
@@ -673,7 +728,8 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
         """Borrow clean VPS IP via an ephemeral `/tmp` dir (max 1 concurrent, no full-source cache)."""
         adapter = registry.get_active(block_name)
         with self._vps_fetch_lock:
-            tmp_root = Path(tempfile.mkdtemp(prefix=f"autoclipper_fetch_{ctx.job_id}_"))
+            ctx.workspace.job_dir.mkdir(parents=True, exist_ok=True)
+            tmp_root = Path(tempfile.mkdtemp(prefix=".tmp_vps_fetch_", dir=ctx.workspace.job_dir))
             try:
                 tmp_ws = JobWorkspace(tmp_root, ctx.job_id)
                 tmp_ws.ensure_dirs()
@@ -792,8 +848,33 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
     ) -> None:
         cfg = self._get_cfg()
         async with self._sem:
+            guard_id = self._begin_writer(ctx.job_id, lifetime_sec=self.timeout_sec)
             self._active += 1
             sbx: Any | None = None
+            spawn_attempted = False
+            uncertain_publication = False
+
+            async def run_writer(func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+                nonlocal uncertain_publication
+                repo = self._erasure_repo
+                if repo is not None:
+                    repo.set_writer_publication_pending(ctx.job_id, guard_id, True)
+                try:
+                    return await drain_on_cancel(asyncio.to_thread(func, *args, **kwargs))
+                except asyncio.CancelledError:
+                    uncertain_publication = True
+                    raise
+                except Exception:
+                    # A failed R2 writer may have submitted a PUT without receiving its reply.
+                    uncertain_publication |= storage.backend_name == "r2"
+                    raise
+                finally:
+                    if repo is not None and not uncertain_publication:
+                        repo.set_writer_publication_pending(ctx.job_id, guard_id, False)
+
+            def finish_writer() -> None:
+                self._finish_writer(ctx.job_id, guard_id)
+
             try:
                 # Only spawn E2B VM if at least one block will execute inside E2B
                 needs_sandbox = any(
@@ -805,10 +886,13 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     for b in block_names
                 )
                 if needs_sandbox:
-                    sbx = await self._spawn_sandbox()
+                    spawn_attempted = True
+                    sbx = await self._spawn_sandbox(finish_writer)
                     with self._sandbox_lock:
                         self._running_sandboxes[ctx.job_id] = sbx
-                    await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
+                    if self._erasure_repo is not None:
+                        self._erasure_repo.confirm_writer_timeout(ctx.job_id, guard_id)
+                    await drain_on_cancel(asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg))
 
                 current_timeout_sec = self.timeout_sec
                 for block_name in block_names:
@@ -828,7 +912,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                     )
 
                     if is_ext_fetch and self.fetcher_execution_mode == "vps":
-                        await asyncio.to_thread(
+                        await run_writer(
                             self._run_ephemeral_vps_fetch,
                             block_name,
                             ctx,
@@ -836,13 +920,9 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                             storage,
                         )
                     else:
-                        if sbx is None:
-                            sbx = await self._spawn_sandbox()
-                            with self._sandbox_lock:
-                                self._running_sandboxes[ctx.job_id] = sbx
-                            await asyncio.to_thread(self._prepare_sandbox_code, sbx, cfg)
+                        assert sbx is not None
                         try:
-                            parsed = await asyncio.to_thread(
+                            parsed = await run_writer(
                                 self._run_block_inside_sandbox,
                                 sbx,
                                 block_name,
@@ -855,9 +935,9 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                             if num_clips > 0:
                                 current_timeout_sec = max(
                                     current_timeout_sec,
-                                    await asyncio.to_thread(
-                                        self._extend_sandbox_timeout, sbx, num_clips
-                                    ),
+                                    await drain_on_cancel(asyncio.to_thread(
+                                        self._extend_sandbox_timeout, sbx, num_clips, ctx.job_id, guard_id
+                                    )),
                                 )
                         except Exception as exc:
                             if cancel_check and cancel_check():
@@ -868,7 +948,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                                 and not cfg.ytdlp_proxy.strip()
                                 and _is_ytdlp_bot_block(str(exc))
                             ):
-                                await asyncio.to_thread(
+                                await run_writer(
                                     self._run_ephemeral_vps_fetch,
                                     block_name,
                                     ctx,
@@ -886,9 +966,9 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                             primary_count = int(plan.target_max_clips or len(plan.clips))
                             current_timeout_sec = max(
                                 current_timeout_sec,
-                                await asyncio.to_thread(
-                                    self._extend_sandbox_timeout, sbx, primary_count
-                                ),
+                                await drain_on_cancel(asyncio.to_thread(
+                                    self._extend_sandbox_timeout, sbx, primary_count, ctx.job_id, guard_id
+                                )),
                             )
                         except Exception:
                             pass
@@ -901,9 +981,17 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                         if sbx is None or self._running_sandboxes.get(ctx.job_id) is sbx:
                             self._running_sandboxes.pop(ctx.job_id, None)
                     if sbx is not None:
-                        await asyncio.shield(
-                            asyncio.to_thread(self._terminate_sandbox, sbx)
-                        )
+                        def terminate() -> None:
+                            if self._terminate_sandbox(sbx) and not uncertain_publication:
+                                finish_writer()
+                            else:
+                                logger.warning("Remote writer erasure guard retained, job_id=%s", ctx.job_id)
+
+                        await drain_on_cancel(asyncio.to_thread(terminate))
+                    elif not spawn_attempted and not uncertain_publication:
+                        finish_writer()
+                    else:
+                        logger.warning("Writer erasure guard retained, job_id=%s", ctx.job_id)
                 finally:
                     self._active -= 1
 

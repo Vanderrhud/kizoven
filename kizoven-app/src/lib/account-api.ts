@@ -1,4 +1,5 @@
 import {
+  AuthApiError,
   requestAuthJson,
   type AuthRequestOptions,
   type AuthUser,
@@ -91,15 +92,45 @@ export function revokeAllAccountSessions(
   );
 }
 
-export function deactivateAccount(
+export interface AccountDeletionResult {
+  deleted: true;
+  cleanup_pending: boolean;
+}
+
+export class AccountHasActiveJobsError extends AuthApiError {
+  constructor() {
+    super(409, "account_has_active_jobs");
+    this.name = "AccountHasActiveJobsError";
+  }
+}
+
+export async function deleteAccount(
   confirmation: "DELETE",
   options?: AuthRequestOptions
-): Promise<{ deactivated: boolean }> {
-  return requestAccountJson(
-    "",
-    { method: "DELETE", body: JSON.stringify({ confirmation }) },
-    options
-  );
+): Promise<AccountDeletionResult> {
+  try {
+    const result = await requestAccountJson<AccountDeletionResult>(
+      "",
+      { method: "DELETE", body: JSON.stringify({ confirmation }) },
+      options
+    );
+    if (
+      result?.deleted === true &&
+      typeof result.cleanup_pending === "boolean"
+    ) {
+      return result;
+    }
+    throw new AuthApiError(502, "Could not confirm account deletion.");
+  } catch (error) {
+    if (
+      error instanceof AuthApiError &&
+      error.status === 409 &&
+      error.detail === "account_has_active_jobs"
+    ) {
+      throw new AccountHasActiveJobsError();
+    }
+    throw error;
+  }
 }
 
 const BROWSERS: ReadonlyArray<readonly [RegExp, string]> = [

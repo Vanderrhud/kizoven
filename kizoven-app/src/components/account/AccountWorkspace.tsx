@@ -29,7 +29,8 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
   changeAccountPassword,
-  deactivateAccount,
+  AccountHasActiveJobsError,
+  deleteAccount,
   describeSessionDevice,
   fetchAccountSessions,
   revokeAccountSession,
@@ -39,6 +40,7 @@ import {
   type AccountSessionItem,
 } from "@/lib/account-api";
 import { AuthApiError, type AuthUser } from "@/lib/auth-api";
+import { removeSavedUpscaledAssets } from "@/lib/upscaler-store";
 import { deriveUserInitials } from "@/lib/workspace-adapter";
 
 function PasswordField({
@@ -120,6 +122,7 @@ function AccountWorkspaceInner({ user }: { user: AuthUser }) {
   const [signOutDialogOpen, setSignOutDialogOpen] = React.useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = React.useState("");
+  const [deleteConflict, setDeleteConflict] = React.useState(false);
   const [endingSession, setEndingSession] = React.useState(false);
   const securityBusy =
     savingPassword || revokingSession !== null || endingSession || signingOut;
@@ -262,21 +265,35 @@ function AccountWorkspaceInner({ user }: { user: AuthUser }) {
       (action === "delete" && deleteConfirmText !== "DELETE")
     )
       return;
+    const userId = user.user_id;
     setEndingSession(true);
+    setDeleteConflict(false);
     try {
       if (action === "signOut") {
         await revokeAllAccountSessions();
         clearAuthenticatedSession(t("signOutAllToast"));
       } else {
-        await deactivateAccount("DELETE");
-        clearAuthenticatedSession(t("deleteToast"));
+        const result = await deleteAccount("DELETE");
+        const message = t(
+          result.cleanup_pending ? "deletePendingToast" : "deleteToast"
+        );
+        if (removeSavedUpscaledAssets(userId)) {
+          clearAuthenticatedSession(message);
+        } else {
+          clearAuthenticatedSession();
+          toast.warning(`${message} ${t("deleteBrowserCleanupError")}`);
+        }
       }
     } catch (error) {
       setEndingSession(false);
-      showRequestError(
-        error,
-        t(action === "signOut" ? "signOutAllError" : "deleteError")
-      );
+      if (error instanceof AccountHasActiveJobsError) {
+        setDeleteConflict(true);
+      } else {
+        showRequestError(
+          error,
+          t(action === "signOut" ? "signOutAllError" : "deleteError")
+        );
+      }
     }
   }
 
@@ -623,7 +640,10 @@ function AccountWorkspaceInner({ user }: { user: AuthUser }) {
             type="button"
             variant="destructive"
             disabled={securityBusy || savingProfile !== null}
-            onClick={() => setDeleteDialogOpen(true)}
+            onClick={() => {
+              setDeleteConflict(false);
+              setDeleteDialogOpen(true);
+            }}
             className="shrink-0 rounded-full"
           >
             {t("deleteAccountAction")}
@@ -699,6 +719,11 @@ function AccountWorkspaceInner({ user }: { user: AuthUser }) {
               placeholder={t("deleteInputPlaceholder")}
               className="h-10 rounded-xl font-mono"
             />
+            {deleteConflict && (
+              <p role="alert" className="text-sm text-destructive">
+                {t("deleteActiveJobs")}
+              </p>
+            )}
           </div>
 
           <DialogFooter className="gap-2">

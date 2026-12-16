@@ -3,6 +3,7 @@
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import TypeVar
@@ -81,6 +82,34 @@ def extract_upload_filename(source_uri: str, *, expected_job_id: str | None = No
             raise InvalidArtifactPathError("Invalid uploaded media source URI")
 
 
+def remove_workspace_path(path: Path) -> None:
+    """Remove one trusted workspace entry without following directory symlinks."""
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError("Workspace path still exists after cleanup")
+
+
+def cleanup_job_workspace(jobs_root: Path, job_id: str) -> None:
+    """Erase the exact local workspace and attributable legacy VPS scratch."""
+    validate_job_id(job_id)
+    remove_workspace_path(Path(jobs_root).resolve() / job_id)
+    # Older VPS fetches used tempfile's eight-character suffix in the host temp root.
+    scratch_name = re.compile(rf"autoclipper_fetch_{re.escape(job_id)}_[a-z0-9_]{{8}}")
+    for entry in Path(tempfile.gettempdir()).iterdir():
+        if scratch_name.fullmatch(entry.name):
+            remove_workspace_path(entry)
+
+
 class JobWorkspace:
     """Manages `jobs/<job_id>/` directories and strictly contained artifact I/O."""
 
@@ -89,7 +118,7 @@ class JobWorkspace:
         self.jobs_root = Path(jobs_root).resolve()
         self.job_id = job_id
         self.job_dir = (self.jobs_root / job_id).resolve()
-        if not self.job_dir.is_relative_to(self.jobs_root):
+        if self.job_dir != self.jobs_root / job_id:
             raise InvalidJobIdError(f"Job directory escapes jobs_root: {job_id}")
 
     @property
@@ -186,5 +215,4 @@ class JobWorkspace:
 
     def cleanup(self) -> None:
         """Remove the entire job workspace directory from disk."""
-        if self.job_dir.exists():
-            shutil.rmtree(self.job_dir)
+        cleanup_job_workspace(self.jobs_root, self.job_id)

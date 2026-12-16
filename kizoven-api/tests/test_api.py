@@ -4,6 +4,7 @@ import asyncio
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -307,6 +308,7 @@ def test_uploaded_media_api_confines_uploads(tmp_path: Path) -> None:
 
         job_dir = app.state.runner.jobs_dir / job_id
         root_meta = job_dir / "01_meta.json"
+        job_dir.mkdir()
         root_meta.write_bytes(b"original metadata")
         uploaded = client.put(
             f"{job_url}/upload-local", params={"filename": "01_meta.json"}, content=b"upload bytes"
@@ -1803,13 +1805,13 @@ def test_delete_commits_before_storage_and_racing_enqueue_returns_404(atomic_api
     app, runner, job_id = atomic_api_job
     passed_enqueue_precheck = threading.Event()
     allow_enqueue_lock = threading.Event()
-    enqueue_job = runner.repo.enqueue_job
+    register_activity = runner.job_activity
     delete_job_storage = runner.storage.delete_job_storage
 
     def pause_enqueue(*args, **kwargs):
         passed_enqueue_precheck.set()
         assert allow_enqueue_lock.wait(10)
-        return enqueue_job(*args, **kwargs)
+        return register_activity(*args, **kwargs)
 
     def check_delete_committed(deleted_id):
         assert deleted_id == job_id
@@ -1818,7 +1820,7 @@ def test_delete_commits_before_storage_and_racing_enqueue_returns_404(atomic_api
         assert runner.storage.exists(job_id, "01_meta.json")
         return delete_job_storage(deleted_id)
 
-    monkeypatch.setattr(runner.repo, "enqueue_job", pause_enqueue)
+    monkeypatch.setattr(runner, "job_activity", pause_enqueue)
     monkeypatch.setattr(runner.storage, "delete_job_storage", check_delete_committed)
     url = f"/api/jobs/{job_id}"
     cookies = app.state._test_auth_cookies
@@ -1934,7 +1936,7 @@ def test_patch_returns_404_if_job_deleted_after_loading_context(atomic_api_job, 
         f"/api/jobs/{job_id}/clips/{clip_id}", json={"framing_mode": "fit_blur"},
     )
     assert response.status_code == 404
-    assert ("no persisted clip record" if clip_id == "clip_01" else "Job not found") in response.json()["detail"]
+    assert "Job not found" in response.json()["detail"]
 
 
 def test_rerender_rolls_back_when_enqueue_fails(atomic_api_job, monkeypatch):
@@ -1960,13 +1962,13 @@ def test_rerender_rechecks_completed_status_after_locking_job(atomic_api_job, mo
     app, runner, job_id = atomic_api_job
     precheck_done = threading.Event()
     original = runner.repo.get_job_clip(job_id, "clip_01")
-    enqueue = runner.repo.enqueue_clip_rerender_atomic
+    lock_job = runner.repo.locked_job
 
-    def notify_before_lock(*args):
+    def notify_before_lock(*args, **kwargs):
         precheck_done.set()
-        return enqueue(*args)
+        return lock_job(*args, **kwargs)
 
-    monkeypatch.setattr(runner.repo, "enqueue_clip_rerender_atomic", notify_before_lock)
+    monkeypatch.setattr(runner.repo, "locked_job", notify_before_lock)
     with ThreadPoolExecutor(max_workers=1) as requests:
         with runner.repo._connect() as conn:
             conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (job_id,))
@@ -2273,6 +2275,8 @@ def test_queue_reservations_track_backlog_and_compute_entry(tmp_path, monkeypatc
     backlog = [{"job_id": jid, "queue_id": f"q_{jid}"} for jid in jobs]
     repo.claim_next_queue_item.side_effect = lambda: backlog.pop(0) if backlog else None
     repo.get_job.side_effect = jobs.get
+    repo.locked_job.side_effect = lambda jid, **_: nullcontext((Mock(), jobs[jid]))
+    repo.queue_claim_is_current.return_value = True
     compute = SimpleNamespace(backend_name="test", max_sandboxes=capacity, active_sandboxes=external)
     runner = JobRunner(repo, create_default_registry(), tmp_path, compute=compute)
     wake = Mock()
@@ -2297,6 +2301,7 @@ def test_queue_reservations_track_backlog_and_compute_entry(tmp_path, monkeypatc
         assert runner._reserved_slots == runner._pending_compute_slots == free
         assert runner.is_busy
         assert await runner.drain_queue_once() == 0
+        await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert compute.active_sandboxes == external + free
         assert runner._pending_compute_slots == 0
@@ -2351,6 +2356,8 @@ def test_queue_reservations_release_on_empty_claim_error_and_task_creation_error
 def test_queue_task_cancellation_releases_reserved_slot(tmp_path, monkeypatch, before_start):
     repo = Mock()
     repo.claim_next_queue_item.return_value = {"job_id": "job_cancel", "queue_id": "q_cancel"}
+    repo.locked_job.return_value = nullcontext((Mock(), {"job_id": "job_cancel"}))
+    repo.queue_claim_is_current.return_value = True
     runner = JobRunner(repo, create_default_registry(), tmp_path)
     monkeypatch.setattr(runner, "_broadcast", Mock())
 
@@ -2382,3 +2389,368 @@ def test_queue_task_cancellation_releases_reserved_slot(tmp_path, monkeypatch, b
             assert wake_states == [False]
 
     asyncio.run(run())
+
+
+def _delete_account(client):
+    return client.request("DELETE", "/api/account", json={"confirmation": "DELETE"})
+
+
+@pytest.mark.parametrize("create_wins", [False, True])
+def test_account_erase_serializes_with_job_creation(tmp_path, monkeypatch, create_wins):
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    peer, _ = app.state.auth_repo.create_session(user.user_id)
+    eraser = TestClient(app, cookies={"kizoven_session": peer})
+    entered, release = threading.Event(), threading.Event()
+
+    if create_wins:
+        real_create = runner.repo.create_job
+
+        def pause_create(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return real_create(*args, **kwargs)
+
+        monkeypatch.setattr(runner.repo, "create_job", pause_create)
+    else:
+        from app.auth.dependencies import get_current_session_context
+        from fastapi import Request
+
+        def pause_after_auth(request: Request):
+            context = get_current_session_context(request)
+            if request.url.path == "/api/jobs":
+                entered.set()
+                assert release.wait(5)
+            return context
+
+        app.dependency_overrides[get_current_session_context] = pause_after_auth
+
+    def submit_job():
+        return client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+
+    try:
+        with ThreadPoolExecutor() as pool:
+            creation = pool.submit(submit_job)
+            try:
+                assert entered.wait(5)
+                if create_wins:
+                    erase = pool.submit(_delete_account, eraser)
+                else:
+                    assert _delete_account(eraser).status_code == 200
+            finally:
+                release.set()
+            created = creation.result(5)
+            assert created.status_code == (201 if create_wins else 401), created.text
+            if create_wins:
+                assert erase.result(5).status_code == 200
+        assert runner.repo.list_jobs(user_id=user.user_id) == []
+        assert list(runner.jobs_dir.iterdir()) == []
+    finally:
+        runner.repo.close()
+
+
+def test_upload_body_finishing_after_erasure_cannot_recreate_workspace(tmp_path):
+    app = _make_app(tmp_path)
+    cookies, _user = _issue_auth_cookies(app)
+    runner = app.state.runner
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", cookies=cookies,
+        ) as client:
+            created = await client.post("/api/jobs", json={
+                "source_type": "uploaded_media", "source_uri": "input.mp4",
+            })
+            job_id = created.json()["job_id"]
+            receiving, release = asyncio.Event(), asyncio.Event()
+
+            async def body():
+                receiving.set()
+                yield b"first"
+                await release.wait()
+                yield b"last"
+
+            upload = asyncio.create_task(client.put(f"/api/jobs/{job_id}/upload-local", content=body()))
+            await asyncio.wait_for(receiving.wait(), 5)
+            try:
+                deleted = await client.request("DELETE", "/api/account", json={"confirmation": "DELETE"})
+                assert deleted.status_code == 200
+            finally:
+                release.set()
+            assert (await asyncio.wait_for(upload, 5)).status_code == 404
+            assert runner.repo.get_job(job_id) is None
+            assert not (runner.jobs_dir / job_id).exists()
+
+    try:
+        asyncio.run(run())
+    finally:
+        runner.repo.close()
+
+
+def test_admitted_local_upload_blocks_account_erase_until_write_finishes(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    peer, _ = app.state.auth_repo.create_session(user.user_id)
+    eraser = TestClient(app, cookies={"kizoven_session": peer})
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+    target = runner.jobs_dir / job_id / "uploads" / "input.mp4"
+    entered, release = threading.Event(), threading.Event()
+    write_bytes = Path.write_bytes
+
+    def pause_write(path, content):
+        if path == target:
+            entered.set()
+            assert release.wait(5)
+        return write_bytes(path, content)
+
+    monkeypatch.setattr(Path, "write_bytes", pause_write)
+    try:
+        with ThreadPoolExecutor() as pool:
+            upload = pool.submit(client.put, f"/api/jobs/{job_id}/upload-local", content=b"upload")
+            try:
+                assert entered.wait(5)
+                conflict = _delete_account(eraser)
+                assert conflict.status_code == 409
+                assert conflict.json() == {"detail": "account_has_active_jobs"}
+            finally:
+                release.set()
+            assert upload.result(5).status_code == 200
+        assert target.read_bytes() == b"upload"
+        assert _delete_account(eraser).status_code == 200
+        assert not target.exists()
+    finally:
+        runner.repo.close()
+
+
+@pytest.mark.parametrize("action", ["grant", "enqueue", "run"])
+def test_stale_admission_cannot_do_work_after_erase(tmp_path, monkeypatch, action):
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    peer, _ = app.state.auth_repo.create_session(user.user_id)
+    eraser = TestClient(app, cookies={"kizoven_session": peer})
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+    entered, release = threading.Event(), threading.Event()
+    original_lock = runner.repo.locked_job
+    fake_s3 = FakeS3Client()
+    runner.storage = R2StorageAdapter(
+        account_id="test", access_key_id="", secret_access_key="", bucket_name="test",
+        s3_client=fake_s3, jobs_dir=runner.jobs_dir,
+    )
+    signer = Mock(wraps=fake_s3.generate_presigned_url)
+    monkeypatch.setattr(fake_s3, "generate_presigned_url", signer)
+
+    @contextmanager
+    def delayed_lock(jid, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        with original_lock(jid, **kwargs) as locked:
+            yield locked
+
+    monkeypatch.setattr(runner.repo, "locked_job", delayed_lock)
+    path = {"grant": "upload-url", "enqueue": "enqueue", "run": "run/ingestor"}[action]
+    try:
+        with ThreadPoolExecutor() as pool:
+            stale = pool.submit(client.post, f"/api/jobs/{job_id}/{path}", json={})
+            try:
+                assert entered.wait(5)
+                assert _delete_account(eraser).status_code == 200
+            finally:
+                release.set()
+            assert stale.result(5).status_code == 404
+        signer.assert_not_called()
+        assert not fake_s3.objects
+        assert runner.repo.get_job(job_id) is None
+        assert not _job_queue_rows(runner.repo, job_id)
+        with runner.repo._connect() as conn:
+            assert not conn.execute("SELECT 1 FROM credit_ledger WHERE job_id = %s", (job_id,)).fetchone()
+    finally:
+        runner.repo.close()
+
+
+def test_cancelled_claim_cannot_start_after_erase(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    client, _user = _make_authed_client(app)
+    runner = app.state.runner
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+    worker = AsyncMock()
+    monkeypatch.setattr(runner, "_run_pipeline_internal", worker)
+    try:
+        runner.repo.enqueue_job(job_id)
+        claim = runner.repo.claim_next_queue_item()
+        assert not runner.is_job_live(job_id)
+        assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+        asyncio.run(runner._process_queue_item(claim))
+        assert _delete_account(client).status_code == 200
+        asyncio.run(runner._process_queue_item(claim))
+        worker.assert_not_called()
+        assert not runner.is_job_live(job_id)
+        assert not (runner.jobs_dir / job_id).exists()
+    finally:
+        runner.repo.close()
+
+
+def test_completed_rerender_remains_live_during_final_billing_settlement(atomic_api_job, monkeypatch):
+    app, runner, job_id = atomic_api_job
+    cookies = app.state._test_auth_cookies
+    client = TestClient(app, cookies=cookies)
+    entered, release = threading.Event(), threading.Event()
+    original = runner.repo.settle_billing
+
+    def settle_barrier(jid, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(jid, *args, **kwargs)
+
+    async def compute(*_args, **_kwargs):
+        runner.storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+
+    monkeypatch.setattr(runner.compute, "execute_media_batch", compute)
+    monkeypatch.setattr(runner.repo, "settle_billing", settle_barrier)
+    runner.request_clip_rerender(job_id, "clip_01", lambda _job, clip: (clip["overrides"], "renderer"))
+    claim = runner.repo.claim_next_queue_item()
+    with ThreadPoolExecutor() as pool:
+        work = pool.submit(lambda: asyncio.run(runner._process_queue_item(claim)))
+        try:
+            assert entered.wait(5)
+            assert runner.repo.get_job(job_id)["status"] == "completed"
+            # Make every persisted status terminal while the worker is still settling its charge.
+            runner.repo.complete_queue_item(claim["queue_id"])
+            response = _delete_account(client)
+            assert response.status_code == 409
+            assert response.json() == {"detail": "account_has_active_jobs"}
+        finally:
+            release.set()
+        work.result(5)
+    assert _delete_account(client).status_code == 200
+
+
+def test_single_job_handoff_survives_overlapping_account_erasure(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.main import _sweep_media_cleanup
+
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    peer, _ = app.state.auth_repo.create_session(user.user_id)
+    eraser = TestClient(app, cookies={"kizoven_session": peer})
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+    runner.storage.write_json(job_id, "output/result.json", {"clip": "ready"})
+    charge_key = runner.repo.charge_analysis(job_id, 2)
+    assert charge_key is not None
+    entered, release = threading.Event(), threading.Event()
+
+    def fail_cleanup(jid):
+        entered.set()
+        assert release.wait(5)
+        raise OSError("injected storage outage")
+
+    try:
+        with ThreadPoolExecutor() as pool:
+            with monkeypatch.context() as faults:
+                faults.setattr(runner.storage, "delete_job_storage", fail_cleanup)
+                deletion = pool.submit(client.delete, f"/api/jobs/{job_id}")
+                try:
+                    assert entered.wait(5)
+                    assert runner.repo.get_job(job_id) is None
+                    assert runner.repo.media_cleanup_pending([job_id])
+                    entries, _ = app.state.billing.list_ledger(user.user_id, limit=10)
+                    assert [(entry["entry_type"], entry["amount"]) for entry in entries if entry["job_id"] == job_id] == [
+                        ("refund", 2), ("charge", -2)
+                    ]
+                    assert _delete_account(eraser).status_code == 200
+                finally:
+                    release.set()
+                assert deletion.result(5).json() == {"deleted": True, "job_id": job_id}
+        assert runner.repo.media_cleanup_pending([job_id])
+        assert runner.storage.exists(job_id, "output/result.json")
+        retry_clock = lambda: datetime.now(timezone.utc) + timedelta(minutes=10)
+        assert not _sweep_media_cleanup(
+            runner.repo, runner.storage, runner.jobs_dir, job_ids=[job_id], clock=retry_clock
+        )
+        assert not runner.storage.exists(job_id, "output/result.json")
+    finally:
+        runner.repo.close()
+
+
+def test_open_sse_discards_buffered_events_after_erasure(tmp_path):
+    from starlette.requests import Request
+
+    from app.api.routes import job_events
+
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+    token = client.cookies["kizoven_session"]
+
+    async def run():
+        async def receive():
+            await asyncio.Event().wait()
+
+        request = Request({
+            "type": "http", "method": "GET", "app": app,
+            "headers": [(b"cookie", f"kizoven_session={token}".encode())],
+        }, receive)
+        response = await job_events(job_id, request, once=False, current_user=user)
+        iterator = response.body_iterator
+        assert "event: job_update" in await anext(iterator)
+        runner._broadcast(job_id)
+        assert await asyncio.to_thread(lambda: _delete_account(client).status_code) == 200
+        with pytest.raises(StopAsyncIteration):
+            await anext(iterator)
+        assert job_id not in runner._subscribers
+
+    try:
+        asyncio.run(run())
+    finally:
+        runner.repo.close()
+
+
+def test_synchronous_run_blocks_erasure_through_cancelled_worker_exit(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    client, user = _make_authed_client(app)
+    runner = app.state.runner
+    peer, _ = app.state.auth_repo.create_session(user.user_id)
+    eraser = TestClient(app, cookies={"kizoven_session": peer})
+    created = client.post("/api/jobs", json={"source_type": "uploaded_media", "source_uri": "input.mp4"})
+    job_id = created.json()["job_id"]
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def compute(block, ctx, _registry, storage, *, on_block_start, on_block_complete):
+            # Exercise admission before any block status can protect the job.
+            started.set()
+            await release.wait()
+            storage.write_json(ctx.job_id, "late.json", {"finished": True})
+            on_block_complete(block)
+
+        monkeypatch.setattr(runner.compute, "execute_block", compute)
+        task = asyncio.create_task(runner.run_block(job_id, "ingestor", user_id=user.user_id))
+        await asyncio.wait_for(started.wait(), 5)
+        try:
+            assert runner.repo.get_job(job_id)["status"] == "created"
+            assert (await asyncio.to_thread(_delete_account, eraser)).status_code == 409
+            cancelled = await asyncio.to_thread(client.post, f"/api/jobs/{job_id}/cancel")
+            assert cancelled.json()["status"] == "cancelled"
+            assert (await asyncio.to_thread(_delete_account, eraser)).status_code == 409
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 5)
+        assert runner.storage.exists(job_id, "late.json")
+        assert (await asyncio.to_thread(_delete_account, eraser)).status_code == 200
+        assert not runner.storage.exists(job_id, "late.json")
+
+    try:
+        asyncio.run(run())
+    finally:
+        runner.repo.close()

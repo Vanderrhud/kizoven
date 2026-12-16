@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, StrictBool, StringConstraints
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
 
-from app.auth.dependencies import get_current_session_context
+from app.auth.dependencies import SessionContext, get_erasure_session_context
 from app.auth.passwords import hash_password, validate_password, verify_password
 from app.auth.routes import _clear_auth_cookies, _get_auth_repo, _get_settings
 from app.auth.store import (
@@ -17,12 +18,9 @@ from app.auth.store import (
     UserInactiveError,
 )
 
+from app.storage.db import JobActiveError
+
 router = APIRouter(prefix="/api/account", tags=["account"])
-
-SessionContext = Annotated[
-    tuple[dict[str, Any], AuthenticatedUser], Depends(get_current_session_context)
-]
-
 
 class ProfileUpdate(BaseModel):
     name: Annotated[
@@ -37,7 +35,9 @@ class PasswordChange(BaseModel):
     new_password: str
 
 
-class AccountDeactivation(BaseModel):
+class AccountDeletion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     confirmation: Literal["DELETE"]
 
 
@@ -51,12 +51,14 @@ def get_account(context: SessionContext) -> dict[str, Any]:
 def update_profile(
     payload: ProfileUpdate, request: Request, context: SessionContext
 ) -> dict[str, Any]:
-    _, user = context
+    session, user = context
     changes = payload.model_dump(exclude_none=True)
     if not changes:
         raise HTTPException(status_code=400, detail="Provide at least one profile field to update.")
     try:
-        updated_user = _get_auth_repo(request).update_user_profile(user.user_id, **changes)
+        updated_user = _get_auth_repo(request).update_user_profile(
+            user.user_id, session_id=session["session_id"], **changes
+        )
     except UserInactiveError as exc:
         raise HTTPException(status_code=401, detail="Authentication required.") from exc
     return updated_user.to_public_dict()
@@ -103,7 +105,13 @@ def revoke_session(
     session_id: str, request: Request, response: Response, context: SessionContext
 ) -> dict[str, Any]:
     session, user = context
-    if not _get_auth_repo(request).revoke_session_by_id(user.user_id, session_id):
+    try:
+        revoked = _get_auth_repo(request).revoke_session_by_id(
+            user.user_id, session_id, current_session_id=session["session_id"]
+        )
+    except UserInactiveError as exc:
+        raise HTTPException(status_code=401, detail="Authentication required.") from exc
+    if not revoked:
         raise HTTPException(status_code=404, detail="Active session not found.")
     is_current = session_id == session["session_id"]
     if is_current:
@@ -115,17 +123,42 @@ def revoke_session(
 def revoke_all_sessions(
     request: Request, response: Response, context: SessionContext
 ) -> dict[str, Any]:
-    _, user = context
-    revoked_count = _get_auth_repo(request).revoke_all_sessions(user.user_id)
+    session, user = context
+    try:
+        revoked_count = _get_auth_repo(request).revoke_all_sessions(
+            user.user_id, current_session_id=session["session_id"]
+        )
+    except UserInactiveError as exc:
+        raise HTTPException(status_code=401, detail="Authentication required.") from exc
     _clear_auth_cookies(response, _get_settings(request))
     return {"revoked_count": revoked_count, "logged_out": True}
 
 
 @router.delete("")
-def deactivate_account(
-    payload: AccountDeactivation, request: Request, response: Response, context: SessionContext
+async def delete_account(
+    payload: AccountDeletion,
+    request: Request,
+    response: Response,
+    context: Annotated[
+        tuple[dict[str, Any], AuthenticatedUser], Depends(get_erasure_session_context)
+    ],
 ) -> dict[str, bool]:
-    _, user = context
-    _get_auth_repo(request).deactivate_account(user.user_id)
+    session, user = context
+    runner = request.app.state.runner
+    try:
+        job_ids = await run_in_threadpool(
+            _get_auth_repo(request).erase_account,
+            runner.repo, user.user_id, session["session_id"],
+            is_live=runner.is_job_live,
+            cleanup_location=runner.storage.cleanup_location(runner.jobs_dir),
+            r2=runner.storage.backend_name == "r2",
+        )
+    except UserInactiveError as exc:
+        raise HTTPException(status_code=401, detail="Authentication required.") from exc
+    except JobActiveError as exc:
+        raise HTTPException(status_code=409, detail="account_has_active_jobs") from exc
+
     _clear_auth_cookies(response, _get_settings(request))
-    return {"deactivated": True}
+    pending = await request.app.state.attempt_media_cleanup(job_ids)
+    response.status_code = 202 if pending else 200
+    return {"deleted": True, "cleanup_pending": pending}

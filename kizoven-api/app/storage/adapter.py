@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import shutil
 import socket
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -21,6 +23,7 @@ from pydantic import BaseModel
 from app.config import Settings, get_settings
 from app.contracts.workspace import (
     JobWorkspace,
+    cleanup_job_workspace,
     validate_artifact_rel_path,
     validate_job_id,
     validate_upload_filename,
@@ -86,10 +89,19 @@ def _serialize_json_payload(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
+class StorageCleanupError(RuntimeError):
+    """Storage could not prove a job namespace is empty."""
+
+
 class StorageAdapter(ABC):
     """Abstract storage interface for per-job artifacts and rendered outputs."""
 
     backend_name: str
+
+    def cleanup_location(self, jobs_dir: Path) -> str:
+        """Identify the configured location without storing configuration in the queue."""
+        identity = (self.backend_name, str(jobs_dir.resolve()))
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     @abstractmethod
     def save_file(self, job_id: str, rel_path: str, local_path: Path) -> str:
@@ -253,7 +265,7 @@ class LocalStorageAdapter(StorageAdapter):
         return removed_jobs
 
     def delete_job_storage(self, job_id: str) -> None:
-        self._ws(job_id).cleanup()
+        cleanup_job_workspace(self.jobs_dir, job_id)
 
 
 class R2StorageAdapter(StorageAdapter):
@@ -270,12 +282,12 @@ class R2StorageAdapter(StorageAdapter):
         bucket_name: str,
         endpoint_url: str = "",
         s3_client: Any | None = None,
-        jobs_dir: Path | None = None,  # Deprecated unused arg kept for call-site compatibility
+        jobs_dir: Path | None = None,
         force_ipv4: bool = True,
         connect_timeout_sec: int = 5,
         read_timeout_sec: int = 60,
     ) -> None:
-        del jobs_dir
+        self.jobs_dir = jobs_dir
         missing = [
             name
             for name, val in (
@@ -296,6 +308,7 @@ class R2StorageAdapter(StorageAdapter):
             endpoint_url.strip()
             or f"https://{account_id.strip()}.r2.cloudflarestorage.com"
         )
+        self.endpoint = resolved_endpoint.rstrip("/")
         if s3_client is None and force_ipv4:
             prefer_ipv4_for_urllib3()
         self.s3 = s3_client or boto3.client(
@@ -313,6 +326,12 @@ class R2StorageAdapter(StorageAdapter):
         )
         self._artifact_cache: dict[str, set[str]] = {}
         self._uploaded_signatures: dict[tuple[str, str], tuple[int, int]] = {}
+        self._cache_lock = threading.Lock()
+        self._listing_tokens: dict[str, object] = {}
+
+    def cleanup_location(self, jobs_dir: Path) -> str:
+        identity = (super().cleanup_location(jobs_dir), self.endpoint, self.bucket_name)
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def update_artifact_cache(
         self, job_id: str, artifacts: Iterable[str], *, replace: bool = False
@@ -329,13 +348,17 @@ class R2StorageAdapter(StorageAdapter):
     def _list_s3_prefix(self, prefix: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         kwargs: dict[str, Any] = {"Bucket": self.bucket_name, "Prefix": prefix}
+        seen_tokens: set[str] = set()
         while True:
             resp = self.s3.list_objects_v2(**kwargs)
             items.extend(resp.get("Contents") or [])
-            if resp.get("IsTruncated") and resp.get("NextContinuationToken"):
-                kwargs["ContinuationToken"] = resp["NextContinuationToken"]
-            else:
+            if not resp.get("IsTruncated"):
                 break
+            token = resp.get("NextContinuationToken")
+            if not token or token in seen_tokens:
+                raise StorageCleanupError("Incomplete object listing")
+            seen_tokens.add(token)
+            kwargs["ContinuationToken"] = token
         return items
 
     def save_file(self, job_id: str, rel_path: str, local_path: Path) -> str:
@@ -409,25 +432,35 @@ class R2StorageAdapter(StorageAdapter):
         key = build_object_key(job_id, clean_rel)
         try:
             self.s3.head_object(Bucket=self.bucket_name, Key=key)
-            self._artifact_cache.setdefault(job_id, set()).add(clean_rel)
             return True
         except ClientError:
             return False
 
     def list_files(self, job_id: str) -> list[str]:
         validate_job_id(job_id)
-        if job_id in self._artifact_cache:
-            return sorted(self._artifact_cache[job_id])
+        token = object()
+        with self._cache_lock:
+            cached = self._artifact_cache.get(job_id)
+            if cached is not None:
+                return sorted(cached)
+            self._listing_tokens[job_id] = token
+
         files: set[str] = set()
-        for prefix_root in (f"temp/jobs/{job_id}/", f"outputs/jobs/{job_id}/"):
-            for obj in self._list_s3_prefix(prefix_root):
-                key = str(obj.get("Key") or "")
-                if key.startswith(prefix_root):
-                    rel = key[len(prefix_root) :]
-                    if rel:
-                        files.add(rel)
-        self._artifact_cache[job_id] = files
-        return sorted(files)
+        try:
+            for prefix in (f"temp/jobs/{job_id}/", f"outputs/jobs/{job_id}/"):
+                for obj in self._list_s3_prefix(prefix):
+                    key = str(obj.get("Key") or "")
+                    if key.startswith(prefix) and key != prefix:
+                        files.add(key[len(prefix):])
+            with self._cache_lock:
+                # A listing started before erasure cannot repopulate an invalidated cache.
+                if files and self._listing_tokens.get(job_id) is token:
+                    self._artifact_cache.setdefault(job_id, set()).update(files)
+            return sorted(files)
+        finally:
+            with self._cache_lock:
+                if self._listing_tokens.get(job_id) is token:
+                    del self._listing_tokens[job_id]
 
     def get_presigned_upload_url(
         self, job_id: str, filename: str = "input.mp4", expires_sec: int = 3600
@@ -502,14 +535,26 @@ class R2StorageAdapter(StorageAdapter):
 
     def delete_job_storage(self, job_id: str) -> None:
         validate_job_id(job_id)
-        for prefix in (f"temp/jobs/{job_id}/", f"outputs/jobs/{job_id}/"):
+        with self._cache_lock:
+            self._listing_tokens.pop(job_id, None)
+            self._artifact_cache.pop(job_id, None)
+            for key in tuple(self._uploaded_signatures):
+                if key[0] == job_id:
+                    self._uploaded_signatures.pop(key, None)
+
+        if self.jobs_dir is not None:
+            cleanup_job_workspace(self.jobs_dir, job_id)
+        prefixes = (f"temp/jobs/{job_id}/", f"outputs/jobs/{job_id}/")
+        for prefix in prefixes:
             for obj in self._list_s3_prefix(prefix):
                 key = obj.get("Key")
-                if key:
-                    self.s3.delete_object(Bucket=self.bucket_name, Key=key)
-        self._artifact_cache.pop(job_id, None)
-        for k in [k for k in self._uploaded_signatures if k[0] == job_id]:
-            self._uploaded_signatures.pop(k, None)
+                if not isinstance(key, str) or not key.startswith(prefix):
+                    raise StorageCleanupError("Object listing escaped the job namespace")
+                response = self.s3.delete_object(Bucket=self.bucket_name, Key=key)
+                if response and response.get("Errors"):
+                    raise StorageCleanupError("Object deletion failed")
+        if any(self._list_s3_prefix(prefix) for prefix in prefixes):
+            raise StorageCleanupError("Objects still exist after cleanup")
 
 
 def create_storage_adapter(settings: Settings | None = None) -> StorageAdapter:
@@ -522,6 +567,7 @@ def create_storage_adapter(settings: Settings | None = None) -> StorageAdapter:
             secret_access_key=cfg.r2_secret_access_key,
             bucket_name=cfg.r2_bucket_name,
             endpoint_url=cfg.r2_endpoint_url,
+            jobs_dir=cfg.jobs_dir,
             force_ipv4=cfg.r2_force_ipv4,
             connect_timeout_sec=cfg.r2_connect_timeout_sec,
             read_timeout_sec=cfg.r2_read_timeout_sec,

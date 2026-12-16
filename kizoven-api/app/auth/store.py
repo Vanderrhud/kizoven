@@ -15,7 +15,7 @@ import psycopg
 
 from app.auth.passwords import normalize_email
 from app.config import DEFAULT_POSTGRES_URL
-from app.storage.db import _PostgresConnectionPool
+from app.storage.db import JobRepository, _PostgresConnectionPool
 
 
 class EmailAlreadyExistsError(RuntimeError):
@@ -320,12 +320,14 @@ class AuthRepository:
         self,
         user_id: str,
         *,
+        session_id: str | None = None,
         name: str | None = None,
         notify_job_finished: bool | None = None,
         notify_product_updates: bool | None = None,
     ) -> AuthenticatedUser:
         """Update the supplied profile fields for an active user."""
         with self._connect() as conn:
+            self._lock_active_user(conn, user_id, session_id)
             row = conn.execute(
                 """
                 UPDATE users
@@ -344,14 +346,26 @@ class AuthRepository:
 
     @staticmethod
     def _lock_active_user(
-        conn: psycopg.Connection[dict[str, Any]], user_id: str
+        conn: psycopg.Connection[dict[str, Any]], user_id: str, session_id: str | None = None
     ) -> None:
+        # Job billing may take an FK key-share lock while it holds the parent job.
         row = conn.execute(
-            "SELECT user_id FROM users WHERE user_id = %s AND is_active FOR UPDATE",
+            "SELECT user_id FROM users WHERE user_id = %s AND is_active FOR NO KEY UPDATE",
             (user_id,),
         ).fetchone()
         if row is None:
             raise UserInactiveError("An active user account is required.")
+
+        if session_id is not None and conn.execute(
+            """
+            SELECT 1 FROM auth_sessions
+            WHERE session_id = %s AND user_id = %s
+              AND revoked_at IS NULL AND expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            (session_id, user_id),
+        ).fetchone() is None:
+            raise UserInactiveError("An active session is required.")
 
     def change_email_password(
         self,
@@ -364,7 +378,7 @@ class AuthRepository:
     ) -> int:
         """Verify and rotate an email password, revoking the user's other sessions."""
         with self._connect() as conn:
-            self._lock_active_user(conn, user_id)
+            self._lock_active_user(conn, user_id, current_session_id)
             identity = conn.execute(
                 """
                 SELECT identity_id, password_hash
@@ -373,15 +387,24 @@ class AuthRepository:
                 """,
                 (user_id,),
             ).fetchone()
-            if identity is None or not identity["password_hash"]:
-                raise EmailPasswordUnavailableError("This account signs in via Google OAuth.")
-            if not verify_password_fn(current_password, identity["password_hash"]):
+        if identity is None or not identity["password_hash"]:
+            raise EmailPasswordUnavailableError("This account signs in via Google OAuth.")
+        if not verify_password_fn(current_password, identity["password_hash"]):
+            raise IncorrectCurrentPasswordError("Current password is incorrect.")
+        replacement_hash = new_password_hash_fn()
+
+        with self._connect() as conn:
+            self._lock_active_user(conn, user_id, current_session_id)
+            changed = conn.execute(
+                """
+                UPDATE auth_identities SET password_hash = %s
+                WHERE identity_id = %s AND password_hash = %s
+                """,
+                (replacement_hash, identity["identity_id"], identity["password_hash"]),
+            )
+            if not changed.rowcount:
                 raise IncorrectCurrentPasswordError("Current password is incorrect.")
 
-            conn.execute(
-                "UPDATE auth_identities SET password_hash = %s WHERE identity_id = %s",
-                (new_password_hash_fn(), identity["identity_id"]),
-            )
             conn.execute("UPDATE users SET updated_at = NOW() WHERE user_id = %s", (user_id,))
             return self._revoke_active_sessions(conn, user_id, except_session_id=current_session_id)
 
@@ -412,8 +435,7 @@ class AuthRepository:
                 (clean_sub,),
             ).fetchone()
             if existing_identity is not None:
-                if not bool(existing_identity["is_active"]):
-                    raise UserInactiveError("User account is disabled.")
+                self._lock_active_user(conn, existing_identity["user_id"])
                 if clean_avatar and not existing_identity.get("avatar_url"):
                     existing_identity = conn.execute(
                         """
@@ -430,9 +452,8 @@ class AuthRepository:
                 (clean_email,),
             ).fetchone()
             if existing_user is not None:
-                if not bool(existing_user["is_active"]):
-                    raise UserInactiveError("User account is disabled.")
                 uid = str(existing_user["user_id"])
+                self._lock_active_user(conn, uid)
                 conn.execute(
                     """
                     INSERT INTO auth_identities (
@@ -480,6 +501,7 @@ class AuthRepository:
         user_id: str,
         *,
         ttl_days: int = 14,
+        expected_password_hash: str | None = None,
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
@@ -493,6 +515,14 @@ class AuthRepository:
         ip_address = sanitize_session_metadata(ip_address, 64)
         with self._connect() as conn:
             self._lock_active_user(conn, user_id)
+            if expected_password_hash is not None and conn.execute(
+                """
+                SELECT 1 FROM auth_identities
+                WHERE user_id = %s AND provider = 'email' AND password_hash = %s
+                """,
+                (user_id, expected_password_hash),
+            ).fetchone() is None:
+                raise UserInactiveError("Email credentials have changed.")
             row = conn.execute(
                 """
                 INSERT INTO auth_sessions (
@@ -583,9 +613,12 @@ class AuthRepository:
                 (current_session_id, user_id),
             ).fetchall()
 
-    def revoke_session_by_id(self, user_id: str, session_id: str) -> bool:
+    def revoke_session_by_id(
+        self, user_id: str, session_id: str, *, current_session_id: str | None = None
+    ) -> bool:
         """Revoke an active session owned by the user."""
         with self._connect() as conn:
+            self._lock_active_user(conn, user_id, current_session_id)
             cur = conn.execute(
                 """
                 UPDATE auth_sessions SET revoked_at = NOW()
@@ -613,22 +646,24 @@ class AuthRepository:
         )
         return cur.rowcount
 
-    def revoke_all_sessions(self, user_id: str) -> int:
+    def revoke_all_sessions(self, user_id: str, *, current_session_id: str | None = None) -> int:
         """Revoke the user's active sessions in a single transaction."""
         with self._connect() as conn:
+            self._lock_active_user(conn, user_id, current_session_id)
             return self._revoke_active_sessions(conn, user_id)
 
-    def deactivate_account(self, user_id: str) -> int:
-        """Disable the account and revoke its active sessions atomically."""
+    def erase_account(
+        self, jobs: JobRepository, user_id: str, session_id: str, *,
+        is_live: Callable[[str], bool], cleanup_location: str, r2: bool,
+    ) -> list[str]:
+        """Erase the account and commit its job media inventory in one transaction."""
         with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE users SET is_active = FALSE, deactivated_at = NOW(), updated_at = NOW()
-                WHERE user_id = %s AND is_active
-                """,
-                (user_id,),
+            self._lock_active_user(conn, user_id, session_id)
+            job_ids = jobs.erase_owned_jobs(
+                conn, user_id, is_live=is_live, cleanup_location=cleanup_location, r2=r2
             )
-            return self._revoke_active_sessions(conn, user_id)
+            conn.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
+            return job_ids
 
     def revoke_session_by_token(self, raw_token: str) -> bool:
         """Revoke an active session matching `raw_token`."""

@@ -117,3 +117,17 @@ export function removeUpscaledAsset(
   }
   return next;
 }
+
+export function removeSavedUpscaledAssets(userId: string): boolean {
+  if (!userId || typeof window === "undefined") return false;
+  const key = `${STORAGE_KEY_PREFIX}${userId}`;
+  try {
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    cachedSnapshots.delete(key);
+    window.dispatchEvent(new Event(UPSCALER_STORE_EVENT));
+  }
+}

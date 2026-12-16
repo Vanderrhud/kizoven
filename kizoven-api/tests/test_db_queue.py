@@ -3,10 +3,13 @@
 import threading
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 from uuid import uuid4
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from app.blocks.stubs import create_default_registry
 from app.contracts.schemas import JobConfig
@@ -687,3 +690,125 @@ def test_recovery_of_completed_job_with_interrupted_clip_work(atomic_job, startu
     assert recover() == (1 if startup else [job_id])
     assert _queue_items(repo, job_id)[0]["status"] == "failed"
     assert repo.get_job(job_id)["status"] == "completed"
+
+def test_media_schema_upgrade_is_idempotent_on_isolated_schema():
+    schema = f"erasure_{uuid4().hex}"
+    with psycopg.connect(TEST_POSTGRES_URL, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            repo = JobRepository(database_url=f"{TEST_POSTGRES_URL}?options=-csearch_path%3D{schema}")
+            try:
+                repo.create_job(
+                    job_id="legacy_upload", source_type="uploaded_media", source_uri="uploads/legacy.mp4",
+                    title=None, block_defaults=[], user_id="legacy_owner",
+                )
+                repo.create_job(
+                    job_id="unowned", source_type="youtube_url", source_uri="https://example.com/video",
+                    title=None, block_defaults=[],
+                )
+                with repo._connect() as conn:
+                    conn.execute("DROP TABLE job_media_cleanup, job_erasure_guards, media_cleanup_rollout")
+                    conn.execute("ALTER TABLE jobs DROP COLUMN r2_put_expires_at")
+                repo.init_db()
+                with repo._connect() as conn:
+                    rollout = conn.execute("SELECT started_at FROM media_cleanup_rollout").fetchone()
+                repo.init_db()
+                with repo._connect() as conn:
+                    assert conn.execute("SELECT started_at FROM media_cleanup_rollout").fetchone() == rollout
+                assert repo.delete_job_if_inactive(
+                    "legacy_upload", user_id="legacy_owner", cleanup_location="r2-location", r2=True
+                )
+                claim = repo.claim_media_cleanup()
+                assert claim.job_id == "legacy_upload"
+                assert claim.put_expires_at == rollout["started_at"] + timedelta(hours=24)
+                assert repo.get_job("unowned")["user_id"] is None
+            finally:
+                repo.close()
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_cleanup_claims_recover_after_restart_and_fence_stale_completion():
+    repo = JobRepository(database_url=TEST_POSTGRES_URL)
+    repo.clear_all()
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    try:
+        repo.create_job(
+            job_id="cleanup_claim", source_type="uploaded_media", source_uri="uploads/source.mp4",
+            title=None, block_defaults=[],
+        )
+        with repo.locked_job("cleanup_claim") as (conn, _):
+            repo.record_put_grant(conn, "cleanup_claim", 86400)
+            repo.record_put_grant(conn, "cleanup_claim", 60)
+        assert repo.delete_job_if_inactive("cleanup_claim", cleanup_location="test-r2", r2=True)
+        first = repo.claim_media_cleanup(now=now)
+        assert first.attempts == 1
+        assert first.put_expires_at > now + timedelta(hours=23)
+        assert repo.claim_media_cleanup(now=now + timedelta(seconds=119)) is None
+    finally:
+        repo.close()
+
+    restarted = JobRepository(database_url=TEST_POSTGRES_URL)
+    try:
+        second = restarted.claim_media_cleanup(now=now + timedelta(minutes=3))
+        assert second.job_id == first.job_id and second.token != first.token
+        assert second.attempts == 2
+        restarted.finish_media_cleanup(first)
+        assert restarted.media_cleanup_pending([first.job_id])
+        retry_time = now + timedelta(minutes=5)
+        restarted.finish_media_cleanup(second, retry_at=retry_time, error_category="media_sweep_failed")
+        assert restarted.claim_media_cleanup(now=retry_time - timedelta(seconds=1)) is None
+        retry = restarted.claim_media_cleanup(now=retry_time)
+        assert retry.attempts == 3
+        restarted.finish_media_cleanup(retry)
+        assert not restarted.media_cleanup_pending([first.job_id])
+    finally:
+        restarted.close()
+
+
+def test_guard_survives_restart_and_status_recovery_until_writer_confirmation():
+    repo = JobRepository(database_url=TEST_POSTGRES_URL)
+    repo.clear_all()
+    try:
+        repo.create_job(
+            job_id="detached_job", source_type="uploaded_media", source_uri="uploads/source.mp4",
+            title=None, block_defaults=[],
+        )
+        repo.set_erasure_guard("detached_job", "writer", "e2b", lifetime_sec=60)
+        repo.update_job_status("detached_job", "running")
+    finally:
+        repo.close()
+
+    restarted = JobRepository(database_url=TEST_POSTGRES_URL)
+    try:
+        restarted.recover_orphaned_jobs("restart")
+        assert restarted.get_job("detached_job")["status"] == "failed"
+        with pytest.raises(JobActiveError):
+            restarted.delete_job_if_inactive("detached_job")
+        restarted.clear_erasure_guard("detached_job", "writer")
+        assert restarted.delete_job_if_inactive("detached_job")
+    finally:
+        restarted.close()
+
+
+def test_provider_deadline_releases_only_quiescent_erasure_guards():
+    repo = JobRepository(database_url=TEST_POSTGRES_URL)
+    try:
+        repo.clear_all()
+        for job_id in ("provider_idle", "provider_pending", "provider_unknown"):
+            repo.create_job(
+                job_id=job_id, source_type="youtube_url", source_uri="https://example.com/video",
+                title=None, block_defaults=[],
+            )
+            repo.set_erasure_guard(job_id, "remote", "e2b", lifetime_sec=60)
+            repo.confirm_writer_timeout(job_id, "remote")
+        with repo._connect() as conn:
+            conn.execute("UPDATE job_erasure_guards SET provider_deadline = NOW() - INTERVAL '1 second'")
+        repo.set_writer_publication_pending("provider_pending", "remote", True)
+        repo.set_erasure_guard("provider_unknown", "remote", "e2b", lifetime_sec=120)
+        assert repo.delete_job_if_inactive("provider_idle")
+        for job_id in ("provider_pending", "provider_unknown"):
+            with pytest.raises(JobActiveError):
+                repo.delete_job_if_inactive(job_id)
+    finally:
+        repo.close()

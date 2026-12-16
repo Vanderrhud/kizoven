@@ -6,7 +6,8 @@ import json
 import queue
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
@@ -24,6 +25,16 @@ from app.contracts.schemas import (
     OutputResolution,
     SourceType,
 )
+from app.contracts.workspace import validate_job_id
+
+
+@dataclass(frozen=True)
+class MediaCleanupClaim:
+    job_id: str
+    location: str
+    token: str
+    attempts: int
+    put_expires_at: datetime | None
 
 
 class JobRecordNotFoundError(KeyError):
@@ -335,9 +346,247 @@ class JobRepository:
                 "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS billing_pending JSONB NOT NULL DEFAULT '{}'::jsonb"
             )
 
+            conn.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS r2_put_expires_at TIMESTAMPTZ")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS media_cleanup_rollout (
+                    singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+                    started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+                )
+                """
+            )
+            conn.execute("INSERT INTO media_cleanup_rollout (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_erasure_guards (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    guard_id TEXT NOT NULL,
+                    writer TEXT NOT NULL,
+                    requested_lifetime_sec INTEGER,
+                    provider_deadline TIMESTAMPTZ,
+                    publication_pending BOOLEAN NOT NULL DEFAULT FALSE,
+                    PRIMARY KEY (job_id, guard_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_media_cleanup (
+                    job_id TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    put_expires_at TIMESTAMPTZ,
+                    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    claim_token TEXT,
+                    claim_until TIMESTAMPTZ,
+                    error_category TEXT,
+                    PRIMARY KEY (job_id, location)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_job_media_cleanup_due ON job_media_cleanup (next_attempt_at)")
+
+    @contextmanager
+    def locked_job(
+        self, job_id: str, *, user_id: str | None = None
+    ) -> Iterator[tuple[Connection, dict[str, Any]]]:
+        with self._connect() as conn:
+            yield conn, self._lock_job(conn, job_id, user_id=user_id)
+
     @staticmethod
-    def _lock_job(conn: Connection, job_id: str) -> dict[str, Any]:
-        job = conn.execute("SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)).fetchone()
+    def record_put_grant(conn: Connection, job_id: str, expires_sec: int) -> None:
+        conn.execute(
+            """
+            UPDATE jobs SET r2_put_expires_at = GREATEST(
+                r2_put_expires_at, clock_timestamp() + %s * INTERVAL '1 second'
+            ) WHERE job_id = %s
+            """,
+            (expires_sec, job_id),
+        )
+
+    def set_erasure_guard(
+        self, job_id: str, guard_id: str, writer: str, *, lifetime_sec: int | None = None
+    ) -> None:
+        with self.locked_job(job_id) as (conn, _job):
+            conn.execute(
+                """
+                INSERT INTO job_erasure_guards (job_id, guard_id, writer, requested_lifetime_sec)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (job_id, guard_id) DO UPDATE SET
+                    requested_lifetime_sec = EXCLUDED.requested_lifetime_sec, provider_deadline = NULL
+                """,
+                (job_id, guard_id, writer, lifetime_sec),
+            )
+
+    def confirm_writer_timeout(self, job_id: str, guard_id: str) -> None:
+        """Record a conservative deadline only once the provider has acknowledged the timeout."""
+        with self.locked_job(job_id) as (conn, _job):
+            conn.execute(
+                """
+                UPDATE job_erasure_guards SET
+                    provider_deadline = clock_timestamp() + requested_lifetime_sec * INTERVAL '1 second'
+                WHERE job_id = %s AND guard_id = %s
+                """,
+                (job_id, guard_id),
+            )
+
+    def set_writer_publication_pending(self, job_id: str, guard_id: str, pending: bool) -> None:
+        with self.locked_job(job_id) as (conn, _job):
+            conn.execute(
+                "UPDATE job_erasure_guards SET publication_pending = %s WHERE job_id = %s AND guard_id = %s",
+                (pending, job_id, guard_id),
+            )
+
+    def clear_erasure_guard(self, job_id: str, guard_id: str) -> None:
+        with self.locked_job(job_id) as (conn, _job):
+            conn.execute(
+                "DELETE FROM job_erasure_guards WHERE job_id = %s AND guard_id = %s",
+                (job_id, guard_id),
+            )
+
+    @staticmethod
+    def queue_claim_is_current(conn: Connection, item: dict[str, Any]) -> bool:
+        return conn.execute(
+            """
+            SELECT 1 FROM job_queue WHERE job_id = %s AND queue_id = %s AND status = 'claimed'
+                AND worker_id = %s AND heartbeat_at = %s
+            """,
+            (item["job_id"], item["queue_id"], item["worker_id"], item["heartbeat_at"]),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _assert_job_inactive(
+        conn: Connection, job: dict[str, Any], is_live: Callable[[str], bool]
+    ) -> None:
+        job_id = job["job_id"]
+        if (
+            is_live(job_id)
+            or job["status"] in ("queued", "running")
+            or conn.execute(
+                """
+                SELECT 1 FROM job_queue WHERE job_id = %(id)s AND status IN ('queued', 'claimed')
+                UNION ALL SELECT 1 FROM job_blocks WHERE job_id = %(id)s AND status = 'running'
+                UNION ALL SELECT 1 FROM job_clips WHERE job_id = %(id)s AND render_status = 'rendering'
+                UNION ALL SELECT 1 FROM job_erasure_guards WHERE job_id = %(id)s
+                    AND (publication_pending OR provider_deadline IS NULL OR provider_deadline > clock_timestamp())
+                LIMIT 1
+                """,
+                {"id": job_id},
+            ).fetchone() is not None
+        ):
+            raise JobActiveError("Cannot delete an active (queued or running) job; cancel it first.")
+
+    @staticmethod
+    def _enqueue_media_cleanup(
+        conn: Connection, job: dict[str, Any], location: str, *, r2: bool
+    ) -> None:
+        job_id = validate_job_id(job["job_id"])
+        conn.execute(
+            """
+            INSERT INTO job_media_cleanup (job_id, location, put_expires_at)
+            SELECT %(id)s, %(location)s, CASE WHEN %(r2)s THEN GREATEST(
+                %(deadline)s::timestamptz,
+                CASE WHEN %(uploaded)s AND %(created)s::timestamptz <= started_at
+                    THEN started_at + INTERVAL '24 hours' END
+            ) END
+            FROM media_cleanup_rollout WHERE singleton
+            ON CONFLICT (job_id, location) DO NOTHING
+            """,
+            {
+                "id": job_id, "location": location, "r2": r2,
+                "deadline": job["r2_put_expires_at"], "created": job["created_at"],
+                "uploaded": job["source_type"] == "uploaded_media",
+            },
+        )
+
+    def erase_owned_jobs(
+        self, conn: Connection, user_id: str, *, is_live: Callable[[str], bool],
+        cleanup_location: str, r2: bool,
+    ) -> list[str]:
+        jobs = conn.execute(
+            "SELECT * FROM jobs WHERE user_id = %s ORDER BY job_id FOR UPDATE", (user_id,)
+        ).fetchall()
+        for job in jobs:
+            self._assert_job_inactive(conn, job, is_live)
+        for job in jobs:
+            self._enqueue_media_cleanup(conn, job, cleanup_location, r2=r2)
+        conn.execute("DELETE FROM jobs WHERE user_id = %s", (user_id,))
+        return [job["job_id"] for job in jobs]
+
+    def claim_media_cleanup(
+        self, *, job_ids: list[str] | None = None, now: datetime | None = None
+    ) -> MediaCleanupClaim | None:
+        token = uuid.uuid4().hex
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                WITH ts AS (
+                    SELECT COALESCE(%(now)s::timestamptz, clock_timestamp()) AS current_ts
+                ),
+                candidate AS (
+                    SELECT j.job_id, j.location FROM job_media_cleanup AS j, ts
+                    WHERE j.next_attempt_at <= ts.current_ts
+                      AND (j.claim_until IS NULL OR j.claim_until <= ts.current_ts)
+                      AND (%(ids)s::text[] IS NULL OR j.job_id = ANY(%(ids)s))
+                    ORDER BY j.next_attempt_at, j.job_id, j.location LIMIT 1
+                    FOR UPDATE OF j SKIP LOCKED
+                )
+                UPDATE job_media_cleanup AS work SET claim_token = %(token)s,
+                    claim_until = ts.current_ts + INTERVAL '2 minutes', attempts = work.attempts + 1
+                FROM candidate, ts WHERE (work.job_id, work.location) = (candidate.job_id, candidate.location)
+                RETURNING work.job_id, work.location, work.attempts, work.put_expires_at
+                """,
+                {"now": now, "ids": job_ids, "token": token},
+            ).fetchone()
+            return MediaCleanupClaim(token=token, **row) if row else None
+
+    def finish_media_cleanup(
+        self, claim: MediaCleanupClaim, *, retry_at: datetime | None = None,
+        error_category: str | None = None,
+    ) -> None:
+        key = (claim.job_id, claim.location, claim.token)
+        with self._connect() as conn:
+            if retry_at is None:
+                conn.execute(
+                    "DELETE FROM job_media_cleanup WHERE job_id = %s AND location = %s AND claim_token = %s",
+                    key,
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE job_media_cleanup SET next_attempt_at = %s, error_category = %s,
+                        claim_token = NULL, claim_until = NULL
+                    WHERE job_id = %s AND location = %s AND claim_token = %s
+                    """,
+                    (retry_at, error_category, *key),
+                )
+
+    def media_cleanup_pending(self, job_ids: list[str]) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM job_media_cleanup WHERE job_id = ANY(%s) LIMIT 1",
+                (job_ids,),
+            ).fetchone() is not None
+
+    def unresolved_erasure_guards(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT count(*) AS total FROM job_erasure_guards
+                WHERE publication_pending OR provider_deadline IS NULL OR provider_deadline > clock_timestamp()
+                """
+            ).fetchone()
+            assert row is not None
+            return row["total"]
+
+    @staticmethod
+    def _lock_job(
+        conn: Connection, job_id: str, *, user_id: str | None = None
+    ) -> dict[str, Any]:
+        job = conn.execute(
+            "SELECT * FROM jobs WHERE job_id = %s AND (%s::text IS NULL OR user_id = %s) FOR UPDATE",
+            (job_id, user_id, user_id),
+        ).fetchone()
         if job is None:
             raise JobRecordNotFoundError(f"Job not found: {job_id}")
         return job
@@ -516,9 +765,10 @@ class JobRepository:
             self._settle_billing_in_tx(conn, job, scopes=scopes, completed=completed)
 
     def clear_all(self) -> None:
-        """Remove all rows from `jobs` (cascading to `job_blocks`, `job_queue`, and `job_clips`)."""
+        """Reset job and cleanup tables in an isolated test database."""
         with self._connect() as conn:
             conn.execute("DELETE FROM jobs")
+            conn.execute("DELETE FROM job_media_cleanup")
 
     def create_job(
         self,
@@ -534,8 +784,10 @@ class JobRepository:
         job_config: JobConfig | dict[str, Any] | None = None,
         retention_hours: int = 72,
         expires_at: str | None = None,
+        conn: Connection | None = None,
     ) -> dict[str, Any]:
         """Insert a new job with `job_config` JSONB, `expires_at`, and 6 pending block rows."""
+        validate_job_id(job_id)
         now = _utc_now()
         resolved_expires_at = expires_at or _utc_after_hours(retention_hours)
         if isinstance(job_config, JobConfig):
@@ -554,7 +806,7 @@ class JobRepository:
         eff_max = float(cfg_dict["max_clip_sec"])
         cfg_json = json.dumps(cfg_dict)
 
-        with self._connect() as conn:
+        with (self._connect() if conn is None else nullcontext(conn)) as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
@@ -596,9 +848,7 @@ class JobRepository:
                         now,
                     ),
                 )
-        job = self.get_job(job_id)
-        assert job is not None
-        return job
+            return self._hydrate_job(conn, self._lock_job(conn, job_id))
 
     def list_jobs(self, user_id: str | None = None) -> list[dict[str, Any]]:
         """Return jobs ordered newest first, optionally filtered strictly by `user_id`."""
@@ -692,6 +942,7 @@ class JobRepository:
         user_id: str | None = None,
         created_window_sec: int = 600,
         normalizer: Callable[[str], str] | None = None,
+        conn: Connection | None = None,
     ) -> dict[str, Any] | None:
         """Return the newest active job matching `source_uri` (scoped to `user_id` or anonymous)."""
         clean_uri = (source_uri or "").strip()
@@ -702,7 +953,7 @@ class JobRepository:
         recent_cutoff = (
             datetime.now(timezone.utc) - timedelta(seconds=max(1, created_window_sec))
         ).isoformat()
-        with self._connect() as conn:
+        with (self._connect() if conn is None else nullcontext(conn)) as conn:
             if clean_uid is None:
                 rows = conn.execute(
                     """
@@ -1055,9 +1306,10 @@ class JobRepository:
         job_id: str,
         clip_id: str,
         merge_and_validate: Callable[[dict[str, Any]], dict[str, Any]],
+        *, user_id: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Merge overrides under the clip lock, leaving render state to the worker."""
-        with self._connect() as conn:
+        with self.locked_job(job_id, user_id=user_id) as (conn, _job):
             row = conn.execute(
                 "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s FOR UPDATE",
                 (job_id, clip_id),
@@ -1116,48 +1368,26 @@ class JobRepository:
         job_id: str,
         *,
         in_memory_active: bool = False,
+        is_live: Callable[[str], bool] | None = None,
         user_id: str | None = None,
+        cleanup_location: str | None = None,
+        r2: bool = False,
     ) -> bool:
-        """Delete only if there is no active work after acquiring the job lock."""
-        with self._connect() as conn:
-            if user_id is not None:
-                clean_uid = user_id.strip()
-                if not clean_uid:
-                    return False
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_id = %s AND user_id = %s FOR UPDATE",
-                    (job_id, clean_uid),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
-                ).fetchone()
-            if row is None:
+        """Check activity, settle billing and hand off media under the parent lock."""
+        if user_id is not None:
+            user_id = user_id.strip()
+            if not user_id:
                 return False
-            if (
-                in_memory_active
-                or row["status"] in ("queued", "running")
-                or conn.execute(
-                    "SELECT 1 FROM job_clips WHERE job_id = %s AND render_status = 'rendering' LIMIT 1",
-                    (job_id,),
-                ).fetchone() is not None
-                or conn.execute(
-                    "SELECT 1 FROM job_queue WHERE job_id = %s AND status IN ('queued', 'claimed') LIMIT 1",
-                    (job_id,),
-                ).fetchone() is not None
-            ):
-                raise JobActiveError(
-                    "Cannot delete an active (queued or running) job; cancel it first."
-                )
-            self._settle_billing_in_tx(conn, row, scopes=set(row["billing_pending"].values()))
-            if user_id is not None:
-                cur = conn.execute(
-                    "DELETE FROM jobs WHERE job_id = %s AND user_id = %s",
-                    (job_id, user_id.strip()),
-                )
-            else:
-                cur = conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
-            return (cur.rowcount or 0) > 0
+        try:
+            with self.locked_job(job_id, user_id=user_id) as (conn, row):
+                self._assert_job_inactive(conn, row, is_live or (lambda _: in_memory_active))
+                self._settle_billing_in_tx(conn, row, scopes=set(row["billing_pending"].values()))
+                if cleanup_location is not None:
+                    self._enqueue_media_cleanup(conn, row, cleanup_location, r2=r2)
+                conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
+                return True
+        except JobRecordNotFoundError:
+            return False
 
     @staticmethod
     def _fail_orphaned_clip_renders(
@@ -1244,6 +1474,7 @@ class JobRepository:
         *,
         stale_after_sec: int,
         exclude_job_ids: set[str] | frozenset[str] = frozenset(),
+        is_live: Callable[[str], bool] | None = None,
         reason: str = "Interrupted: stale running job reconciled",
         completed_charges: Callable[[str], set[str]] | None = None,
     ) -> list[str]:
@@ -1273,7 +1504,7 @@ class JobRepository:
                 row = conn.execute(
                     "SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE", (jid,)
                 ).fetchone()
-                if row is None:
+                if row is None or (is_live is not None and is_live(jid)):
                     continue
                 blocks = conn.execute(
                     """
@@ -1479,7 +1710,7 @@ class JobRepository:
                           WHERE q2.job_id = q.job_id AND q2.status = 'claimed'
                       )
                     ORDER BY q.created_at ASC, q.queue_id ASC
-                    FOR UPDATE OF j, q SKIP LOCKED
+                    FOR UPDATE OF j SKIP LOCKED
                     LIMIT 1
                 )
                 UPDATE job_queue
@@ -1526,6 +1757,13 @@ class JobRepository:
                 return None
             conn.execute(
                 """
+                UPDATE job_clips SET render_status = 'cancelled', render_error = NULL, updated_at = %s
+                WHERE job_id = %s AND render_status = 'rendering'
+                """,
+                (now, job_id),
+            )
+            conn.execute(
+                """
                 UPDATE job_queue
                 SET status = 'cancelled', updated_at = %s
                 WHERE job_id = %s AND status IN ('queued', 'claimed')
@@ -1549,13 +1787,6 @@ class JobRepository:
                 self._settle_billing_in_tx(
                     conn, row, scopes=set(row["billing_pending"].values()), completed=completed
                 )
-            conn.execute(
-                """
-                UPDATE job_clips SET render_status = 'cancelled', render_error = NULL, updated_at = %s
-                WHERE job_id = %s AND render_status = 'rendering'
-                """,
-                (now, job_id),
-            )
         return self.get_job(job_id)
 
     def count_queue_metrics(self) -> dict[str, int]:
@@ -1588,6 +1819,7 @@ class JobRepository:
         row: dict[str, Any],
     ) -> dict[str, Any]:
         job_dict = dict(row)
+        job_dict.pop("r2_put_expires_at", None)
         job_id = job_dict["job_id"]
         block_rows = conn.execute(
             "SELECT * FROM job_blocks WHERE job_id = %s", (job_id,)

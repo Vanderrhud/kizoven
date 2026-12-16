@@ -147,7 +147,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
         if primary_count < SMART_CACHE_MIN_PRIMARY_CLIPS:
             return False
         try:
-            usage = self.disk_usage_fn("/tmp")
+            usage = self.disk_usage_fn(str(ctx.workspace.job_dir))
             return int(getattr(usage, "free", 0)) >= SMART_CACHE_MIN_FREE_BYTES
         except Exception:
             return False
@@ -265,7 +265,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
             if self._should_use_smart_source_cache(
                 ctx=ctx, meta=meta, primary_count=len(primary_clips)
             ):
-                cache_tmp_dir = tempfile.TemporaryDirectory(prefix="autoclipper_src_cache_")
+                cache_tmp_dir = tempfile.TemporaryDirectory(
+                    prefix=".tmp_src_cache_", dir=ctx.workspace.job_dir
+                )
                 cached_source_path = self._download_smart_source_cache(
                     url=meta.source_uri,
                     cache_dir=Path(cache_tmp_dir.name),

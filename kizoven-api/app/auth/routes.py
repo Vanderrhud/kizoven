@@ -204,11 +204,14 @@ def signup(payload: SignupRequest, request: Request) -> JSONResponse:
             detail="An account with this email already exists.",
         ) from exc
 
-    raw_token, _session = auth_repo.create_session(
-        user.user_id,
-        ttl_days=cfg.auth_session_ttl_days,
-        **get_session_client_metadata(request),
-    )
+    try:
+        raw_token, _session = auth_repo.create_session(
+            user.user_id,
+            ttl_days=cfg.auth_session_ttl_days,
+            **get_session_client_metadata(request),
+        )
+    except UserInactiveError as exc:
+        raise HTTPException(status_code=401, detail="Authentication required.") from exc
     response = JSONResponse(
         status_code=status.HTTP_201_CREATED,
         content=user.to_public_dict(),
@@ -243,6 +246,7 @@ def login(payload: LoginRequest, request: Request) -> JSONResponse:
         raw_token, _session = auth_repo.create_session(
             user.user_id,
             ttl_days=cfg.auth_session_ttl_days,
+            expected_password_hash=stored_hash,
             **get_session_client_metadata(request),
         )
     except UserInactiveError as exc:

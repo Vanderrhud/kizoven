@@ -3,7 +3,9 @@ import { describe, it, type TestContext } from "node:test";
 import {
   getSavedUpscaledAssetsServerSnapshot,
   loadSavedUpscaledAssets,
+  removeSavedUpscaledAssets,
   removeUpscaledAsset,
+  subscribeUpscaledAssets,
   saveUpscaledAsset,
   type SavedUpscaledAsset,
 } from "../upscaler-store";
@@ -24,15 +26,19 @@ const asset: SavedUpscaledAsset = {
   createdAt: "2026-12-10T00:00:00Z",
 };
 
-function mockWindow(t: TestContext) {
+function mockWindow(t: TestContext, failRemoval = false) {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const data = new Map<string, string>();
   const getItem = t.mock.fn((key: string) => data.get(key) ?? null);
   const setItem = t.mock.fn((key: string, value: string) => {
     data.set(key, value);
   });
+  const removeItem = t.mock.fn((key: string) => {
+    if (failRemoval) throw new Error("Storage is unavailable");
+    data.delete(key);
+  });
   const browser = Object.assign(new EventTarget(), {
-    localStorage: { getItem, setItem },
+    localStorage: { getItem, setItem, removeItem },
   });
   Object.defineProperty(globalThis, "window", {
     configurable: true,
@@ -45,7 +51,7 @@ function mockWindow(t: TestContext) {
       Reflect.deleteProperty(globalThis, "window");
     }
   });
-  return { data, getItem, setItem };
+  return { data, getItem, setItem, removeItem };
 }
 
 describe("saved upscaled assets", () => {
@@ -97,6 +103,40 @@ describe("saved upscaled assets", () => {
     ]);
     assert.equal(data.get(legacyKey), legacyData);
   });
+
+  for (const failRemoval of [false, true]) {
+    it(`evicts the owner snapshot and notifies subscribers when storage ${failRemoval ? "throws" : "succeeds"}`, (t) => {
+      const { data, removeItem } = mockWindow(t, failRemoval);
+      const ownerKey = "kizoven.upscaler.assets.v2:owner";
+      const peerKey = "kizoven.upscaler.assets.v2:peer";
+      const legacyKey = "kizoven.upscaler.assets.v1";
+      const raw = JSON.stringify([asset]);
+      for (const key of [ownerKey, peerKey, legacyKey]) data.set(key, raw);
+      const ownerSnapshot = loadSavedUpscaledAssets("owner");
+      const peerSnapshot = loadSavedUpscaledAssets("peer");
+      const changed = t.mock.fn();
+      const unsubscribe = subscribeUpscaledAssets(changed);
+
+      try {
+        assert.equal(removeSavedUpscaledAssets("owner"), !failRemoval);
+        assert.deepEqual(
+          removeItem.mock.calls.map((call) => call.arguments),
+          [[ownerKey]]
+        );
+        assert.equal(changed.mock.callCount(), 1);
+        assert.equal(data.has(ownerKey), failRemoval);
+        assert.equal(data.get(peerKey), raw);
+        assert.equal(data.get(legacyKey), raw);
+        assert.strictEqual(loadSavedUpscaledAssets("peer"), peerSnapshot);
+
+        data.set(ownerKey, raw);
+        assert.notStrictEqual(loadSavedUpscaledAssets("owner"), ownerSnapshot);
+        assert.deepEqual(loadSavedUpscaledAssets("owner"), [asset]);
+      } finally {
+        unsubscribe();
+      }
+    });
+  }
 
   it("returns an empty snapshot after stored data becomes invalid", (t) => {
     const { data } = mockWindow(t);

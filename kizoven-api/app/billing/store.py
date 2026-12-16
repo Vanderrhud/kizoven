@@ -75,8 +75,15 @@ class BillingStore:
             (user_id,),
         )
 
-    def get_balance(self, user_id: str) -> int:
+    @staticmethod
+    def _lock_owner(conn: Connection, user_id: str, session_id: str | None = None) -> None:
+        from app.auth.store import AuthRepository
+
+        AuthRepository._lock_active_user(conn, user_id, session_id)
+
+    def get_balance(self, user_id: str, *, session_id: str | None = None) -> int:
         with self._connect() as conn:
+            self._lock_owner(conn, user_id, session_id)
             self._ensure_account(conn, user_id)
             row = conn.execute(
                 "SELECT balance FROM credit_accounts WHERE user_id = %s", (user_id,)
@@ -123,6 +130,7 @@ class BillingStore:
         job_id: str | None = None, clip_id: str | None = None,
     ) -> dict[str, Any]:
         with self._connect() as conn:
+            self._lock_owner(conn, user_id)
             return self.debit_many(
                 conn, user_id, [Charge(amount, reason, idempotency_key, job_id, clip_id)]
             )[0]
@@ -190,12 +198,13 @@ class BillingStore:
         self, user_id: str, amount: int, *, reason: str, idempotency_key: str
     ) -> dict[str, Any]:
         with self._connect() as conn:
+            self._lock_owner(conn, user_id)
             return self._credit_in_tx(conn, user_id, "grant", Charge(amount, reason, idempotency_key))
 
     def grant_by_email(self, email: str, amount: int, reason: str) -> dict[str, Any]:
         with self._connect() as conn:
             user = conn.execute(
-                "SELECT user_id FROM users WHERE email = %s FOR KEY SHARE", (normalize_email(email),)
+                "SELECT user_id FROM users WHERE email = %s AND is_active FOR NO KEY UPDATE", (normalize_email(email),)
             ).fetchone()
             if user is None:
                 raise ValueError("Unknown user email")
@@ -205,6 +214,7 @@ class BillingStore:
 
     def refund(self, user_id: str, charge_key: str) -> dict[str, Any]:
         with self._connect() as conn:
+            self._lock_owner(conn, user_id)
             return self.refund_in_tx(conn, user_id, charge_key)
 
     def refund_in_tx(self, conn: Connection, user_id: str, charge_key: str) -> dict[str, Any]:
@@ -219,11 +229,12 @@ class BillingStore:
         )
 
     def list_ledger(
-        self, user_id: str, *, limit: int, cursor: int | None = None
+        self, user_id: str, *, limit: int, cursor: int | None = None, session_id: str | None = None
     ) -> tuple[list[dict[str, Any]], int | None]:
         if not 1 <= limit <= 100:
             raise ValueError("Ledger page size must be between 1 and 100")
         with self._connect() as conn:
+            self._lock_owner(conn, user_id, session_id)
             self._ensure_account(conn, user_id)
             rows = conn.execute(
                 """

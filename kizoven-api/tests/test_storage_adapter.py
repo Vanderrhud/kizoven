@@ -9,10 +9,11 @@ from typing import Any
 import pytest
 
 from app.config import Settings
-from app.contracts.workspace import InvalidArtifactPathError
+from app.contracts.workspace import InvalidArtifactPathError, InvalidJobIdError, JobWorkspace
 from app.storage.adapter import (
     LocalStorageAdapter,
     R2StorageAdapter,
+    StorageCleanupError,
     StorageConfigurationError,
     build_object_key,
     create_storage_adapter,
@@ -30,7 +31,8 @@ class FakeS3Body:
 class FakeS3Client:
     """In-memory fake S3/R2 client with call counting for deterministic unit testing."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, page_size: int | None = None) -> None:
+        self.page_size = page_size
         self.objects: dict[str, dict[str, Any]] = {}
         self.upload_calls = 0
         self.list_calls = 0
@@ -87,14 +89,21 @@ class FakeS3Client:
     def list_objects_v2(
         self, Bucket: str, Prefix: str = "", ContinuationToken: str | None = None
     ) -> dict[str, Any]:
-        del ContinuationToken
         self.list_calls += 1
         contents = [
             {"Key": k, "LastModified": v["LastModified"]}
             for k, v in sorted(self.objects.items())
             if k.startswith(Prefix)
         ]
-        return {"Contents": contents} if contents else {}
+        if self.page_size is None:
+            return {"Contents": contents} if contents else {}
+        offset = int(ContinuationToken or 0)
+        end = offset + self.page_size
+        return {
+            "Contents": contents[offset:end],
+            "IsTruncated": end < len(contents),
+            "NextContinuationToken": str(end) if end < len(contents) else None,
+        }
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.objects.pop(Key, None)
@@ -280,3 +289,91 @@ def test_r2_client_prefers_ipv4_and_has_bounded_timeouts() -> None:
         assert cfg.retries["mode"] == "standard"
     finally:
         urllib3_conn.allowed_gai_family = original
+
+def test_local_erasure_is_idempotent_and_does_not_follow_links(tmp_path, monkeypatch):
+    jobs_root = tmp_path / "jobs"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr("app.contracts.workspace.tempfile.gettempdir", lambda: str(scratch))
+    storage = LocalStorageAdapter(jobs_root)
+    workspace = JobWorkspace(jobs_root, "job_1")
+    workspace.ensure_dirs()
+    sibling = jobs_root / "job_10"
+    sibling.mkdir()
+    marker = sibling / "keep.mp4"
+    marker.write_bytes(b"keep")
+    (workspace.job_dir / "escape").symlink_to(sibling, target_is_directory=True)
+    remaining = scratch / "autoclipper_fetch_job_10_12345678"
+    attributable = scratch / "autoclipper_fetch_job_1_12345678"
+    remaining.mkdir()
+    attributable.mkdir()
+    (attributable / "source.mp4").write_bytes(b"scratch")
+
+    storage.delete_job_storage("job_1")
+    storage.delete_job_storage("job_1")
+    assert not workspace.job_dir.exists()
+    assert not attributable.exists()
+    assert remaining.is_dir() and marker.is_file()
+
+    (jobs_root / "job_1").symlink_to(sibling, target_is_directory=True)
+    with pytest.raises(InvalidJobIdError):
+        JobWorkspace(jobs_root, "job_1")
+    storage.delete_job_storage("job_1")
+    assert not (jobs_root / "job_1").is_symlink()
+    assert marker.read_bytes() == b"keep"
+    with pytest.raises(InvalidJobIdError):
+        storage.delete_job_storage("../scratch")
+
+
+@pytest.mark.parametrize("failure", [None, "missing_token", "looping_token", "delete_error", "relist", "sibling"])
+def test_r2_erasure_paginates_verifies_and_invalidates_only_job_cache(tmp_path, monkeypatch, failure):
+    fake = FakeS3Client(page_size=1)
+    storage = R2StorageAdapter(
+        account_id="acc", access_key_id="", secret_access_key="", bucket_name="bucket",
+        s3_client=fake, jobs_dir=tmp_path / "jobs",
+    )
+    job_id, sibling = "job_1", "job_10"
+    local_artifact = tmp_path / "jobs" / job_id / "leftover.mp4"
+    local_artifact.parent.mkdir(parents=True)
+    local_artifact.write_bytes(b"leftover")
+    storage.save_file(job_id, "output/render.mp4", local_artifact)
+    storage.save_file(sibling, "output/render.mp4", local_artifact)
+    storage.write_json(job_id, "uploads/legacy.json", {})
+    storage.write_json(job_id, "uploads/source.json", {})
+    storage.write_json(job_id, "output/manifest.json", {})
+    list_objects, delete_object = fake.list_objects_v2, fake.delete_object
+
+    def broken_listing(**kwargs):
+        if failure == "missing_token" and kwargs.get("ContinuationToken"):
+            return {"IsTruncated": True}
+        if failure == "looping_token" and kwargs.get("ContinuationToken"):
+            return {"IsTruncated": True, "NextContinuationToken": kwargs["ContinuationToken"]}
+        if failure == "sibling":
+            return {"Contents": [{"Key": f"outputs/jobs/{sibling}/output/render.mp4"}]}
+        return list_objects(**kwargs)
+
+    def broken_delete(Bucket, Key):
+        if Key.endswith("source.json"):
+            if failure == "delete_error":
+                return {"Errors": [{"Code": "AccessDenied"}]}
+            if failure == "relist":
+                return None
+        return delete_object(Bucket=Bucket, Key=Key)
+
+    if failure:
+        with monkeypatch.context() as faults:
+            faults.setattr(fake, "list_objects_v2", broken_listing)
+            faults.setattr(fake, "delete_object", broken_delete)
+            with pytest.raises(StorageCleanupError):
+                storage.delete_job_storage(job_id)
+        assert any(f"/{job_id}/" in key for key in fake.objects)
+        assert job_id not in storage._artifact_cache
+        assert all(key[0] != job_id for key in storage._uploaded_signatures)
+
+    storage.delete_job_storage(job_id)
+    storage.delete_job_storage(job_id)
+    assert fake.list_calls >= 8
+    assert set(fake.objects) == {f"outputs/jobs/{sibling}/output/render.mp4"}
+    assert set(storage._artifact_cache) == {sibling}
+    assert set(storage._uploaded_signatures) == {(sibling, "output/render.mp4")}
+    assert not local_artifact.exists()

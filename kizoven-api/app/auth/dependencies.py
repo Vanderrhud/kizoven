@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from ipaddress import ip_address
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
-from app.auth.store import AuthenticatedUser, AuthRepository, sanitize_session_metadata
+from app.auth.store import AuthenticatedUser, AuthRepository, hash_session_token, sanitize_session_metadata
+from app.billing.store import Connection
 from app.config import Settings
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -97,14 +98,29 @@ def get_session_client_metadata(request: Request) -> dict[str, str | None]:
 
 
 def _get_optional_session_context(
-    request: Request,
+    request: Request, *, touch: bool = True,
 ) -> tuple[dict[str, Any], AuthenticatedUser] | None:
     cfg = _get_settings_from_request(request)
     cookie_name = getattr(cfg, "auth_cookie_name", "kizoven_session") if cfg else "kizoven_session"
     raw_token = request.cookies.get(cookie_name)
     if not raw_token:
         return None
-    return _get_auth_repo(request).get_active_session_user(raw_token, touch=True)
+    return _get_auth_repo(request).get_active_session_user(raw_token, touch=touch)
+
+
+def session_is_current(request: Request, conn: Connection, user_id: str) -> bool:
+    """Recheck the original cookie without acquiring a user lock or touching the session."""
+    cfg = _get_settings_from_request(request)
+    cookie_name = cfg.auth_cookie_name if cfg else "kizoven_session"
+    raw_token = request.cookies.get(cookie_name, "").strip()
+    return bool(raw_token) and conn.execute(
+        """
+        SELECT 1 FROM auth_sessions s JOIN users u USING (user_id)
+        WHERE s.token_hash = %s AND s.user_id = %s AND s.revoked_at IS NULL
+          AND s.expires_at > clock_timestamp() AND u.is_active
+        """,
+        (hash_session_token(raw_token), user_id),
+    ).fetchone() is not None
 
 
 def get_optional_user(request: Request) -> AuthenticatedUser | None:
@@ -113,16 +129,32 @@ def get_optional_user(request: Request) -> AuthenticatedUser | None:
     return context[1] if context is not None else None
 
 
-def get_current_session_context(request: Request) -> tuple[dict[str, Any], AuthenticatedUser]:
-    """Require an active session and apply the cookie CSRF origin check."""
-    context = _get_optional_session_context(request)
+def _require_session_context(
+    request: Request, *, touch: bool
+) -> tuple[dict[str, Any], AuthenticatedUser]:
+    context = _get_optional_session_context(request, touch=touch)
     if context is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
     enforce_cookie_csrf_origin(request)
     return context
 
 
+def get_current_session_context(request: Request) -> tuple[dict[str, Any], AuthenticatedUser]:
+    """Require an active session and apply the cookie CSRF origin check."""
+    return _require_session_context(request, touch=True)
+
+
+def get_erasure_session_context(request: Request) -> tuple[dict[str, Any], AuthenticatedUser]:
+    """Check session and origin without writing session metadata before erasure commits."""
+    return _require_session_context(request, touch=False)
+
+
 def get_current_user(request: Request) -> AuthenticatedUser:
     """Require an active authenticated session and return its user."""
     _, user = get_current_session_context(request)
     return user
+
+
+SessionContext = Annotated[
+    tuple[dict[str, Any], AuthenticatedUser], Depends(get_current_session_context)
+]
