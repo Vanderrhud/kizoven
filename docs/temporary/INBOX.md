@@ -1,6 +1,6 @@
 # Inbox
 
-> A holding area for ideas and findings. Neither decisions nor plans. Review whenever a feature is completed.
+> Legacy backlog reference. Record new ideas and findings in [Work Items](https://app.notion.com/p/43a77ea3e81a81da88e9ee9c2f8b3584) under the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715).
 
 ## New
 

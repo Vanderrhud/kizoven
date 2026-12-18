@@ -6,6 +6,8 @@ for: Consolidated single-source tracker of approved reconstruction decisions, op
 
 # Kizoven Master Reconstruction & Decision Tracker
 
+> Use [Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) for current milestones, work items, and pending management decisions. Sections 3–4 retain the historical technical audit and guardrails. Check current code, active decisions, and OpenSpec for implementation and approved behavior.
+
 ## Question
 
 How should Kizoven resolve its competing plans, track what is already locked versus what still awaits founder approval, retain essential technical contracts from the Codex architecture/product/player audits, and execute a sane, runnable reconstruction without stalling?
@@ -81,7 +83,7 @@ All commitments below are approved by the founder and anchored by `D-011` and `D
    - *Phase 6*: Founder self-testing end-to-end cost & reliability instrumentation, 1 prepaid credit pack + payment gateway + OAuth/production hosting + multi-worker dispatch only when measured bottlenecks require it.
 3. **Anti-Chaos Operating Rules**:
    - Founder owns product promises and approved baseline decisions; reopen only on real test or cost evidence.
-   - Main Agent runs **only one active OpenSpec change at a time** until validated and archived; park new ideas in [INBOX.md](../INBOX.md).
+   - Follow the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715) for OpenSpec sequencing and backlog intake.
    - Codex provides implementation + verification evidence across builds, happy paths, and failure recovery.
    - Measure usable drafts, exports completed, failures, and API/compute cost at every test batch.
 

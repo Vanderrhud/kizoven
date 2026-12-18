@@ -21,7 +21,13 @@ The defining question: "If the code changes tomorrow, will this document become 
 | Static | No, because it records the past | `docs/static/` | Entry contents must not be edited. |
 | Temporary | Useful only until the work is completed | `docs/temporary/` | Has an expiration date, after which it is deleted or relocated. |
 
-Research documents require an expiration date. Inbox entries are reviewed whenever a feature is completed. The inbox and research template themselves do not expire.
+Research documents require an expiration date. The research template does not expire.
+
+## Project Coordination
+
+[Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) holds the roadmap, work items, and management decisions. Follow the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715) for coordination and reporting. Keep product and engineering documentation in this repository, and link to repository sources for technical evidence.
+
+Use [Work Items](https://app.notion.com/p/43a77ea3e81a81da88e9ee9c2f8b3584) for new backlog entries. The [legacy inbox](../temporary/INBOX.md) and [reconstruction tracker](../temporary/research/production-architecture-rethink.md) remain migration references. Preserve the tracker's [technical findings](../temporary/research/production-architecture-rethink.md#3-consolidated-verified-code--copy-defects-maincafe65b) and [guardrails](../temporary/research/production-architecture-rethink.md#4-retained-technical-contracts--guardrails-consolidated-from-codex-audits) until any material still needed has a durable repository or OpenSpec home. Retire either document after migration review and owner approval.
 
 ## Documentation Map
 
@@ -33,7 +39,7 @@ Research documents require an expiration date. Inbox entries are reviewed whenev
 | `docs/living/PRODUCT.md` | Living | Who is the product for, what problem does it solve, and what is intentionally excluded? |
 | `docs/living/ARCHITECTURE.md` | Living | What components exist, and how do they interact? |
 | `docs/static/DECISIONS.md` | Static | Why was a decision made, and when did it change? |
-| `docs/temporary/INBOX.md` | Temporary | What ideas or findings have not been addressed? |
+| `docs/temporary/INBOX.md` | Temporary | Where were backlog ideas and findings captured before Project HQ? |
 | `docs/temporary/research/` | Temporary | What supporting research is currently in use? |
 | `openspec/` | Living / Change-driven | What changes are planned, and what behavioral specs govern implemented capabilities? |
 
