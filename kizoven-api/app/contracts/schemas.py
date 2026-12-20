@@ -80,10 +80,20 @@ class WordEdit(BaseModel):
         return self
 
 
+class SubtitleStyleOverrides(BaseModel):
+    vertical_position_pct: float | None = Field(default=None, ge=5.0, le=90.0)
+    text_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    font_size_scale: float | None = Field(default=None, ge=0.6, le=1.6)
+    uppercase: bool | None = None
+    words_per_caption: int | None = Field(default=None, ge=1, le=8)
+
+
 class ClipOverrides(BaseModel):
     """Per-clip non-destructive polish overrides applied during selective re-render."""
 
     subtitle_preset: SubtitlePreset | None = None
+    subtitle_style: SubtitleStyleOverrides | None = None
     framing_mode: FramingMode | None = None
     output_resolution: OutputResolution | None = None
     trim_start_sec: float | None = Field(default=None, ge=0.0)

@@ -19,6 +19,8 @@ from app.blocks.renderer import (
 from app.config import Settings
 from app.contracts.schemas import (
     ClipCropPlan,
+    ClipOverrides,
+    SubtitleStyleOverrides,
     ClipSpan,
     CropPlanArtifact,
     CropRegion,
@@ -969,3 +971,41 @@ def test_live_renderer_independent_per_clip_publication_and_audio_loss_and_1080p
                 clip_overrides=ClipOverrides(output_resolution="1080p"),
             )
         )
+
+
+
+@pytest.mark.parametrize("style", [
+    {"vertical_position_pct": 4.9}, {"vertical_position_pct": 90.1},
+    {"text_color": "&HFFFFFF"}, {"highlight_color": "#12345g"},
+    {"font_size_scale": 0.59}, {"font_size_scale": 1.61},
+    {"words_per_caption": 0}, {"words_per_caption": 9},
+])
+def test_invalid_subtitle_style_rejected(style):
+    with pytest.raises(ValueError):
+        ClipOverrides(subtitle_style=style)
+
+
+def test_subtitle_style_overrides_apply_to_ass_and_preserve_preset_defaults():
+    transcript = TranscriptArtifact(
+        provider="test", language="en", stage="word_precise",
+        segments=[TranscriptSegment(id="S001", start=0.0, end=2.0, text="One two three")],
+    )
+    kwargs = dict(trim_start_sec=0.0, trim_end_sec=2.0, play_res_y=1000,
+                  subtitle_preset="clean_karaoke", silence_gap_sec=2.0)
+    baseline = generate_ass_subtitles(transcript, **kwargs)
+    assert generate_ass_subtitles(transcript, subtitle_style=SubtitleStyleOverrides(), **kwargs) == baseline
+    assert "Noto Sans,46,&H00A0FF00,&H00FFFFFF," in baseline
+    assert baseline.count("Dialogue:") == 1
+
+    style = SubtitleStyleOverrides(
+        vertical_position_pct=25, text_color="#123456", highlight_color="#aabbcc",
+        font_size_scale=1.5, uppercase=True, words_per_caption=1,
+    )
+    styled = generate_ass_subtitles(transcript, subtitle_style=style, **kwargs)
+    assert "Noto Sans,69,&H00CCBBAA,&H00563412," in styled
+    assert ",40,40,250,1" in styled
+    assert styled.count("Dialogue:") == 3
+    assert all(word in styled for word in ("ONE", "TWO", "THREE"))
+    assert "Dialogue:" not in generate_ass_subtitles(
+        transcript, **{**kwargs, "subtitle_preset": "none"}, subtitle_style=style
+    )

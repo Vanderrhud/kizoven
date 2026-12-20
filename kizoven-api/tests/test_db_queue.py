@@ -616,7 +616,7 @@ def test_rerender_publishes_or_rolls_back_clip_and_queue_together(atomic_job, mo
             assert item["status"] == "queued"
             assert repo.get_job_clip(job_id, "clip_01") == clip
             assert _queue_items(repo, job_id) == [item]
-    assert repo.get_job(job_id)["status"] == "completed"
+    assert repo.get_job(job_id)["status"] == ("completed" if fail_after_insert else "running")
 
 
 def test_rerender_deduplicates_only_the_same_active_clip_action(atomic_job):
@@ -1205,3 +1205,47 @@ def test_job_config_preserves_explicit_clip_range_and_upload_fingerprint_dedupe(
         assert matched["job_id"] == j_up1["job_id"]
     finally:
         repo.close()
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_clip_leases_isolate_siblings_and_expire_independently(atomic_job, startup):
+    repo, job_id = atomic_job
+    repo.update_analysis_status(job_id, "completed")
+    repo.upsert_job_clip(job_id, None, {
+        "clip_id": "clip_02", "video_key": "", "subtitle_key": "", "render_status": "draft",
+    })
+
+    def enqueue(clip_id):
+        return repo.enqueue_clip_rerender_atomic(
+            job_id, clip_id, lambda job, clip: (clip["overrides"], "renderer")
+        )[1]
+
+    first = enqueue("clip_01")
+    second = enqueue("clip_02")
+    first_claim = repo.claim_next_queue_item()
+    second_claim = repo.claim_next_queue_item()
+    assert first_claim["queue_id"] == first["queue_id"]
+    assert second_claim["queue_id"] == second["queue_id"]
+    assert first_claim["lease_token"] != second_claim["lease_token"]
+    assert repo.get_job(job_id)["lease_token"] is None
+
+    followup = enqueue("clip_01")
+    assert repo.claim_next_queue_item() is None
+    with repo._connect() as conn:
+        conn.execute(
+            "UPDATE job_queue SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE queue_id = %s",
+            (first["queue_id"],),
+        )
+    if startup:
+        repo.recover_orphaned_jobs()
+    else:
+        assert job_id in repo.reconcile_stale_jobs(stale_after_sec=60)
+
+    assert not repo.verify_queue_lease(first["queue_id"], first_claim["lease_token"])
+    assert not repo.renew_clip_lease(first["queue_id"], first_claim["lease_token"], 60)
+    assert repo.renew_clip_lease(second["queue_id"], second_claim["lease_token"], 60)
+    assert repo.get_export_inputs(first["export_id"])["error_code"] == "lease_expired"
+    assert repo.get_export_inputs(second["export_id"])["status"] == "exporting"
+    assert repo.get_job_clip(job_id, "clip_01")["render_status"] == "rendering"
+    assert repo.get_job(job_id)["analysis_status"] == "completed"
+    assert repo.claim_next_queue_item()["queue_id"] == followup["queue_id"]

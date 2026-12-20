@@ -507,6 +507,8 @@ def test_review_mode_pauses_at_block_3_and_resumes_plus_cancel_and_queue(
         assert pdata["status"] == "awaiting_selection"
         assert pdata["blocks"][2]["status"] == "completed"
         assert pdata["blocks"][3]["status"] == "pending"
+        assert pdata["analysis_status"] == "completed"
+        assert pdata["export_summary"]["draft"] == 1
 
         resumed = client.post(
             f"/api/jobs/{job_id}/select-clips",
@@ -517,6 +519,13 @@ def test_review_mode_pauses_at_block_3_and_resumes_plus_cancel_and_queue(
         assert rdata["status"] == "completed"
         assert rdata["job_config"]["selected_clip_ids"] == ["clip_01"]
         assert all(b["status"] == "completed" for b in rdata["blocks"])
+        clip, = rdata["clips"]
+        assert clip["latest_export"]["status"] == "exported"
+        assert clip["head_revision_id"] == clip["exported_revision_id"] == clip["revision_id"]
+        assert clip["has_unrendered_edits"] is False
+        editor = client.get(f"/api/jobs/{job_id}/clips/clip_01/editor").json()
+        assert editor["latest_export"] == clip["latest_export"]
+        assert editor["analysis_status"] == "completed"
 
         res2 = client.post(
             "/api/jobs",
@@ -1090,23 +1099,7 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
                 ):
                     executed_calls.append((tuple(block_names), ctx.target_clip_id))
                     await gate.wait()
-                    manifest = RenderManifestArtifact.model_validate(
-                        storage.read_json(ctx.job_id, "06_render_manifest.json")
-                    )
-                    ctx.workspace.resolve_artifact_path("clips_out/clip_01.mp4").write_bytes(b"out-01-v2")
-                    manifest.outputs = [
-                        RenderedClipItem(
-                            clip_id="clip_01",
-                            subtitle_path="clips_out/clip_01.ass",
-                            output_path="clips_out/clip_01.mp4",
-                            duration_sec=10.0,
-                            file_size_bytes=999,
-                        )
-                        if o.clip_id == "clip_01"
-                        else o
-                        for o in manifest.outputs
-                    ]
-                    storage.write_json(ctx.job_id, "06_render_manifest.json", manifest)
+                    _stage_test_render(ctx, storage, size=999)
 
                 app.state.runner.compute.execute_media_batch = _controlled_media_batch  # type: ignore[method-assign]
 
@@ -1118,7 +1111,7 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
                     )
                     assert rr.status_code == 202
                     rr_body = rr.json()
-                    assert rr_body["status"] == "completed"
+                    assert rr_body["status"] == "running"
                     by_id = {c["clip_id"]: c for c in rr_body["clips"]}
                     assert by_id["clip_01"]["render_status"] == "rendering"
                     assert by_id["clip_02"]["render_status"] == "ready"
@@ -1150,11 +1143,7 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
 
                 async def _controlled_media_batch2(*args, **kwargs):
                     await gate2.wait()
-                    ctx = args[1]
-                    manifest = RenderManifestArtifact.model_validate(
-                        args[3].read_json(ctx.job_id, "06_render_manifest.json")
-                    )
-                    args[3].write_json(ctx.job_id, "06_render_manifest.json", manifest)
+                    _stage_test_render(args[1], args[3], size=999)
 
                 app.state.runner.compute.execute_media_batch = _controlled_media_batch2  # type: ignore[method-assign]
                 rr2 = await client.post(f"/api/jobs/{job_id}/clips/clip_01/rerender")
@@ -1982,7 +1971,7 @@ def test_rerender_rechecks_completed_status_after_locking_job(atomic_api_job, mo
             assert precheck_done.wait(10)
         response = rerender.result(timeout=10)
     assert response.status_code == 409
-    assert "requires the parent job to be completed" in response.json()["detail"]
+    assert "requires completed source analysis" in response.json()["detail"]
     assert runner.repo.get_job_clip(job_id, "clip_01") == original
     assert runner.repo.count_queue_metrics() == {"queued_jobs": 0, "active_jobs": 0}
 
@@ -2055,7 +2044,7 @@ def test_rerender_loads_artifacts_before_transaction_and_drains_after_commit(ato
     monkeypatch.setattr(runner, "drain_queue_once", check_drained)
     response = TestClient(app, cookies=app.state._test_auth_cookies).post(f"/api/jobs/{job_id}/clips/clip_01/rerender", json={"framing_mode": "fit_blur"})
     assert response.status_code == 202
-    assert response.json()["status"] == "completed"
+    assert response.json()["status"] == "running"
     assert response.json()["clips"][0]["render_status"] == "rendering"
     assert response.json()["clips"][0]["overrides"]["framing_mode"] == "fit_blur"
     drained.assert_called_once_with()
@@ -2066,12 +2055,25 @@ def _render_manifest(clip_id):
         "renderer_adapter": "test",
         "outputs": [{
             "clip_id": clip_id,
-            "subtitle_path": "clips_out/render.ass",
-            "output_path": "clips_out/render.mp4",
+            "subtitle_path": f"output/{clip_id}.ass",
+            "output_path": f"output/{clip_id}.mp4",
             "duration_sec": 4.0,
             "file_size_bytes": 128,
         }],
     }
+
+
+def _stage_test_render(ctx, storage, *, size=128):
+    manifest = _render_manifest(ctx.target_clip_id)
+    output = manifest["outputs"][0]
+    output["file_size_bytes"] = size
+    for key in ("output_path", "subtitle_path"):
+        rel = output[key]
+        path = ctx.workspace.resolve_artifact_path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"rendered clip")
+        storage.save_file(ctx.job_id, rel, path)
+    storage.write_json(ctx.job_id, "06_render_manifest.json", manifest)
 
 
 def _job_queue_rows(repo, job_id):
@@ -2082,18 +2084,23 @@ def _job_queue_rows(repo, job_id):
 
 
 @pytest.mark.parametrize("manifest, message", [
-    ("missing", "missing after rerendering clip 'clip_01'"),
-    ("corrupt", "Invalid render manifest '06_render_manifest.json' for clip 'clip_01'"),
+    ("missing", "missing after exporting clip 'clip_01'"),
+    ("corrupt", "Invalid manifest '06_render_manifest.json' for clip 'clip_01'"),
     ("other", "missing output entry for clip 'clip_01'"),
 ])
 def test_rerender_manifest_failure_is_persisted_and_broadcast(atomic_api_job, monkeypatch, manifest, message):
     _, runner, job_id = atomic_api_job
     name = "06_render_manifest.json"
-    if manifest == "corrupt":
-        runner._build_workspace(job_id).resolve_artifact_path(name).write_text("{", encoding="utf-8")
-    elif manifest == "other":
-        runner.storage.write_json(job_id, name, _render_manifest("clip_02"))
-    monkeypatch.setattr(runner.compute, "execute_media_batch", AsyncMock())
+
+    async def compute(_blocks, ctx, _registry, storage, **_kwargs):
+        if manifest == "corrupt":
+            path = ctx.workspace.resolve_artifact_path(name)
+            path.write_text("{", encoding="utf-8")
+            storage.save_file(job_id, name, path)
+        elif manifest == "other":
+            storage.write_json(job_id, name, _render_manifest("clip_02"))
+
+    monkeypatch.setattr(runner.compute, "execute_media_batch", compute)
 
     async def run():
         events = runner.subscribe(job_id)
@@ -2128,8 +2135,9 @@ def test_patch_and_followup_during_inflight_rerender(atomic_api_job, monkeypatch
             presets.append(ctx.clip_overrides.subtitle_preset)
             started[index].set()
             await release[index].wait()
-            storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+            _stage_test_render(ctx, storage)
 
+        monkeypatch.setattr(runner, "_prepare_clip_attempt", lambda *_args: (("renderer",), False))
         monkeypatch.setattr(runner.compute, "execute_media_batch", render)
         events = runner.subscribe(job_id)
         async with httpx.AsyncClient(
@@ -2149,21 +2157,16 @@ def test_patch_and_followup_during_inflight_rerender(atomic_api_job, monkeypatch
             while not events.empty():
                 assert events.get_nowait()["clips"][0]["render_status"] == "rendering"
             assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["completed", "claimed"]
-            # Commit one last editor PATCH after the worker has built its manifest summary.
-            upsert = runner.repo.upsert_job_clip
-
-            def patch_before_upsert(*args, **kwargs):
-                response = TestClient(app, cookies=app.state._test_auth_cookies).patch(url, json={"framing_mode": "fit_blur"})
-                assert response.status_code == 200
-                return upsert(*args, **kwargs)
-
-            monkeypatch.setattr(runner.repo, "upsert_job_clip", patch_before_upsert)
+            # Commit one more edit while the follow-up renders its frozen revision.
+            edited = await client.patch(url, json={"framing_mode": "fit_blur"})
+            assert edited.status_code == 200
             release[1].set()
             await asyncio.gather(*runner._active_tasks)
         clip = runner.repo.get_job_clip(job_id, "clip_01")
         assert clip["render_status"] == "ready"
         assert clip["overrides"]["subtitle_preset"] == "clean_karaoke"
         assert clip["overrides"]["framing_mode"] == "fit_blur"
+        assert clip["has_unrendered_edits"] is True
         assert [r["status"] for r in _job_queue_rows(runner.repo, job_id)] == ["completed", "completed"]
 
     asyncio.run(run())
@@ -2215,7 +2218,8 @@ def test_sync_execution_wakes_dispatcher_after_unlock(atomic_api_job, monkeypatc
     _, runner, job_id = atomic_api_job
     other = "job_sync"
     runner.repo.create_job(job_id=other, source_type="uploaded_media", source_uri="other.mp4",
-                           title="Sync", block_defaults=runner.registry.list_blocks())
+                           title="Sync", block_defaults=runner.registry.list_blocks(),
+                           job_config={"process_mode": "review"})
 
     async def run():
         started, release = asyncio.Event(), asyncio.Event()
@@ -2226,11 +2230,21 @@ def test_sync_execution_wakes_dispatcher_after_unlock(atomic_api_job, monkeypatc
                 await release.wait()
                 if fail:
                     raise RuntimeError("sync compute failed")
+                if method == "run_all":
+                    from app.blocks.stubs import StubIngestorAdapter, StubTranscriberAdapter
+
+                    StubIngestorAdapter().run(ctx)
+                    StubTranscriberAdapter().run(ctx)
+                    plan = StubCuratorAdapter().run(ctx)
+                    storage.write_json(ctx.job_id, "03_clips_plan.json", plan)
+                    kwargs["on_block_start"]("curator")
+                    kwargs["on_block_complete"]("curator")
             else:
                 assert not runner._lock.locked()
                 assert other not in runner._live_job_counts
-                storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+                _stage_test_render(ctx, storage)
 
+        monkeypatch.setattr(runner, "_prepare_clip_attempt", lambda *_args: (("renderer",), False))
         monkeypatch.setattr(runner.compute, "execute_media_batch", compute)
         monkeypatch.setattr(runner.compute, "execute_block", compute)
         work = runner.run_block(other, "ingestor") if method == "run_block" else runner.run_all(other)
@@ -2277,6 +2291,7 @@ def test_queue_reservations_track_backlog_and_compute_entry(tmp_path, monkeypatc
     jobs = {f"job_{i}": {
         "job_id": f"job_{i}", "status": "queued", "title": "queued job",
         "source_type": "uploaded_media", "source_uri": "input.mp4", "blocks": [],
+        "job_config": {"process_mode": "review"},
     } for i in range(4)}
     backlog = [{"job_id": jid, "queue_id": f"q_{jid}"} for jid in jobs]
     repo.claim_next_queue_item.side_effect = lambda: backlog.pop(0) if backlog else None
@@ -2295,6 +2310,17 @@ def test_queue_reservations_track_backlog_and_compute_entry(tmp_path, monkeypatc
             compute.active_sandboxes += 1
             try:
                 await finish.wait()
+                ctx, storage = args[1], args[3]
+                storage.write_json(ctx.job_id, "03_clips_plan.json", {
+                    "provider": "stub",
+                    "model": "stub",
+                    "clips": [{
+                        "clip_id": "clip_01", "title": "Clip 1", "hook": "Hook",
+                        "start": 0.0, "end": 10.0, "segment_ids": ["S001"],
+                        "virality_score": 90,
+                        "spans": [{"start": 0.0, "end": 10.0, "segment_ids": ["S001"]}],
+                    }]
+                })
             finally:
                 compute.active_sandboxes -= 1
 
@@ -2601,23 +2627,24 @@ def test_cancelled_claim_cannot_start_after_erase(tmp_path, monkeypatch):
         runner.repo.close()
 
 
-def test_completed_rerender_remains_live_during_final_billing_settlement(atomic_api_job, monkeypatch):
+def test_completed_rerender_remains_live_during_attempt_cleanup(atomic_api_job, monkeypatch):
     app, runner, job_id = atomic_api_job
     cookies = app.state._test_auth_cookies
     client = TestClient(app, cookies=cookies)
     entered, release = threading.Event(), threading.Event()
-    original = runner.repo.settle_billing
+    original = runner.storage.cleanup_attempt_artifacts
 
-    def settle_barrier(jid, *args, **kwargs):
+    def cleanup_barrier(jid, *args, **kwargs):
         entered.set()
         assert release.wait(5)
         return original(jid, *args, **kwargs)
 
-    async def compute(*_args, **_kwargs):
-        runner.storage.write_json(job_id, "06_render_manifest.json", _render_manifest("clip_01"))
+    async def compute(_blocks, ctx, _registry, storage, **_kwargs):
+        _stage_test_render(ctx, storage)
 
+    monkeypatch.setattr(runner, "_prepare_clip_attempt", lambda *_args: (("renderer",), False))
     monkeypatch.setattr(runner.compute, "execute_media_batch", compute)
-    monkeypatch.setattr(runner.repo, "settle_billing", settle_barrier)
+    monkeypatch.setattr(runner.storage, "cleanup_attempt_artifacts", cleanup_barrier)
     runner.request_clip_rerender(job_id, "clip_01", lambda _job, clip: (clip["overrides"], "renderer"))
     claim = runner.repo.claim_next_queue_item()
     with ThreadPoolExecutor() as pool:
@@ -2625,8 +2652,6 @@ def test_completed_rerender_remains_live_during_final_billing_settlement(atomic_
         try:
             assert entered.wait(5)
             assert runner.repo.get_job(job_id)["status"] == "completed"
-            # Make every persisted status terminal while the worker is still settling its charge.
-            runner.repo.complete_queue_item(claim["queue_id"])
             response = _delete_account(client)
             assert response.status_code == 409
             assert response.json() == {"detail": "account_has_active_jobs"}

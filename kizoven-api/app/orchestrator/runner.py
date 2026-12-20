@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import os
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator
 
-from app.billing.errors import InsufficientCreditsError
-from app.billing.pricing import analysis_cost, render_cost, rerender_cost
-from app.billing.store import BillingStore, Connection
 from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
 from app.blocks.ingestor import JobCancelledError as IngestCancelledError
 from app.compute.adapter import (
     ComputeAdapter,
+    E2BSandboxComputeAdapter,
     LocalComputeAdapter,
+    SANDBOX_APP_DIR,
     SANDBOX_MEDIA_BATCH_BLOCKS,
+    _parse_worker_result,
     drain_on_cancel,
 )
 from app.config import Settings
-from app.contracts.errors import enrich_error_fields
+from app.contracts.errors import classify_error, enrich_error_fields
 from app.contracts.schemas import (
     BLOCK_ORDER,
     ClipOverrides,
@@ -35,15 +37,189 @@ from app.contracts.schemas import (
     RenderManifestArtifact,
     TranscriptArtifact,
     apply_clip_trim_overrides,
+    total_spans_duration,
 )
-from app.contracts.workspace import JobWorkspace
-from app.storage.adapter import LocalStorageAdapter, StorageAdapter, build_object_key
-from app.storage.db import (
-    JobLeaseLostError,
-    JobRecordNotFoundError,
-    JobRepository,
-    JobStateConflictError,
+from app.contracts.workspace import JobWorkspace, extract_upload_filename
+from app.storage.adapter import (
+    LocalStorageAdapter,
+    R2StorageAdapter,
+    StorageAdapter,
+    build_attempt_rel_path,
+    build_object_key,
+    create_storage_adapter,
 )
+# The sandbox entry point runs on the existing media-only image.
+if __name__ != "__main__":
+    from app.billing.errors import InsufficientCreditsError
+    from app.billing.pricing import analysis_cost, render_cost, rerender_cost
+    from app.billing.store import BillingStore, Connection
+    from app.storage.db import (
+        JobLeaseLostError,
+        JobRecordNotFoundError,
+        JobRepository,
+        JobStateConflictError,
+    )
+
+
+EXPORT_MANIFESTS = {
+    "clip_fetcher": ("04_clips_raw.json", "clips", RawClipsArtifact),
+    "reframer": ("04_crop_plan.json", "plans", CropPlanArtifact),
+    "renderer": ("06_render_manifest.json", "outputs", RenderManifestArtifact),
+}
+
+
+class AttemptStorage:
+    """Route writes to attempt staging and read unchanged prerequisites from the parent job."""
+
+    def __init__(self, storage: StorageAdapter, token: str, *, analysis: bool = False) -> None:
+        self.storage = storage
+        self.token = token
+        self.backend_name = storage.backend_name
+        self.analysis = analysis
+        self.staged_files: set[str] = set()
+
+    def can_stage(self, rel: str) -> bool:
+        if self.analysis:
+            return not rel.startswith(("uploads/", "_raw_audio."))
+        return rel.startswith(("clips_raw/", "output/")) or rel in {
+            manifest[0] for manifest in EXPORT_MANIFESTS.values()
+        }
+
+    def _read_path(self, job_id: str, rel: str) -> str:
+        staged = build_attempt_rel_path(self.token, rel)
+        if self.storage.exists(job_id, staged):
+            return staged
+        if rel in {manifest[0] for manifest in EXPORT_MANIFESTS.values()} or rel.startswith("output/"):
+            return staged
+        if rel.startswith("uploads/") and not self.storage.exists(job_id, rel):
+            return rel.removeprefix("uploads/")
+        return rel
+
+    def exists(self, job_id: str, rel: str) -> bool:
+        return self.storage.exists(job_id, self._read_path(job_id, rel))
+
+    def read_json(self, job_id: str, rel: str) -> Any:
+        return self.storage.read_json(job_id, self._read_path(job_id, rel))
+
+    def fetch_file(self, job_id: str, rel: str, dest: Path) -> Path:
+        return self.storage.fetch_file(job_id, self._read_path(job_id, rel), dest)
+
+    def write_json(self, job_id: str, rel: str, data: Any) -> str:
+        key = self.storage.stage_attempt_json(job_id, self.token, rel, data)
+        self.staged_files.add(rel)
+        return key
+
+    def save_file(self, job_id: str, rel: str, source: Path) -> str:
+        if not self.can_stage(rel):
+            return rel
+        key = self.storage.stage_attempt_file(job_id, self.token, rel, source)
+        self.staged_files.add(rel)
+        return key
+
+
+def run_sandbox_attempt() -> None:
+    """Execute a staged block using the existing sandbox worker."""
+    from app.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_block
+    from app.config import get_settings
+
+    env = os.environ
+    token = env["AUTOCLIPPER_EXPORT_LEASE"]
+    settings = get_settings()
+    storage = AttemptStorage(
+        create_storage_adapter(settings), token, analysis=env["AUTOCLIPPER_STAGE_ANALYSIS"] == "1"
+    )
+    workspace_root = Path("/tmp/workspace/attempts") / token
+    job_id = env["AUTOCLIPPER_JOB_ID"]
+    block = env["AUTOCLIPPER_BLOCK"]
+    raw_overrides = env.get("AUTOCLIPPER_CLIP_OVERRIDES_JSON")
+    overrides = ClipOverrides.model_validate_json(raw_overrides) if raw_overrides else None
+    if block == "clip_fetcher" and storage.exists(job_id, "04_clips_raw.json"):
+        raw = RawClipsArtifact.model_validate(storage.read_json(job_id, "04_clips_raw.json"))
+        ws = JobWorkspace(workspace_root, job_id)
+        for item in raw.clips:
+            if storage.exists(job_id, item.raw_path):
+                storage.fetch_file(job_id, item.raw_path, ws.resolve_artifact_path(item.raw_path))
+    result = execute_sandbox_block(
+        job_id=job_id,
+        block_name=block,
+        source_type=env["AUTOCLIPPER_SOURCE_TYPE"],
+        source_uri=env["AUTOCLIPPER_SOURCE_URI"],
+        title=env["AUTOCLIPPER_TITLE"] or None,
+        min_clip_sec=float(env["AUTOCLIPPER_MIN_CLIP_SEC"]),
+        max_clip_sec=float(env["AUTOCLIPPER_MAX_CLIP_SEC"]),
+        job_config=JobConfig.model_validate_json(env["AUTOCLIPPER_JOB_CONFIG_JSON"]),
+        workspace_root=workspace_root,
+        target_clip_id=env.get("AUTOCLIPPER_TARGET_CLIP_ID"),
+        clip_overrides=overrides,
+        allow_source_cache=False,
+        billing_keys=json.loads(env.get("AUTOCLIPPER_BILLING_KEYS_JSON", "{}")),
+        settings=settings,
+        storage=storage,
+    )
+    print(f"{RESULT_MARKER}{json.dumps(result)}", flush=True)
+
+
+class StagedSandboxComputeAdapter(E2BSandboxComputeAdapter):
+    """Reuse the E2B compute lifecycle while staging writes inside the existing sandbox image."""
+
+    def __init__(self, compute: E2BSandboxComputeAdapter) -> None:
+        super().__init__(
+            api_key=compute.api_key, template_id=compute.template_id, timeout_sec=compute.timeout_sec,
+            max_active_sandboxes=compute.max_sandboxes, fetcher_execution_mode=compute.fetcher_execution_mode,
+            settings=compute._settings, sandbox_factory=compute._sandbox_factory,
+        )
+        self._export_sandboxes: dict[str, tuple[str, Any]] = {}
+
+    def _run_block_inside_sandbox(
+        self, sbx: Any, block_name: str, ctx: BlockContext, cfg: Settings, storage: StorageAdapter,
+        *, command_timeout_sec: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(storage, AttemptStorage):
+            return super()._run_block_inside_sandbox(
+                sbx, block_name, ctx, cfg, storage, command_timeout_sec=command_timeout_sec
+            )
+        envs = self._build_sandbox_envs(ctx, cfg, storage)
+        envs.update(
+            AUTOCLIPPER_EXPORT_LEASE=storage.token, AUTOCLIPPER_JOB_ID=ctx.job_id,
+            AUTOCLIPPER_BLOCK=block_name, AUTOCLIPPER_STAGE_ANALYSIS="1" if storage.analysis else "0",
+        )
+        with self._sandbox_lock:
+            self._export_sandboxes[storage.token] = (ctx.job_id, sbx)
+        try:
+            result = sbx.commands.run(
+                "python3 -m app.orchestrator.runner",
+                cwd=SANDBOX_APP_DIR, envs=envs,
+                timeout=float(max(self.timeout_sec, command_timeout_sec or 0, 600)),
+            )
+        finally:
+            with self._sandbox_lock:
+                self._export_sandboxes.pop(storage.token, None)
+        stdout = getattr(result, "stdout", "") or ""
+        if getattr(result, "exit_code", 0):
+            detail = (getattr(result, "stderr", "") or stdout).strip()[-600:]
+            raise RuntimeError(f"E2B block '{block_name}' failed: {detail}")
+        parsed = _parse_worker_result(stdout)
+        if parsed is None:
+            raise RuntimeError(f"E2B block '{block_name}' returned no result")
+        if storage.analysis:
+            storage.staged_files.update(
+                rel for rel in parsed.get("artifacts", []) if storage.can_stage(rel)
+            )
+        return parsed
+
+    def cancel_export(self, token: str) -> None:
+        with self._sandbox_lock:
+            running = self._export_sandboxes.get(token)
+        if running is not None:
+            self._terminate_sandbox(running[1])
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self._sandbox_lock:
+            siblings = [sbx for jid, sbx in self._export_sandboxes.values() if jid == job_id]
+        cancelled = super().cancel_job(job_id)
+        for sbx in siblings:
+            cancelled = self._terminate_sandbox(sbx) or cancelled
+        return cancelled
 
 
 def _valid_positive_duration(value: Any) -> float | None:
@@ -100,6 +276,8 @@ class JobRunner:
         self.registry = registry
         self.jobs_dir = Path(jobs_dir)
         self.storage = storage or LocalStorageAdapter(self.jobs_dir)
+        if type(compute) is E2BSandboxComputeAdapter:
+            compute = StagedSandboxComputeAdapter(compute)
         self.compute = compute or LocalComputeAdapter(max_concurrent=1)
         self._stale_after_sec = max(60, int(stale_after_sec))
         self._lease_ttl_sec = max(
@@ -345,7 +523,27 @@ class JobRunner:
                 enrich_error_fields(c_copy, str(c_copy["render_error"]))
             enriched_clips.append(c_copy)
         enriched["clips"] = enriched_clips
+        enriched["export_summary"] = self.export_summary(enriched_clips)
+        if (
+            enriched.get("status") == "awaiting_selection"
+            and (enriched.get("telemetry") or {}).get("auto_export_paused_reason") == "insufficient_credits"
+        ):
+            enriched["error_code"] = "insufficient_credits"
         return enriched
+
+    @staticmethod
+    def export_summary(clips: list[dict[str, Any]]) -> dict[str, int]:
+        summary = dict.fromkeys(("draft", "queued", "exporting", "exported", "failed", "cancelled"), 0)
+        legacy_statuses = {"ready": "exported", "rendering": "exporting"}
+        for clip in clips:
+            status = clip.get("render_status", "ready")
+            latest = clip.get("latest_export")
+            if latest and status == "rendering":
+                status = latest["status"]
+            status = legacy_statuses.get(status, status)
+            if status in summary:
+                summary[status] += 1
+        return {"total": len(clips), **summary}
 
     def subscribe(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
         """Register an SSE subscriber with the event loop that owns its queue."""
@@ -517,8 +715,15 @@ class JobRunner:
             action.startswith("run_block:") and action.split(":", 1)[1] in BLOCK_ORDER
         ):
             raise UnknownBlockError(f"Unknown job action: {action}")
-        with self.job_activity(job_id, user_id=user_id) as job:
-            self._check_credit_preflight(job)
+        with self.job_activity(job_id, user_id=user_id):
+            job = self.repo.get_job(job_id)
+            assert job is not None
+            if action == "run_all" and job.get("analysis_status") == "completed" and (
+                job["status"] in ("completed", "awaiting_selection", "running", "cancelled")
+            ):
+                return self.enrich_job(job)
+            if job.get("analysis_status") != "completed":
+                self._check_credit_preflight(job)
             self._enforce_user_active_limit(job)
             try:
                 self.repo.enqueue_job(job_id, action=action)
@@ -533,25 +738,9 @@ class JobRunner:
     def enqueue_clip_rerender(
         self, job_id: str, clip_id: str, start_block: str
     ) -> dict[str, Any]:
-        """Enqueue a non-destructive single-clip re-render without mutating `jobs.status`."""
-        if start_block not in ("clip_fetcher", "reframer", "renderer"):
-            raise UnknownBlockError(f"Unsupported clip rerender start block: {start_block}")
-        job = self.repo.get_job(job_id)
-        if job is None:
-            raise JobNotFoundError(f"Job not found: {job_id}")
-        try:
-            self.repo.enqueue_job(
-                job_id,
-                action=f"rerender_clip:{clip_id}:{start_block}",
-                preserve_job_status=True,
-            )
-        except JobRecordNotFoundError as exc:
-            raise JobNotFoundError(str(exc)) from exc
-        snapshot = self._broadcast(job_id)
-        if snapshot is None:
-            raise JobNotFoundError(f"Job not found: {job_id}")
-        self._ensure_dispatcher_awake()
-        return snapshot
+        return self.request_clip_rerender(
+            job_id, clip_id, lambda _job, clip: (clip["overrides"], start_block)
+        )
 
     def request_clip_rerender(
         self,
@@ -844,6 +1033,9 @@ class JobRunner:
 
         try:
             with self.job_activity(job_id, claim=item):
+                if item.get("export_id") is not None:
+                    await self._run_clip_export(item, on_compute_enter=on_compute_enter)
+                    return
                 async with self._lease_heartbeat(job_id, lease_token, queue_id=queue_id):
                     try:
                         if self._is_cancelled(job_id):
@@ -903,12 +1095,12 @@ class JobRunner:
                                     self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
                     self._broadcast(job_id)
         except JobNotFoundError:
-            if lease_token is not None:
+            if lease_token is not None and item.get("export_id") is None:
                 with suppress(Exception):
                     self.repo.release_job_lease(job_id, lease_token)
             return
         finally:
-            if lease_token is not None:
+            if lease_token is not None and item.get("export_id") is None:
                 with suppress(Exception):
                     self.repo.release_job_lease(job_id, lease_token)
             if on_slot_release is not None:
@@ -955,7 +1147,8 @@ class JobRunner:
 
         try:
             with self.job_activity(job_id, user_id=user_id) as job:
-                self._check_credit_preflight(job)
+                if job.get("analysis_status") != "completed":
+                    self._check_credit_preflight(job)
                 self._enforce_user_active_limit(job)
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
@@ -976,7 +1169,8 @@ class JobRunner:
         """Run all 6 Lego blocks synchronously under the worker lock and PostgreSQL job lease."""
         try:
             with self.job_activity(job_id, user_id=user_id) as job:
-                self._check_credit_preflight(job)
+                if job.get("analysis_status") != "completed":
+                    self._check_credit_preflight(job)
                 self._enforce_user_active_limit(job)
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
@@ -984,7 +1178,7 @@ class JobRunner:
                     lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
                     try:
                         async with self._lease_heartbeat(job_id, lease_token):
-                            return await self._run_pipeline_internal(job_id, start_from=start_from)
+                            return await self._run_pipeline_internal(job_id, start_from=start_from, inline=True)
                     finally:
                         if lease_token is not None:
                             self.repo.release_job_lease(job_id, lease_token)
@@ -1001,6 +1195,8 @@ class JobRunner:
         job = self.repo.get_job(job_id)
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
+        if block_name in BLOCK_ORDER[:3] and job.get("analysis_status") == "completed":
+            return self.enrich_job(job)
         await self._execute_single_block(job, block_name, on_compute_enter=on_compute_enter)
         if not self._is_cancelled(job_id):
             self._verify_active_lease(job_id)
@@ -1029,6 +1225,7 @@ class JobRunner:
                     continue
                 if (
                     ov.subtitle_preset is not None
+                    or ov.subtitle_style is not None
                     or ov.framing_mode is not None
                     or ov.output_resolution is not None
                     or ov.trim_start_sec is not None
@@ -1044,12 +1241,18 @@ class JobRunner:
         *,
         start_from: str = "ingestor",
         on_compute_enter: Callable[[], None] | None = None,
+        inline: bool = False,
     ) -> dict[str, Any]:
         job = self.repo.get_job(job_id)
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
 
         cfg = JobConfig.model_validate(job.get("job_config") or {})
+        if start_from == "ingestor" and job.get("analysis_status") == "completed":
+            if job["status"] in ("completed", "awaiting_selection") or any(
+                clip.get("latest_export") for clip in job.get("clips", [])
+            ):
+                return self.enrich_job(job)
         self.repo.update_job_status(job_id, "running", unless_cancelled=True)
         self.repo.update_job_telemetry(
             job_id, {"compute_backend": self.compute.backend_name}
@@ -1101,22 +1304,36 @@ class JobRunner:
                         )
                     if not self._should_stop_compute(job_id):
                         self._persist_job_clips_summary(job)
-        elif start_from == "ingestor" and cfg.process_mode == "review":
-            # Review Mode: execute Blocks 1..3 in 1 session, then release sandbox & pause
-            await self._execute_media_batch_blocks(
-                job, ("ingestor", "transcriber", "curator"), on_compute_enter=on_compute_enter
-            )
-            if not self._is_cancelled(job_id):
-                self._verify_active_lease(job_id)
-                self.repo.update_job_status(job_id, "awaiting_selection", unless_cancelled=True)
-                snapshot = self._broadcast(job_id)
-                assert snapshot is not None
-                return snapshot
         elif start_from == "ingestor":
-            # Auto Mode: 1 Job = 1 VM Sandbox across all 6 blocks
-            await self._execute_media_batch_blocks(
-                job, BLOCK_ORDER, on_compute_enter=on_compute_enter
-            )
+            if job.get("analysis_status") != "completed":
+                self.repo.update_analysis_status(job_id, "running")
+                await self._execute_media_batch_blocks(
+                    job, BLOCK_ORDER[:3], on_compute_enter=on_compute_enter, stage_analysis=True
+                )
+            if not self._is_cancelled(job_id):
+                token = self._verify_active_lease(job_id)
+                if job.get("analysis_status") == "completed":
+                    plan = self._seed_analysis_drafts(job_id)
+                else:
+                    plan = ClipsPlanArtifact.model_validate(self.storage.read_json(job_id, "03_clips_plan.json"))
+                if cfg.process_mode == "review":
+                    self.repo.update_job_status(job_id, "awaiting_selection", unless_cancelled=True)
+                else:
+                    limit = plan.target_max_clips or cfg.max_clips or len(plan.clips)
+                    try:
+                        queue_ids = self.repo.select_clips_for_render(
+                            job_id, [clip.clip_id for clip in plan.clips[:limit]],
+                            lambda resolution: render_cost(resolution, self.settings),
+                            auto=True, lease_token=token,
+                        )
+                    except InsufficientCreditsError:
+                        self.repo.pause_auto_export(job_id)
+                    else:
+                        if inline:
+                            await self._render_exports_inline(job_id, queue_ids, token)
+            snapshot = self._broadcast(job_id)
+            assert snapshot is not None
+            return snapshot
         else:
             start_idx = BLOCK_ORDER.index(start_from) if start_from in BLOCK_ORDER else 0
             await self._execute_media_batch_blocks(
@@ -1132,6 +1349,28 @@ class JobRunner:
         assert snapshot is not None
         return snapshot
 
+    def _seed_analysis_drafts(self, job_id: str) -> ClipsPlanArtifact:
+        plan = ClipsPlanArtifact.model_validate(self.storage.read_json(job_id, "03_clips_plan.json"))
+        peaks = []
+        if self.storage.exists(job_id, "01_meta.json"):
+            meta = self.storage.read_json(job_id, "01_meta.json")
+            peaks = meta.get("heatmap_peaks") or []
+        drafts = [
+            {
+                "clip_id": clip.clip_id, "title": clip.title, "hook": clip.hook,
+                "reason": clip.reason, "virality_score": clip.virality_score,
+                "duration_sec": total_spans_duration(clip.spans),
+                "social_caption": clip.social_caption, "hashtags": clip.hashtags,
+                "is_heatmap_peak": any(
+                    max(span.start, peak["start_time"]) < min(span.end, peak["end_time"])
+                    for span in clip.spans for peak in peaks
+                ),
+            }
+            for clip in plan.clips
+        ]
+        self.repo.seed_analysis_drafts(job_id, drafts, self._verify_active_lease(job_id))
+        return plan
+
     def _build_context(
         self,
         job: dict[str, Any],
@@ -1139,9 +1378,13 @@ class JobRunner:
         *,
         target_clip_id: str | None = None,
         clip_overrides: ClipOverrides | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> BlockContext:
         cfg = JobConfig.model_validate(job.get("job_config") or {})
-        saved_overrides = self._load_saved_clip_overrides(job["job_id"])
+        saved_overrides = (
+            {} if target_clip_id is not None and clip_overrides is not None
+            else self._load_saved_clip_overrides(job["job_id"])
+        )
         effective_overrides = clip_overrides
         if target_clip_id is not None and effective_overrides is None:
             effective_overrides = saved_overrides.get(target_clip_id)
@@ -1157,7 +1400,7 @@ class JobRunner:
             "job_config": cfg,
             "target_clip_id": target_clip_id,
             "clip_overrides": effective_overrides,
-            "cancel_check": lambda: self._should_stop_compute(job["job_id"]),
+            "cancel_check": cancel_check or (lambda: self._should_stop_compute(job["job_id"])),
         }
         ctx_fields = getattr(BlockContext, "__dataclass_fields__", {})
         if "attempt_token" in ctx_fields:
@@ -1173,6 +1416,8 @@ class JobRunner:
         job_id = job["job_id"]
         telemetry_patch: dict[str, Any] = {"compute_backend": self.compute.backend_name}
 
+        if block_name == "ingestor":
+            self.repo.seal_source(job_id)
         if block_name == "ingestor" and not job.get("title"):
             if self.storage.exists(job_id, "01_meta.json"):
                 meta = MetaArtifact.model_validate(
@@ -1190,6 +1435,7 @@ class JobRunner:
                 pass
 
         if block_name == "curator" and self.storage.exists(job_id, "03_clips_plan.json"):
+            self._seed_analysis_drafts(job_id)
             try:
                 plan = ClipsPlanArtifact.model_validate(
                     self.storage.read_json(job_id, "03_clips_plan.json")
@@ -1306,8 +1552,6 @@ class JobRunner:
                 "render_status": "ready",
                 "render_error": None,
             }
-            if target_clip_id is None:
-                row["overrides"] = existing.get("overrides") or {}
             if existing.get("created_at"):
                 row["created_at"] = existing["created_at"]
             rows.append(row)
@@ -1319,27 +1563,286 @@ class JobRunner:
                 )
             return
         lease_token = self._verify_active_lease(job_id)
-        if target_clip_id is not None:
-            for row in rows:
-                if lease_token is not None:
-                    self.repo.upsert_job_clip(
-                        job_id,
-                        job.get("user_id"),
-                        row,
-                        preserve_rendering_if_queued=True,
-                        lease_token=lease_token,
+        for row in rows:
+            self.repo.upsert_job_clip(
+                job_id, job.get("user_id"), row,
+                preserve_rendering_if_queued=True, lease_token=lease_token,
+            )
+
+    @asynccontextmanager
+    async def _clip_heartbeat(self, item: dict[str, Any]) -> AsyncIterator[Callable[[], bool]]:
+        queue_id, token = item["queue_id"], item["lease_token"]
+        lost = threading.Event()
+
+        async def beat() -> None:
+            while True:
+                await asyncio.sleep(self._lease_heartbeat_sec)
+                try:
+                    renewed = await asyncio.to_thread(
+                        self.repo.renew_clip_lease, queue_id, token, self._lease_ttl_sec
                     )
-                else:
-                    self.repo.upsert_job_clip(
-                        job_id, job.get("user_id"), row, preserve_rendering_if_queued=True
-                    )
+                except Exception:
+                    continue
+                if not renewed:
+                    lost.set()
+                    if isinstance(self.compute, StagedSandboxComputeAdapter):
+                        await asyncio.to_thread(self.compute.cancel_export, token)
+                    return
+
+        task = asyncio.create_task(beat())
+        try:
+            yield lost.is_set
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    def _hydrate_local_upload(self, ctx: BlockContext, storage: AttemptStorage) -> None:
+        if ctx.source_type != "uploaded_media" or isinstance(self.compute, StagedSandboxComputeAdapter):
+            return
+        name = extract_upload_filename(ctx.source_uri, expected_job_id=ctx.job_id)
+        rel = f"uploads/{name}"
+        if storage.exists(ctx.job_id, rel):
+            storage.fetch_file(ctx.job_id, rel, ctx.workspace.resolve_upload_path(name))
+
+    async def _cleanup_attempt(self, job_id: str, token: str) -> None:
+        with suppress(Exception):
+            await asyncio.to_thread(self.storage.cleanup_attempt_artifacts, job_id, token)
+        if self.storage.backend_name != "local":
+            with suppress(Exception):
+                self._build_workspace(job_id).cleanup_attempt_dir(token)
+
+    def _prepare_clip_attempt(
+        self, ctx: BlockContext, attempt: AttemptStorage, start_block: str
+    ) -> tuple[tuple[str, ...], bool]:
+        """Project inputs to this clip, rechecking raw reuse after earlier exports have finished."""
+        job_id, clip_id = ctx.job_id, ctx.target_clip_id
+        assert clip_id and ctx.clip_overrides is not None
+        workspace = ctx.workspace
+        workspace.ensure_dirs()
+        remote = isinstance(self.compute, StagedSandboxComputeAdapter)
+        artifacts = self.load_clip_rerender_artifacts(job_id, clip_id)
+        if start_block != "clip_fetcher":
+            required = self.compute_clip_required_blocks_from_artifacts(
+                job_config=ctx.job_config, clip_id=clip_id, new_overrides=ctx.clip_overrides,
+                artifacts=artifacts,
+            )
+            start_index = min(SANDBOX_MEDIA_BATCH_BLOCKS.index(start_block),
+                              SANDBOX_MEDIA_BATCH_BLOCKS.index(required[0]))
         else:
-            if lease_token is not None:
-                self.repo.save_job_clips(
-                    job_id, job.get("user_id"), rows, lease_token=lease_token
+            start_index = 0
+        blocks = SANDBOX_MEDIA_BATCH_BLOCKS[start_index:]
+        for rel in ("01_meta.json", "02_transcript.json", "03_clips_plan.json"):
+            if not self.storage.exists(job_id, rel):
+                continue
+            if rel == "03_clips_plan.json":
+                plan = ClipsPlanArtifact.model_validate(self.storage.read_json(job_id, rel))
+                plan.clips = [clip for clip in plan.clips if clip.clip_id == clip_id]
+                if not plan.clips:
+                    raise ClipRecordNotFoundError(f"Clip '{clip_id}' is missing from the source analysis")
+                plan.target_max_clips = 1
+                workspace.write_json_artifact(rel, plan)
+                attempt.write_json(job_id, rel, plan.model_dump())
+            elif not remote:
+                self.storage.fetch_file(job_id, rel, workspace.resolve_artifact_path(rel))
+        if "clip_fetcher" in blocks:
+            self._hydrate_local_upload(ctx, attempt)
+            if not remote and workspace.has_artifact("01_meta.json"):
+                meta = workspace.read_json_artifact("01_meta.json", MetaArtifact)
+                if meta.audio_path and self.storage.exists(job_id, meta.audio_path):
+                    self.storage.fetch_file(
+                        job_id, meta.audio_path, workspace.resolve_artifact_path(meta.audio_path)
+                    )
+
+        raw_item = artifacts["raw_item"]
+        raw_changed = False
+        trim_is_set = ctx.clip_overrides.trim_start_sec is not None or ctx.clip_overrides.trim_end_sec is not None
+        if raw_item is not None and (start_index or trim_is_set) and artifacts["raw_exists"]:
+            raw = RawClipsArtifact.model_validate(self.storage.read_json(job_id, "04_clips_raw.json"))
+            if start_index and artifacts["plan_clip"] is not None:
+                spans = apply_clip_trim_overrides(
+                    artifacts["plan_clip"].spans, ctx.clip_overrides,
+                    source_duration_sec=artifacts["source_duration_sec"],
                 )
-            else:
-                self.repo.save_job_clips(job_id, job.get("user_id"), rows)
+                raw_changed = raw_item.spans != spans and (
+                    len(spans) > 1 or raw_item.trim_start_sec != spans[0].start
+                    or raw_item.trim_end_sec != spans[-1].end
+                )
+                if raw_changed:
+                    raw_item = raw_item.model_copy(update={
+                        "spans": spans, "trim_start_sec": spans[0].start, "trim_end_sec": spans[-1].end,
+                    })
+            raw.clips = [raw_item]
+            raw.skipped_clips = []
+            workspace.write_json_artifact("04_clips_raw.json", raw)
+            attempt.write_json(job_id, "04_clips_raw.json", raw.model_dump())
+            if not remote:
+                self.storage.fetch_file(job_id, raw_item.raw_path, workspace.resolve_artifact_path(raw_item.raw_path))
+        if start_index == 2:
+            crop = CropPlanArtifact.model_validate(self.storage.read_json(job_id, "04_crop_plan.json"))
+            crop.plans = [artifacts["crop_plan_item"]]
+            workspace.write_json_artifact("04_crop_plan.json", crop)
+            attempt.write_json(job_id, "04_crop_plan.json", crop.model_dump())
+        return blocks, raw_changed
+
+    def _publish_clip_export(
+        self, item: dict[str, Any], attempt: AttemptStorage, blocks: tuple[str, ...],
+        raw_changed: bool, duration_ms: dict[str, int],
+    ) -> None:
+        job_id, clip_id, queue_id, token = (
+            item["job_id"], item["clip_id"], item["queue_id"], item["lease_token"],
+        )
+        manifests = []
+        media_paths: list[tuple[str, bool]] = []
+        for block, (rel, field, model) in reversed(EXPORT_MANIFESTS.items()):
+            if block not in blocks and not (block == "clip_fetcher" and raw_changed):
+                continue
+            stage_rel = build_attempt_rel_path(token, rel)
+            try:
+                incoming = model.model_validate(self.storage.read_json(job_id, stage_rel)).model_dump()
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"Manifest '{rel}' missing after exporting clip '{clip_id}'") from exc
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid manifest '{rel}' for clip '{clip_id}': {exc}") from exc
+            entry = next((row for row in incoming[field] if row["clip_id"] == clip_id), None)
+            if entry is None:
+                raise RuntimeError(f"Manifest '{rel}' missing output entry for clip '{clip_id}'")
+            manifests.append((rel, field, model, incoming, entry))
+            if block == "clip_fetcher" and block in blocks:
+                media_paths.append((entry["raw_path"], self.registry.get_active(block).mode != "stub"))
+            if block == "renderer":
+                output = entry
+                media_paths.extend(
+                    (entry[key], self.registry.get_active(block).mode != "stub")
+                    for key in ("output_path", "subtitle_path", "poster_path") if entry.get(key)
+                )
+
+        with self.repo.manifest_lock(job_id, queue_id, token) as (conn, job):
+            merged = []
+            for rel, field, model, incoming, entry in manifests:
+                try:
+                    existing = model.model_validate(self.storage.read_json(job_id, rel)).model_dump()
+                except FileNotFoundError:
+                    existing = incoming
+                entries = [row for row in existing[field] if row["clip_id"] != clip_id]
+                incoming[field] = sorted([*entries, entry], key=lambda row: row["clip_id"])
+                if field == "clips":
+                    incoming["skipped_clips"] = [
+                        row for row in existing["skipped_clips"] if row["clip_id"] != clip_id
+                    ]
+                merged.append((rel, model.model_validate(incoming).model_dump()))
+
+            for rel, required in media_paths:
+                if required or self.storage.exists(job_id, build_attempt_rel_path(token, rel)):
+                    self.storage.publish_attempt_artifact(job_id, token, rel)
+            for rel, data in reversed(merged):
+                attempt.write_json(job_id, rel, data)
+                self.storage.publish_attempt_artifact(job_id, token, rel)
+            if output["poster_path"] is None:
+                poster = f"output/{clip_id}.jpg"
+                if self.storage.exists(job_id, poster):
+                    if isinstance(self.storage, LocalStorageAdapter):
+                        self._build_workspace(job_id).resolve_artifact_path(poster).unlink(missing_ok=True)
+                    elif isinstance(self.storage, R2StorageAdapter):
+                        self.storage.s3.delete_object(
+                            Bucket=self.storage.bucket_name, Key=build_object_key(job_id, poster)
+                        )
+                        self.storage.update_artifact_cache(
+                            job_id, [rel for rel in self.storage.list_files(job_id) if rel != poster],
+                            replace=True,
+                        )
+
+            def media_key(rel: str | None) -> str | None:
+                return build_object_key(job_id, rel) if rel and self.storage.backend_name == "r2" else rel
+
+            self.repo.finish_clip_export_in_tx(conn, job, item, output={
+                "video_key": media_key(output["output_path"]),
+                "subtitle_key": media_key(output["subtitle_path"]),
+                "poster_key": media_key(output["poster_path"]),
+                "file_size_bytes": output["file_size_bytes"], "duration_sec": output["duration_sec"],
+            })
+            for block in blocks:
+                adapter = self.registry.get_active(block)
+                conn.execute(
+                    """UPDATE job_blocks SET status = 'completed', adapter_name = %s, mode = %s,
+                           output_artifact = %s, duration_ms = %s, error_message = NULL, updated_at = %s
+                       WHERE job_id = %s AND block_name = %s""",
+                    (adapter.adapter_name, adapter.mode, adapter.output_artifact, duration_ms.get(block),
+                     job["updated_at"], job_id, block),
+                )
+
+    async def _run_clip_export(
+        self, item: dict[str, Any], *, on_compute_enter: Callable[[], None] | None = None
+    ) -> None:
+        job_id, clip_id, queue_id, token = (
+            item["job_id"], item["clip_id"], item["queue_id"], item["lease_token"],
+        )
+        attempt = AttemptStorage(self.storage, token)
+        workspace = JobWorkspace(self._build_workspace(job_id).attempt_dir(token) / "workspace", job_id)
+        async with self._clip_heartbeat(item) as lease_lost:
+            try:
+                job = self.repo.get_job(job_id)
+                if job is None or not self.repo.verify_queue_lease(queue_id, token):
+                    return
+                frozen = self.repo.get_export_inputs(item["export_id"])
+                overrides = ClipOverrides.model_validate(frozen["overrides"])
+                overrides.output_resolution = frozen["output_resolution"]
+                def should_stop() -> bool:
+                    return lease_lost() or not self.repo.verify_queue_lease(queue_id, token)
+
+                ctx = self._build_context(
+                    job, workspace, target_clip_id=clip_id, clip_overrides=overrides, cancel_check=should_stop,
+                )
+                ctx.job_config.selected_clip_ids = [clip_id]
+                if frozen["billing_key"]:
+                    ctx.billing_keys[clip_id] = frozen["billing_key"]
+                self._broadcast(job_id)
+                blocks, raw_changed = await drain_on_cancel(asyncio.to_thread(
+                    self._prepare_clip_attempt, ctx, attempt, frozen["start_block"]
+                ))
+                if frozen["start_block"] != blocks[0]:
+                    with self.repo.manifest_lock(job_id, queue_id, token) as (conn, _job):
+                        conn.execute(
+                            "UPDATE clip_exports SET start_block = %s WHERE export_id = %s",
+                            (blocks[0], item["export_id"]),
+                        )
+                started: dict[str, float] = {}
+                durations: dict[str, int] = {}
+
+                def begin(block: str) -> None:
+                    if should_stop():
+                        raise JobLeaseLostError(f"Lost active export lease for queue item '{queue_id}'")
+                    started[block] = time.monotonic()
+
+                def end(block: str) -> None:
+                    durations[block] = round((time.monotonic() - started[block]) * 1000)
+
+                if on_compute_enter is not None:
+                    on_compute_enter()
+                await drain_on_cancel(self.compute.execute_media_batch(
+                    blocks, ctx, self.registry, attempt,
+                    on_block_start=begin, on_block_complete=end,
+                    cancel_check=should_stop,
+                ))
+                await drain_on_cancel(asyncio.to_thread(
+                    self._publish_clip_export, item, attempt, blocks, raw_changed, durations
+                ))
+            except JobLeaseLostError:
+                return
+            except (Exception, asyncio.CancelledError) as exc:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                message = "Export interrupted" if cancelled else str(exc)
+                with suppress(JobLeaseLostError):
+                    with self.repo.manifest_lock(job_id, queue_id, token) as (conn, job):
+                        self.repo.finish_clip_export_in_tx(
+                            conn, job, item, error=message, error_code=classify_error(message)[0],
+                            cancelled=cancelled,
+                        )
+                if cancelled:
+                    raise
+            finally:
+                await self._cleanup_attempt(job_id, token)
+                self._broadcast(job_id)
 
     async def _run_single_clip_rerender(
         self,
@@ -1437,6 +1940,8 @@ class JobRunner:
             started_at[b_name] = time.monotonic()
             a = self.registry.get_active(b_name)
             self.repo.update_job_status(job_id, "running", unless_cancelled=True)
+            if b_name in BLOCK_ORDER[:3]:
+                self.repo.update_analysis_status(job_id, "running")
             self._before_block(job, ctx, b_name)
             self.repo.update_block_state(
                 job_id=job_id,
@@ -1499,6 +2004,7 @@ class JobRunner:
                 output_artifact=adapter.output_artifact,
                 error_message="Cancelled by user" if is_cancelled else str(exc),
             )
+            self.repo.update_analysis_status(job_id, status_val)
             self.repo.update_job_status(job_id, status_val, unless_cancelled=True)
             self._broadcast(job_id)
             if is_cancelled and not isinstance(exc, asyncio.CancelledError):
@@ -1511,11 +2017,17 @@ class JobRunner:
         block_names: tuple[str, ...],
         *,
         on_compute_enter: Callable[[], None] | None = None,
+        stage_analysis: bool = False,
         target_clip_id: str | None = None,
         clip_overrides: ClipOverrides | None = None,
     ) -> None:
         job_id = job["job_id"]
         workspace = self._build_workspace(job_id)
+        token = self._get_active_lease(job_id) if stage_analysis else None
+        attempt = AttemptStorage(self.storage, token, analysis=True) if token else None
+        if attempt is not None:
+            workspace = JobWorkspace(workspace.attempt_dir(token) / "workspace", job_id)
+            workspace.ensure_dirs()
         ctx = self._build_context(
             job, workspace, target_clip_id=target_clip_id, clip_overrides=clip_overrides
         )
@@ -1547,6 +2059,14 @@ class JobRunner:
             if self._is_cancelled(job_id):
                 return
             self._verify_active_lease(job_id)
+            if attempt is not None:
+                with self.repo.locked_job(job_id) as (conn, _job):
+                    if not self.repo._verify_job_lease_in_tx(conn, job_id, attempt.token):
+                        raise JobLeaseLostError(f"Lost analysis lease for job '{job_id}'")
+                    artifacts = sorted(attempt.staged_files, key=lambda rel: (rel.endswith(".json"), rel))
+                    for rel in artifacts:
+                        self.storage.publish_attempt_artifact(job_id, attempt.token, rel)
+                    attempt.staged_files.clear()
             dur_ms = int(round((time.monotonic() - started_at.get(b_name, time.monotonic())) * 1000))
             a = self.registry.get_active(b_name)
             self.repo.update_block_state(
@@ -1564,13 +2084,15 @@ class JobRunner:
             self._broadcast(job_id)
 
         try:
+            if attempt is not None:
+                self._hydrate_local_upload(ctx, attempt)
             if on_compute_enter is not None:
                 on_compute_enter()
             await drain_on_cancel(self.compute.execute_media_batch(
                 block_names,
                 ctx,
                 self.registry,
-                self.storage,
+                attempt or self.storage,
                 on_block_start=on_start,
                 on_block_complete=on_complete,
                 cancel_check=lambda: self._should_stop_compute(job_id),
@@ -1595,39 +2117,69 @@ class JobRunner:
                 output_artifact=a.output_artifact,
                 error_message="Cancelled by user" if is_cancelled else str(exc),
             )
+            self.repo.update_analysis_status(job_id, status_val)
             self.repo.update_job_status(job_id, status_val, unless_cancelled=True)
             self._broadcast(job_id)
             if is_cancelled and not isinstance(exc, asyncio.CancelledError):
                 return
             raise
+        finally:
+            if attempt is not None:
+                await self._cleanup_attempt(job_id, attempt.token)
+
+    def _confirm_clip_selection(
+        self, job_id: str, selected_clip_ids: list[str], *, lease_token: str | None = None
+    ) -> list[str]:
+        job = self.repo.get_job(job_id)
+        if job is None:
+            raise JobNotFoundError(f"Job not found: {job_id}")
+        if job["status"] not in ("awaiting_selection", "failed"):
+            raise JobStateConflictError("Job is not awaiting clip selection")
+        try:
+            plan = ClipsPlanArtifact.model_validate(self.storage.read_json(job_id, "03_clips_plan.json"))
+        except FileNotFoundError as exc:
+            raise ValueError("Clip selection requires 03_clips_plan.json") from exc
+        valid_ids = {clip.clip_id for clip in plan.clips}
+        chosen = list(dict.fromkeys(cid for cid in selected_clip_ids if cid in valid_ids))
+        if not chosen:
+            raise ValueError("selected_clip_ids did not match any curated clip_id")
+        if not valid_ids.issubset(clip["clip_id"] for clip in job["clips"]):
+            self._seed_analysis_drafts(job_id)
+        return self.repo.select_clips_for_render(
+            job_id, chosen, lambda resolution: render_cost(resolution, self.settings),
+            lease_token=lease_token,
+        )
 
     def select_clips_and_prepare(
         self, job_id: str, selected_clip_ids: list[str], *, enqueue: bool, user_id: str | None = None
     ) -> dict[str, Any]:
-        """Confirm and charge a Review Mode selection before starting render work."""
         with self.job_activity(job_id, user_id=user_id) as job:
             self._enforce_user_active_limit(job)
-            try:
-                plan = ClipsPlanArtifact.model_validate(self.storage.read_json(job_id, "03_clips_plan.json"))
-            except FileNotFoundError as exc:
-                raise ValueError("Clip selection requires 03_clips_plan.json") from exc
-            valid_ids = {clip.clip_id for clip in plan.clips}
-            chosen = list(dict.fromkeys(cid for cid in selected_clip_ids if cid in valid_ids))
-            if not chosen:
-                raise ValueError("selected_clip_ids did not match any curated clip_id")
-            try:
-                updated = self.repo.select_clips_for_render(
-                    job_id, chosen, lambda cfg: render_cost(cfg.output_resolution, self.settings),
-                    enqueue=enqueue,
-                )
-            except JobRecordNotFoundError as exc:
-                raise JobNotFoundError(str(exc)) from exc
-            snapshot = self._broadcast(job_id) or self.enrich_job(updated)
+            self._confirm_clip_selection(job_id, selected_clip_ids)
+            snapshot = self._broadcast(job_id)
+            assert snapshot is not None
             if enqueue:
                 self._ensure_dispatcher_awake()
             return snapshot
 
-    async def render_selected_clips(self, job_id: str, selected_clip_ids: list[str], *, user_id: str | None = None) -> dict[str, Any]:
+    async def _render_exports_inline(
+        self, job_id: str, queue_ids: list[str], parent_lease: str | None
+    ) -> None:
+        for queue_id in queue_ids:
+            if self._is_cancelled(job_id):
+                return
+            item = self.repo.claim_next_queue_item(
+                queue_id=queue_id, parent_lease=parent_lease, lease_ttl_sec=self._lease_ttl_sec,
+            )
+            if item is None:
+                if self._is_cancelled(job_id):
+                    return
+                raise JobLeaseLostError(f"Cannot claim synchronous export '{queue_id}'")
+            await self._process_queue_item(item)
+
+    async def render_selected_clips(
+        self, job_id: str, selected_clip_ids: list[str], *, user_id: str | None = None
+    ) -> dict[str, Any]:
         if self.is_busy:
             raise WorkerBusyError("Worker is currently busy running another block")
         try:
@@ -1635,19 +2187,14 @@ class JobRunner:
                 with self.job_activity(job_id, user_id=user_id):
                     lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
                     try:
-                        self.select_clips_and_prepare(
-                            job_id, selected_clip_ids, enqueue=False, user_id=user_id
-                        )
                         async with self._lease_heartbeat(job_id, lease_token):
-                            try:
-                                return await self._run_pipeline_internal(job_id, start_from="clip_fetcher")
-                            except JobLeaseLostError:
-                                raise
-                            except (Exception, asyncio.CancelledError):
-                                if not self._is_lease_lost(job_id):
-                                    self._settle_charges(job_id, {"render"})
-                                    self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
-                                raise
+                            queue_ids = self._confirm_clip_selection(
+                                job_id, selected_clip_ids, lease_token=lease_token
+                            )
+                            await self._render_exports_inline(job_id, queue_ids, lease_token)
+                            snapshot = self._broadcast(job_id)
+                            assert snapshot is not None
+                            return snapshot
                     finally:
                         if lease_token is not None:
                             self.repo.release_job_lease(job_id, lease_token)
@@ -1669,3 +2216,8 @@ class JobRunner:
         else:
             new_status = "created"
         self.repo.update_job_status(job["job_id"], new_status, unless_cancelled=True)
+
+
+
+if __name__ == "__main__":
+    run_sandbox_attempt()

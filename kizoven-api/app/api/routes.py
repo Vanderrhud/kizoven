@@ -702,6 +702,8 @@ def get_artifact(
         clean_rel = validate_artifact_rel_path(artifact_name)
     except (InvalidJobIdError, InvalidArtifactPathError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if clean_rel.startswith("attempts/"):
+        raise HTTPException(status_code=404, detail="Artifact not found")
 
     try:
         with runner.repo.locked_job(job_id, user_id=current_user.user_id) as (conn, _job):
@@ -749,6 +751,11 @@ def _merge_clip_overrides(
             continue
         if field_name == "word_edits":
             merged_data["word_edits"] = [we.model_dump() for we in patch.word_edits]
+        elif field_name == "subtitle_style" and patch.subtitle_style is not None:
+            merged_data["subtitle_style"] = {
+                **(merged_data["subtitle_style"] or {}),
+                **patch.subtitle_style.model_dump(exclude_unset=True),
+            }
         else:
             merged_data[field_name] = getattr(patch, field_name)
     return ClipOverrides.model_validate(merged_data)
@@ -928,6 +935,13 @@ def get_clip_editor(
         "job_id": job_id,
         "clip_id": clip_id,
         "revision_id": (clip_row or {}).get("revision_id"),
+        "head_revision_id": (clip_row or {}).get("head_revision_id"),
+        "exported_revision_id": (clip_row or {}).get("exported_revision_id"),
+        "has_unrendered_edits": (clip_row or {}).get("has_unrendered_edits", False),
+        "latest_export": (clip_row or {}).get("latest_export"),
+        "exports": (clip_row or {}).get("exports", []),
+        "analysis_status": job["analysis_status"],
+        "export_summary": runner.export_summary(job["clips"]),
         "title": (clip_row or {}).get("title") or plan_clip.title,
         "hook": (clip_row or {}).get("hook") or plan_clip.hook,
         "reason": (clip_row or {}).get("reason") if clip_row else plan_clip.reason,
@@ -1027,6 +1041,9 @@ def patch_clip_overrides(
         "job_id": job_id,
         "clip_id": clip_id,
         "revision_id": updated_clip.get("revision_id"),
+        "head_revision_id": updated_clip.get("head_revision_id"),
+        "exported_revision_id": updated_clip.get("exported_revision_id"),
+        "has_unrendered_edits": updated_clip.get("has_unrendered_edits", False),
         "overrides": overrides,
         "required_blocks": required_blocks,
     }

@@ -25,6 +25,7 @@ from app.contracts.schemas import (
     RenderManifestArtifact,
     RenderedClipItem,
     SubtitlePreset,
+    SubtitleStyleOverrides,
     TranscriptArtifact,
     WordEdit,
     WordTimestamp,
@@ -77,21 +78,29 @@ def _build_ass_style_line(
     font_size: int,
     outline_px: int,
     margin_v: int,
+    subtitle_style: SubtitleStyleOverrides | None = None,
 ) -> str:
     """Build the `[V4+ Styles]` definition for one of the 4 subtitle presets."""
+    def ass_color(value: str | None, default: str) -> str:
+        if value is None:
+            return default
+        return f"&H00{value[5:7]}{value[3:5]}{value[1:3]}".upper()
+
+    highlight = subtitle_style.highlight_color if subtitle_style else None
+    text_color = ass_color(subtitle_style.text_color if subtitle_style else None, "&H00FFFFFF")
     if preset == "clean_karaoke":
         return (
-            f"Style: Karaoke,Noto Sans,{font_size},&H00A0FF00,&H00FFFFFF,"
+            f"Style: Karaoke,Noto Sans,{font_size},{ass_color(highlight, '&H00A0FF00')},{text_color},"
             f"&H00000000,&H60000000,-1,0,0,0,100,100,0,0,1,{outline_px},1,2,40,40,{margin_v},1"
         )
     if preset == "boxed_highlight":
         return (
-            f"Style: Karaoke,Lato Black,{font_size},&H0000E5FF,&H00FFFFFF,"
+            f"Style: Karaoke,Lato Black,{font_size},{ass_color(highlight, '&H0000E5FF')},{text_color},"
             f"&HAA000000,&HAA000000,-1,0,0,0,100,100,0,0,3,{outline_px + 2},0,2,40,40,{margin_v},1"
         )
     # Default: viral_pop
     return (
-        f"Style: Karaoke,Lato Black,{font_size},&H0000D7FF,&H00FFFFFF,"
+        f"Style: Karaoke,Lato Black,{font_size},{ass_color(highlight, '&H0000D7FF')},{text_color},"
         f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline_px + 1},2,2,40,40,{margin_v},1"
     )
 
@@ -129,6 +138,7 @@ def generate_ass_subtitles(
     subtitle_preset: SubtitlePreset = "viral_pop",
     silence_gap_sec: float = SILENCE_GAP_BREAKER_SEC,
     word_edits: list[WordEdit] | None = None,
+    subtitle_style: SubtitleStyleOverrides | None = None,
 ) -> str:
     """Generate clip-local `.ass` subtitles via `map_global_to_clip_time`, space-anchored `{\\k}`, & smart line breakers."""
     eff_spans = spans or [
@@ -179,7 +189,7 @@ def generate_ass_subtitles(
                 s, e = max(mapped, key=lambda iv: iv[1] - iv[0])
                 words.append(
                     WordTimestamp(
-                        word=clean_tok,
+                        word=clean_tok.upper() if subtitle_style and subtitle_style.uppercase else clean_tok,
                         start=s,
                         end=e,
                         speaker=w.speaker or seg.speaker,
@@ -193,12 +203,20 @@ def generate_ass_subtitles(
         if layout == "fit_blur"
         else max(120, int(round(play_res_y * 0.14)))
     )
+    if subtitle_style is not None:
+        if subtitle_style.font_size_scale is not None:
+            font_size = round(font_size * subtitle_style.font_size_scale)
+        if subtitle_style.vertical_position_pct is not None:
+            margin_v = round(play_res_y * subtitle_style.vertical_position_pct / 100)
+        if subtitle_style.words_per_caption is not None:
+            words_per_caption = subtitle_style.words_per_caption
     outline_px = max(3, int(round(play_res_y / 320.0)))
     style_line = _build_ass_style_line(
         subtitle_preset,
         font_size=font_size,
         outline_px=outline_px,
         margin_v=margin_v,
+        subtitle_style=subtitle_style,
     )
 
     header = (
@@ -662,6 +680,11 @@ class LiveRendererAdapter(BlockAdapter):
             words_per_caption=cfg.renderer_words_per_caption,
             subtitle_preset=subtitle_preset,
             word_edits=word_edits,
+            subtitle_style=(
+                ctx.clip_overrides.subtitle_style
+                if ctx.target_clip_id == item.clip_id and ctx.clip_overrides is not None
+                else None
+            ),
         )
         ass_abs.write_text(ass_text, encoding="utf-8")
 

@@ -515,6 +515,68 @@ class JobRepository:
                 WHERE revision_id = '';
                 """
             )
+            conn.execute(
+                """
+                ALTER TABLE jobs ADD COLUMN IF NOT EXISTS analysis_status TEXT NOT NULL DEFAULT 'pending',
+                    ADD COLUMN IF NOT EXISTS source_version INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE job_clips ADD COLUMN IF NOT EXISTS exported_revision_id TEXT;
+                ALTER TABLE job_queue ADD COLUMN IF NOT EXISTS lease_token UUID,
+                    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS clip_id TEXT,
+                    ADD COLUMN IF NOT EXISTS export_id TEXT;
+                DO $$
+                BEGIN
+                    ALTER TABLE job_queue ADD CONSTRAINT job_queue_lease_pair
+                        CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL));
+                    ALTER TABLE job_queue ADD CONSTRAINT job_queue_export_pair
+                        CHECK ((clip_id IS NULL) = (export_id IS NULL));
+                EXCEPTION WHEN duplicate_object THEN NULL;
+                END $$;
+                CREATE INDEX IF NOT EXISTS job_queue_lease_expiry_idx ON job_queue (lease_expires_at)
+                    WHERE status = 'claimed' AND clip_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS job_queue_active_clip_idx ON job_queue (job_id, clip_id)
+                    WHERE status IN ('queued', 'claimed');
+                CREATE TABLE IF NOT EXISTS clip_revisions (
+                    revision_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    clip_id TEXT NOT NULL,
+                    overrides JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE INDEX IF NOT EXISTS clip_revisions_history_idx
+                    ON clip_revisions (job_id, clip_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS clip_exports (
+                    export_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    clip_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL REFERENCES clip_revisions(revision_id),
+                    queue_id TEXT REFERENCES job_queue(queue_id) ON DELETE SET NULL,
+                    status TEXT NOT NULL,
+                    output_resolution TEXT NOT NULL,
+                    start_block TEXT NOT NULL,
+                    billing_key TEXT,
+                    credits_charged INTEGER NOT NULL DEFAULT 0,
+                    video_key TEXT,
+                    subtitle_key TEXT,
+                    poster_key TEXT,
+                    file_size_bytes BIGINT,
+                    duration_sec DOUBLE PRECISION,
+                    error_message TEXT,
+                    error_code TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    started_at TIMESTAMPTZ,
+                    completed_at TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE INDEX IF NOT EXISTS clip_exports_history_idx
+                    ON clip_exports (job_id, clip_id, created_at DESC);
+                UPDATE jobs j SET analysis_status = 'completed'
+                WHERE j.analysis_status = 'pending' AND EXISTS (
+                    SELECT 1 FROM job_blocks b
+                    WHERE b.job_id = j.job_id AND b.block_name = 'curator' AND b.status = 'completed'
+                );
+                """
+            )
             # 5 Required PostgreSQL indexes for fast SaaS history & queue polling
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs (user_id, created_at DESC);"
@@ -642,9 +704,13 @@ class JobRepository:
         return conn.execute(
             """
             SELECT 1 FROM job_queue WHERE job_id = %s AND queue_id = %s AND status = 'claimed'
-                AND worker_id = %s AND heartbeat_at = %s
+                AND worker_id = %s AND (
+                    (lease_token = %s::uuid AND lease_expires_at > clock_timestamp())
+                    OR (lease_token IS NULL AND %s::uuid IS NULL AND heartbeat_at = %s)
+                )
             """,
-            (item["job_id"], item["queue_id"], item["worker_id"], item["heartbeat_at"]),
+            (item["job_id"], item["queue_id"], item["worker_id"],
+             item.get("lease_token"), item.get("lease_token"), item["heartbeat_at"]),
         ).fetchone() is not None
 
     @staticmethod
@@ -888,7 +954,9 @@ class JobRepository:
                 "SELECT job_id FROM jobs WHERE job_id = %s FOR UPDATE",
                 (job_id,),
             ).fetchone()
-            if locked is None:
+            if locked is None or (
+                queue_id is not None and not self._verify_queue_lease_in_tx(conn, queue_id, clean_token)
+            ):
                 return False
             updated = conn.execute(
                 """
@@ -908,10 +976,11 @@ class JobRepository:
                 conn.execute(
                     """
                     UPDATE job_queue
-                    SET heartbeat_at = %s, updated_at = %s
+                    SET heartbeat_at = %s, updated_at = %s, lease_expires_at = %s
                     WHERE queue_id = %s AND job_id = %s AND status = 'claimed'
+                      AND (lease_token = %s::uuid OR lease_token IS NULL)
                     """,
-                    (now, now, queue_id, job_id),
+                    (now, now, updated["lease_expires_at"], queue_id, job_id, clean_token),
                 )
             return True
 
@@ -944,6 +1013,8 @@ class JobRepository:
                 """,
                 (job_id, clean_token),
             ).fetchone()
+            if row is not None:
+                conn.execute("SELECT pg_notify(%s, %s)", (JOB_QUEUE_CHANNEL, job_id))
             return row is not None
 
     def charge_analysis(self, job_id: str, amount: int) -> str | None:
@@ -1028,37 +1099,151 @@ class JobRepository:
             )
             return retained | added
 
-    def select_clips_for_render(
-        self, job_id: str, clip_ids: list[str], price: Callable[[JobConfig], int], *, enqueue: bool
-    ) -> dict[str, Any]:
-        """Commit selection, charges, and the render start together under the job lock."""
-        with self._connect() as conn:
-            job = self._lock_job(conn, job_id)
-            if job["status"] != "awaiting_selection" and not (
-                job["status"] == "failed" and conn.execute(
-                    "SELECT 1 FROM job_blocks WHERE job_id = %s AND block_name = 'curator' AND status = 'completed'",
-                    (job_id,),
-                ).fetchone()
+    def seed_analysis_drafts(
+        self, job_id: str, drafts: list[dict[str, Any]], lease_token: str | None = None
+    ) -> None:
+        with self.locked_job(job_id) as (conn, job):
+            if job["status"] == "cancelled" or (
+                lease_token is not None and not self._verify_job_lease_in_tx(conn, job_id, lease_token)
             ):
+                raise JobLeaseLostError(f"Cannot seal analysis for job '{job_id}'")
+            for clip in drafts:
+                conn.execute(
+                    """
+                    INSERT INTO job_clips (
+                        job_id, clip_id, user_id, title, hook, reason, virality_score,
+                        is_heatmap_peak, duration_sec, social_caption, hashtags, video_key,
+                        subtitle_key, render_status, revision_id, created_at, updated_at
+                    ) VALUES (
+                        %(job_id)s, %(clip_id)s, %(user_id)s, %(title)s, %(hook)s, %(reason)s,
+                        %(virality_score)s, %(is_heatmap_peak)s, %(duration_sec)s, %(social_caption)s,
+                        %(hashtags)s, '', '', 'draft', %(revision)s, %(now)s, %(now)s
+                    ) ON CONFLICT (job_id, clip_id) DO NOTHING
+                    """,
+                    {**clip, "job_id": job_id, "user_id": job["user_id"], "now": _utc_now(),
+                     "hashtags": Jsonb(clip["hashtags"]), "revision": uuid.uuid4().hex},
+                )
+            conn.execute("UPDATE jobs SET analysis_status = 'completed' WHERE job_id = %s", (job_id,))
+
+    def update_analysis_status(self, job_id: str, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET analysis_status = %s WHERE job_id = %s
+                   AND status <> 'cancelled' AND analysis_status <> 'completed'""",
+                (status, job_id),
+            )
+
+    def seal_source(self, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET source_version = source_version + 1
+                   WHERE job_id = %s AND status <> 'cancelled' AND source_version = 1""",
+                (job_id,),
+            )
+
+    def pause_auto_export(self, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET status = 'awaiting_selection', updated_at = %s,
+                       telemetry = telemetry || '{"auto_export_paused_reason":"insufficient_credits"}'::jsonb
+                   WHERE job_id = %s AND status <> 'cancelled'""",
+                (_utc_now(), job_id),
+            )
+
+    def select_clips_for_render(
+        self,
+        job_id: str,
+        clip_ids: list[str],
+        price: Callable[[OutputResolution], int],
+        *,
+        auto: bool = False,
+        lease_token: str | None = None,
+    ) -> list[str]:
+        """Freeze and fund each selection and publish its queue entries in one transaction."""
+        with self.locked_job(job_id) as (conn, job):
+            if lease_token is not None and not self._verify_job_lease_in_tx(conn, job_id, lease_token):
+                raise JobLeaseLostError(f"Lost active lease for job '{job_id}'")
+            if auto:
+                allowed = job["analysis_status"] == "completed" and job["status"] == "running"
+            else:
+                allowed = job["status"] == "awaiting_selection" or (
+                    job["status"] == "failed" and job["analysis_status"] == "completed"
+                )
+            if not allowed:
                 raise JobStateConflictError("Job is not awaiting clip selection")
             cfg = JobConfig.model_validate(_parse_job_config(job["job_config"]))
-            cfg.selected_clip_ids = clip_ids
-            self._charge_render_in_tx(
-                conn, job, dict.fromkeys(clip_ids, "render"), price(cfg), attempt=uuid.uuid4().hex
-            )
-            now = _utc_now()
+            queue_ids = []
+            for clip_id in clip_ids:
+                clip = conn.execute(
+                    "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s", (job_id, clip_id)
+                ).fetchone()
+                if clip is None:
+                    raise ClipRecordNotFoundError(f"Clip '{clip_id}' has no persisted clip record")
+                item = self._queue_clip_export_in_tx(conn, job, clip, cfg, "clip_fetcher", price)
+                queue_ids.append(item["queue_id"])
+            if not auto:
+                cfg.selected_clip_ids = clip_ids
             conn.execute(
-                "UPDATE jobs SET job_config = %s, status = %s, updated_at = %s WHERE job_id = %s",
-                (Jsonb(cfg.model_dump()), "queued" if enqueue else "running", now, job_id),
+                """UPDATE jobs SET job_config = %s, status = 'running', updated_at = %s,
+                       telemetry = telemetry - 'auto_export_paused_reason' WHERE job_id = %s""",
+                (Jsonb(cfg.model_dump()), _utc_now(), job_id),
             )
-            if enqueue:
-                self._enqueue_in_tx(
-                    conn, job_id=job_id, action="resume_from_clip_fetcher",
-                    preserve_job_status=True, now=now,
-                )
-        updated = self.get_job(job_id)
-        assert updated is not None
-        return updated
+            return queue_ids
+
+    def _queue_clip_export_in_tx(
+        self,
+        conn: Connection,
+        job: dict[str, Any],
+        clip: dict[str, Any],
+        cfg: JobConfig,
+        start_block: str,
+        price: Callable[[OutputResolution], int] | None,
+        *,
+        rerender: bool = False,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now or _utc_now()
+        job_id, clip_id = job["job_id"], clip["clip_id"]
+        export_id = uuid.uuid4().hex
+        action = f"rerender_clip:{clip_id}:{start_block}" if rerender else f"export_clip:{clip_id}:{export_id}"
+        item = self._enqueue_in_tx(
+            conn, job_id=job_id, action=action, preserve_job_status=True,
+            now=ts, clip_id=clip_id, export_id=export_id,
+        )
+        if item["export_id"] != export_id:
+            return item
+
+        revision_id = clip["revision_id"]
+        overrides = ClipOverrides.model_validate(clip["overrides"])
+        resolution = overrides.output_resolution or cfg.output_resolution
+        conn.execute(
+            """INSERT INTO clip_revisions (revision_id, job_id, clip_id, overrides, created_at)
+               VALUES (%s, %s, %s, %s, clock_timestamp()) ON CONFLICT (revision_id) DO NOTHING""",
+            (revision_id, job_id, clip_id, Jsonb(clip["overrides"])),
+        )
+        amount = price(resolution) if price is not None else 0
+        queue_id = item["queue_id"]
+        keys = self._charge_render_in_tx(
+            conn, job, {clip_id: queue_id}, amount, attempt=export_id,
+            reason="rerender" if rerender else "render",
+        ) if price is not None else {}
+        conn.execute(
+            """INSERT INTO clip_exports (
+                export_id, job_id, clip_id, revision_id, queue_id, status,
+                output_resolution, start_block, billing_key, credits_charged, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, 'queued', %s, %s, %s, %s,
+                      clock_timestamp(), clock_timestamp())""",
+            (export_id, job_id, clip_id, revision_id, queue_id, resolution, start_block,
+             keys.get(clip_id), amount if keys else 0),
+        )
+        conn.execute("UPDATE job_queue SET render_resolution = %s WHERE queue_id = %s", (resolution, queue_id))
+        item["render_resolution"] = resolution
+        conn.execute(
+            """UPDATE job_clips SET render_status = 'rendering', render_error = NULL, updated_at = %s
+               WHERE job_id = %s AND clip_id = %s""",
+            (ts, job_id, clip_id),
+        )
+        return item
 
     def _settle_billing_in_tx(
         self,
@@ -1103,7 +1288,8 @@ class JobRepository:
         if not job["billing_pending"]:
             return
         queued = conn.execute(
-            "SELECT queue_id, action FROM job_queue WHERE job_id = %s AND status = 'queued'", (job_id,)
+            """SELECT queue_id, action FROM job_queue WHERE job_id = %s
+               AND (status = 'queued' OR (clip_id IS NOT NULL AND status = 'claimed'))""", (job_id,)
         ).fetchall()
         scopes = set(job["billing_pending"].values()) - {row["queue_id"] for row in queued}
         if any(row["action"] == "resume_from_clip_fetcher" for row in queued):
@@ -1481,6 +1667,13 @@ class JobRepository:
         d["render_status"] = str(d.get("render_status") or "ready")
         d["revision_id"] = str(d.get("revision_id") or "")
         d.setdefault("poster_key", None)
+        d.setdefault("exported_revision_id", None)
+        d.setdefault("exports", [])
+        d.setdefault("latest_export", None)
+        d["head_revision_id"] = d["revision_id"]
+        d["has_unrendered_edits"] = bool(
+            d.get("exported_revision_id") and d["revision_id"] != d["exported_revision_id"]
+        )
         return d
 
     def save_job_clips(
@@ -1540,6 +1733,29 @@ class JobRepository:
                 )
         return self.list_job_clips(job_id=job_id)
 
+    @staticmethod
+    def _attach_clip_exports(
+        conn: Connection, clips: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not clips:
+            return clips
+        by_clip: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        rows = conn.execute(
+            """SELECT * FROM clip_exports WHERE job_id = ANY(%s)
+               ORDER BY created_at DESC, export_id DESC""",
+            (list({clip["job_id"] for clip in clips}),),
+        ).fetchall()
+        for row in rows:
+            by_clip.setdefault((row["job_id"], row["clip_id"]), []).append({
+                key: value.isoformat() if isinstance(value, datetime) else value
+                for key, value in row.items()
+            })
+        for clip in clips:
+            exports = by_clip.get((clip["job_id"], clip["clip_id"]), [])
+            clip["exports"] = exports
+            clip["latest_export"] = exports[0] if exports else None
+        return clips
+
     def get_job_clip(self, job_id: str, clip_id: str) -> dict[str, Any] | None:
         """Fetch a single clip summary row from `job_clips`."""
         with self._connect() as conn:
@@ -1547,7 +1763,7 @@ class JobRepository:
                 "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s",
                 (job_id, clip_id),
             ).fetchone()
-            return self._normalize_clip_row(dict(row)) if row is not None else None
+            return self._attach_clip_exports(conn, [self._normalize_clip_row(dict(row))])[0] if row else None
 
     @staticmethod
     def _has_queued_clip_rerender(
@@ -1556,10 +1772,10 @@ class JobRepository:
         return conn.execute(
             """
             SELECT 1 FROM job_queue
-            WHERE job_id = %s AND status = 'queued' AND starts_with(action, %s)
+            WHERE job_id = %s AND status = 'queued' AND (clip_id = %s OR starts_with(action, %s))
             LIMIT 1
             """,
-            (job_id, f"rerender_clip:{clip_id}:"),
+            (job_id, clip_id, f"rerender_clip:{clip_id}:"),
         ).fetchone() is not None
 
     def upsert_job_clip(
@@ -1576,7 +1792,10 @@ class JobRepository:
         clip_id = str(clip["clip_id"])
         hashtags = clip.get("hashtags") or []
         has_explicit_overrides = "overrides" in clip and clip["overrides"] is not None
-        update_overrides = "overrides = EXCLUDED.overrides," if has_explicit_overrides else ""
+        update_overrides = (
+            "overrides = EXCLUDED.overrides, revision_id = EXCLUDED.revision_id,"
+            if has_explicit_overrides else ""
+        )
         render_status = str(clip.get("render_status") or "ready")
         render_error = clip.get("render_error")
         revision_id = str(clip.get("revision_id") or uuid.uuid4().hex)
@@ -1614,7 +1833,6 @@ class JobRepository:
                     {update_overrides}
                     render_status = EXCLUDED.render_status,
                     render_error = EXCLUDED.render_error,
-                    revision_id = EXCLUDED.revision_id,
                     updated_at = EXCLUDED.updated_at
                 """,
                 (
@@ -1672,10 +1890,11 @@ class JobRepository:
                     SET render_status = %s,
                         render_error = %s,
                         overrides = %s::jsonb,
+                        revision_id = %s,
                         updated_at = %s
                     WHERE job_id = %s AND clip_id = %s
                     """,
-                    (render_status, render_error, json.dumps(overrides), now, job_id, clip_id),
+                    (render_status, render_error, json.dumps(overrides), uuid.uuid4().hex, now, job_id, clip_id),
                 )
             else:
                 conn.execute(
@@ -1814,7 +2033,7 @@ class JobRepository:
                 rows = conn.execute(
                     "SELECT * FROM job_clips ORDER BY created_at DESC"
                 ).fetchall()
-            return [self._normalize_clip_row(dict(r)) for r in rows]
+            return self._attach_clip_exports(conn, [self._normalize_clip_row(dict(r)) for r in rows])
 
     def delete_job(self, job_id: str) -> bool:
         """Delete a job and cascade its block, queue, and clip rows. Returns True if deleted."""
@@ -1863,14 +2082,48 @@ class JobRepository:
             WHERE jc.job_id = ANY(%s) AND jc.render_status = 'rendering'
               AND NOT EXISTS (
                   SELECT 1 FROM job_queue jq
-                  WHERE jq.job_id = jc.job_id AND jq.status = 'queued'
-                    AND starts_with(jq.action, 'rerender_clip:' || jc.clip_id || ':')
+                  WHERE jq.job_id = jc.job_id AND (
+                      (jq.clip_id = jc.clip_id AND jq.status IN ('queued', 'claimed'))
+                      OR (jq.status = 'queued' AND starts_with(jq.action, 'rerender_clip:' || jc.clip_id || ':'))
+                    )
               )
             RETURNING jc.job_id
             """,
             (reason, now, job_ids),
         ).fetchall()
         return {row["job_id"] for row in rows}
+
+    def _expire_clip_leases(
+        self, reason: str, limit: int | None = None, excluded: set[str] | None = None
+    ) -> set[str]:
+        recovered: set[str] = set()
+        with self._connect() as conn:
+            jobs = conn.execute(
+                """
+                SELECT j.* FROM jobs j WHERE j.job_id <> ALL(%s) AND EXISTS (
+                    SELECT 1 FROM job_queue q WHERE q.job_id = j.job_id
+                      AND q.clip_id IS NOT NULL AND q.status = 'claimed'
+                      AND q.lease_expires_at <= clock_timestamp()
+                )
+                ORDER BY j.job_id LIMIT %s FOR UPDATE OF j SKIP LOCKED
+                """,
+                (sorted(excluded or ()), limit),
+            ).fetchall()
+            for job in jobs:
+                expired = conn.execute(
+                    """
+                    SELECT * FROM job_queue WHERE job_id = %s AND clip_id IS NOT NULL
+                      AND status = 'claimed' AND lease_expires_at <= clock_timestamp()
+                    FOR UPDATE
+                    """,
+                    (job["job_id"],),
+                ).fetchall()
+                for item in expired:
+                    self.finish_clip_export_in_tx(
+                        conn, job, item, error=reason, error_code="lease_expired"
+                    )
+                    recovered.add(job["job_id"])
+        return recovered
 
     def recover_orphaned_jobs(
         self,
@@ -1883,7 +2136,7 @@ class JobRepository:
         """Recover expired-lease and legacy unleased orphaned jobs without touching active leases."""
         now = _utc_now()
         limit = max(1, int(batch_size))
-        recovered_ids: set[str] = set()
+        recovered_ids = self._expire_clip_leases(reason, limit)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1892,6 +2145,10 @@ class JobRepository:
                 WHERE (lease_token IS NOT NULL AND lease_expires_at <= clock_timestamp())
                    OR (
                        lease_token IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM job_queue q WHERE q.job_id = jobs.job_id
+                             AND q.clip_id IS NOT NULL AND q.status IN ('queued', 'claimed')
+                       )
                        AND (
                            status = 'running'
                            OR job_id IN (SELECT job_id FROM job_blocks WHERE status = 'running')
@@ -1905,9 +2162,6 @@ class JobRepository:
                 """,
                 (limit,),
             ).fetchall()
-            if not rows:
-                return 0
-
             for row in rows:
                 job_id = row["job_id"]
                 expired_token = row["lease_token"]
@@ -1917,7 +2171,12 @@ class JobRepository:
                         UPDATE jobs
                         SET lease_token = NULL,
                             lease_expires_at = NULL,
-                            status = CASE WHEN status IN ('running', 'queued') THEN 'failed' ELSE status END,
+                            status = CASE WHEN status IN ('running', 'queued') AND NOT EXISTS (
+                                SELECT 1 FROM job_queue q WHERE q.job_id = jobs.job_id
+                                  AND q.clip_id IS NOT NULL AND q.status IN ('queued', 'claimed')
+                            ) THEN 'failed' ELSE status END,
+                            analysis_status = CASE WHEN analysis_status = 'running'
+                                THEN 'failed' ELSE analysis_status END,
                             updated_at = %s
                         WHERE job_id = %s
                           AND lease_token = %s
@@ -1933,8 +2192,8 @@ class JobRepository:
                         UPDATE job_queue
                         SET status = 'failed',
                             error_message = COALESCE(error_message, %s),
-                            updated_at = %s
-                        WHERE job_id = %s AND status = 'claimed'
+                            updated_at = %s, lease_token = NULL, lease_expires_at = NULL
+                        WHERE job_id = %s AND status = 'claimed' AND clip_id IS NULL
                         """,
                         (reason, now, job_id),
                     )
@@ -1968,8 +2227,8 @@ class JobRepository:
                         UPDATE job_queue
                         SET status = 'failed',
                             error_message = COALESCE(error_message, %s),
-                            updated_at = %s
-                        WHERE job_id = %s AND status = 'claimed'
+                            updated_at = %s, lease_token = NULL, lease_expires_at = NULL
+                        WHERE job_id = %s AND status = 'claimed' AND clip_id IS NULL
                         RETURNING job_id
                         """,
                         (reason, now, job_id),
@@ -1978,6 +2237,8 @@ class JobRepository:
                         """
                         UPDATE jobs
                         SET status = 'failed',
+                            analysis_status = CASE WHEN analysis_status = 'running'
+                                THEN 'failed' ELSE analysis_status END,
                             updated_at = %s
                         WHERE job_id = %s AND status = 'running' AND lease_token IS NULL
                         RETURNING job_id
@@ -2009,7 +2270,7 @@ class JobRepository:
             datetime.now(timezone.utc) - timedelta(seconds=max(1, int(stale_after_sec)))
         ).isoformat()
         excluded = set(exclude_job_ids)
-        reconciled: list[str] = []
+        reconciled = sorted(self._expire_clip_leases(reason, excluded=excluded))
         with self._connect() as conn:
             expired_rows = conn.execute(
                 """
@@ -2044,6 +2305,10 @@ class JobRepository:
                 row = conn.execute(
                     """
                     SELECT job_id, lease_token,
+                           EXISTS (
+                               SELECT 1 FROM job_queue q WHERE q.job_id = jobs.job_id
+                                 AND q.clip_id IS NOT NULL AND q.status IN ('queued', 'claimed')
+                           ) AS has_clip_work,
                            (lease_token IS NOT NULL AND lease_expires_at > clock_timestamp()) AS has_active_lease,
                            (lease_token IS NOT NULL AND lease_expires_at <= clock_timestamp()) AS has_expired_lease
                     FROM jobs
@@ -2055,13 +2320,20 @@ class JobRepository:
                 if row is None or row["has_active_lease"]:
                     continue
 
+                if row["has_clip_work"] and not row["has_expired_lease"]:
+                    continue
                 if row["has_expired_lease"]:
                     cleared = conn.execute(
                         """
                         UPDATE jobs
                         SET lease_token = NULL,
                             lease_expires_at = NULL,
-                            status = CASE WHEN status IN ('running', 'queued') THEN 'failed' ELSE status END,
+                            status = CASE WHEN status IN ('running', 'queued') AND NOT EXISTS (
+                                SELECT 1 FROM job_queue q WHERE q.job_id = jobs.job_id
+                                  AND q.clip_id IS NOT NULL AND q.status IN ('queued', 'claimed')
+                            ) THEN 'failed' ELSE status END,
+                            analysis_status = CASE WHEN analysis_status = 'running'
+                                THEN 'failed' ELSE analysis_status END,
                             updated_at = %s
                         WHERE job_id = %s
                           AND lease_token = %s
@@ -2088,8 +2360,8 @@ class JobRepository:
                         UPDATE job_queue
                         SET status = 'failed',
                             error_message = COALESCE(error_message, %s),
-                            updated_at = %s
-                        WHERE job_id = %s AND status = 'claimed'
+                            updated_at = %s, lease_token = NULL, lease_expires_at = NULL
+                        WHERE job_id = %s AND status = 'claimed' AND clip_id IS NULL
                         """,
                         (reason, now, jid),
                     )
@@ -2114,8 +2386,8 @@ class JobRepository:
                         UPDATE job_queue
                         SET status = 'failed',
                             error_message = COALESCE(error_message, %s),
-                            updated_at = %s
-                        WHERE job_id = %s AND status = 'claimed'
+                            updated_at = %s, lease_token = NULL, lease_expires_at = NULL
+                        WHERE job_id = %s AND status = 'claimed' AND clip_id IS NULL
                         """,
                         (reason, now, jid),
                     )
@@ -2123,6 +2395,8 @@ class JobRepository:
                         """
                         UPDATE jobs
                         SET status = 'failed',
+                            analysis_status = CASE WHEN analysis_status = 'running'
+                                THEN 'failed' ELSE analysis_status END,
                             updated_at = %s
                         WHERE job_id = %s AND status = 'running' AND lease_token IS NULL
                         """,
@@ -2131,7 +2405,7 @@ class JobRepository:
                     if blocks.rowcount or clips or queue_cur.rowcount or cur.rowcount:
                         self._settle_orphaned_billing(conn, jid, completed_charges)
                         reconciled.append(jid)
-        return reconciled
+        return sorted(set(reconciled))
 
     def append_job_event(
         self, job_id: str, payload: dict[str, Any], *, event_type: str = "job_update"
@@ -2204,6 +2478,8 @@ class JobRepository:
         action: str,
         preserve_job_status: bool,
         now: str,
+        clip_id: str | None = None,
+        export_id: str | None = None,
     ) -> dict[str, Any]:
         """Enqueue using the caller's transaction and its lock on the parent job."""
         queue_id = f"q_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -2215,11 +2491,12 @@ class JobRepository:
                 """
                 SELECT * FROM job_queue
                 WHERE job_id = %s AND action = %s AND status = 'queued'
+                  AND (clip_id IS NOT NULL) = %s
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (job_id, action),
+                (job_id, action, clip_id is not None),
             ).fetchone()
-        else:
+        elif clip_id is None:
             existing = conn.execute(
                 """
                 SELECT * FROM job_queue
@@ -2228,6 +2505,8 @@ class JobRepository:
                 """,
                 (job_id,),
             ).fetchone()
+        else:
+            existing = None
         if existing is not None:
             return dict(existing)
 
@@ -2235,11 +2514,11 @@ class JobRepository:
             """
             INSERT INTO job_queue (
                 queue_id, job_id, action, status, worker_id,
-                error_message, heartbeat_at, created_at, updated_at
+                error_message, heartbeat_at, created_at, updated_at, clip_id, export_id
             )
-            VALUES (%s, %s, %s, 'queued', NULL, NULL, %s, %s, %s)
+            VALUES (%s, %s, %s, 'queued', NULL, NULL, %s, %s, %s, %s, %s)
             """,
-            (queue_id, job_id, action, now, now, now),
+            (queue_id, job_id, action, now, now, now, clip_id, export_id),
         )
         conn.execute("SELECT pg_notify(%s, %s)", (JOB_QUEUE_CHANNEL, job_id))
         if not should_preserve:
@@ -2268,8 +2547,11 @@ class JobRepository:
             ).fetchone()
             if job_row is None:
                 raise JobRecordNotFoundError(f"Job not found: {job_id}")
-            if job_row.get("status") != "completed":
-                raise JobStateConflictError("Single-clip re-render requires the parent job to be completed")
+            if job_row["status"] == "cancelled" or (
+                job_row["analysis_status"] != "completed"
+                and job_row["status"] not in ("completed", "awaiting_selection")
+            ):
+                raise JobStateConflictError("Single-clip re-render requires completed source analysis")
 
             clip_row = conn.execute(
                 "SELECT * FROM job_clips WHERE job_id = %s AND clip_id = %s FOR UPDATE",
@@ -2278,6 +2560,8 @@ class JobRepository:
             if clip_row is None:
                 raise ClipRecordNotFoundError(f"Clip '{clip_id}' has no persisted clip record")
 
+            if clip_row["render_status"] not in ("draft", "ready", "failed", "rendering"):
+                raise JobStateConflictError("Clip is unavailable for export")
             job_dict = dict(job_row)
             job_dict["job_config"] = _parse_job_config(
                 job_dict.get("job_config"),
@@ -2285,12 +2569,18 @@ class JobRepository:
                 max_sec=float(job_dict.get("max_clip_sec") or 75.0),
             )
             job_dict["telemetry"] = _parse_json_obj(job_dict.get("telemetry"), {})
-            normalized_clip = self._normalize_clip_row(dict(clip_row))
+            normalized_clip = self._attach_clip_exports(conn, [self._normalize_clip_row(clip_row)])[0]
             merged_overrides, start_block = prepare_rerender(job_dict, normalized_clip)
             if start_block not in ("clip_fetcher", "reframer", "renderer"):
                 raise ValueError(f"Unsupported clip rerender start block: {start_block}")
 
             now = _utc_now()
+            previous_overrides = normalized_clip["overrides"]
+            revision_id = clip_row["revision_id"]
+            if ClipOverrides.model_validate(merged_overrides) == ClipOverrides.model_validate(previous_overrides):
+                merged_overrides = previous_overrides
+            else:
+                revision_id = uuid.uuid4().hex
             updated_clip = conn.execute(
                 """
                 UPDATE job_clips
@@ -2298,109 +2588,193 @@ class JobRepository:
                     overrides = %s::jsonb, revision_id = %s, updated_at = %s
                 WHERE job_id = %s AND clip_id = %s RETURNING *
                 """,
-                (json.dumps(merged_overrides), uuid.uuid4().hex, now, job_id, clip_id),
+                (json.dumps(merged_overrides), revision_id, now, job_id, clip_id),
             ).fetchone()
             assert updated_clip is not None
-            q_item = self._enqueue_in_tx(
-                conn,
-                job_id=job_id,
-                action=f"rerender_clip:{clip_id}:{start_block}",
-                preserve_job_status=True,
-                now=now,
+            q_item = self._queue_clip_export_in_tx(
+                conn, job_row, updated_clip, JobConfig.model_validate(job_dict["job_config"]),
+                start_block, price, rerender=True, now=now,
             )
-            if price is not None and self.billing is not None and job_row["user_id"]:
-                resolution = (
-                    ClipOverrides.model_validate(merged_overrides).output_resolution
-                    or JobConfig.model_validate(job_dict["job_config"]).output_resolution
-                )
-                queue_id = q_item["queue_id"]
-                if q_item["render_resolution"] != resolution:
-                    self._settle_billing_in_tx(conn, job_row, scopes={queue_id})
-                    self._charge_render_in_tx(
-                        conn, job_row, {clip_id: queue_id}, price(resolution),
-                        attempt=uuid.uuid4().hex, reason="rerender",
-                    )
-                    conn.execute(
-                        "UPDATE job_queue SET render_resolution = %s WHERE queue_id = %s",
-                        (resolution, queue_id),
-                    )
-                    q_item["render_resolution"] = resolution
-            return self._normalize_clip_row(dict(updated_clip)), q_item
+            conn.execute(
+                """UPDATE jobs SET status = 'running', analysis_status = 'completed', updated_at = %s,
+                       telemetry = telemetry - 'auto_export_paused_reason' WHERE job_id = %s""",
+                (now, job_id),
+            )
+            return self._attach_clip_exports(conn, [self._normalize_clip_row(updated_clip)])[0], q_item
 
     def claim_next_queue_item(
         self,
         worker_id: str = "worker-main",
         *,
         lease_ttl_sec: int | None = None,
+        queue_id: str | None = None,
+        parent_lease: str | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically claim the oldest eligible `queued` item and acquire a PostgreSQL job lease."""
+        """Claim an eligible item, using the parent lease only for job-wide work."""
         now = _utc_now()
         ttl = max(1, int(lease_ttl_sec if lease_ttl_sec is not None else self.default_lease_ttl_sec))
         token = str(uuid.uuid4())
+        row_lock = "FOR UPDATE OF j" if queue_id is not None else "FOR UPDATE OF j SKIP LOCKED"
+        no_conflicting_claim = """
+            NOT EXISTS (
+                SELECT 1 FROM job_queue AS held
+                WHERE held.job_id = q.job_id AND held.status = 'claimed'
+                  AND (q.clip_id IS NULL OR held.clip_id IS NULL OR held.clip_id = q.clip_id)
+            )
+        """
         with self._connect() as conn:
             candidate = conn.execute(
-                """
+                f"""
                 SELECT j.job_id, q.queue_id
-                FROM jobs AS j
-                JOIN job_queue AS q ON q.job_id = j.job_id
-                WHERE q.status = 'queued'
-                  AND j.status <> 'cancelled'
-                  AND j.lease_token IS NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM job_queue AS held
-                      WHERE held.job_id = j.job_id AND held.status = 'claimed'
+                FROM jobs AS j JOIN job_queue AS q ON q.job_id = j.job_id
+                WHERE q.status = 'queued' AND j.status <> 'cancelled'
+                  AND (%s::text IS NULL OR q.queue_id = %s)
+                  AND (
+                      (%s::uuid IS NULL AND j.lease_token IS NULL)
+                      OR (q.clip_id IS NOT NULL AND j.lease_token = %s::uuid
+                          AND j.lease_expires_at > clock_timestamp())
                   )
+                  AND {no_conflicting_claim}
                 ORDER BY q.created_at ASC, q.queue_id ASC
-                LIMIT 1 FOR UPDATE OF j SKIP LOCKED
-                """
+                LIMIT 1 {row_lock}
+                """,
+                (queue_id, queue_id, parent_lease, parent_lease),
             ).fetchone()
             if candidate is None:
                 return None
-
             job_id = candidate["job_id"]
-            queue_id = candidate["queue_id"]
-
             claimed = conn.execute(
-                """
+                f"""
                 UPDATE job_queue AS q
-                SET status = 'claimed',
-                    worker_id = %s,
-                    heartbeat_at = %s,
-                    updated_at = %s
-                WHERE q.queue_id = %s
-                  AND q.job_id = %s
-                  AND q.status = 'queued'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM job_queue AS held
-                      WHERE held.job_id = q.job_id AND held.status = 'claimed'
-                  )
+                SET status = 'claimed', worker_id = %s, heartbeat_at = %s, updated_at = %s,
+                    lease_token = %s::uuid,
+                    lease_expires_at = clock_timestamp() + make_interval(secs => %s)
+                WHERE q.queue_id = %s AND q.status = 'queued' AND {no_conflicting_claim}
                 RETURNING q.*
                 """,
-                (worker_id, now, now, queue_id, job_id),
+                (worker_id, now, now, token, ttl, candidate["queue_id"]),
             ).fetchone()
-            lease = conn.execute(
-                """
-                UPDATE jobs
-                SET lease_token = %s::uuid,
-                    lease_expires_at = clock_timestamp() + make_interval(secs => %s)
-                WHERE job_id = %s
-                  AND lease_token IS NULL
-                  AND status <> 'cancelled'
-                RETURNING lease_token, lease_expires_at
-                """,
-                (token, ttl, job_id),
-            ).fetchone()
-            if claimed is None or lease is None:
-                conn.rollback()
+            if claimed is None:
                 return None
+            if claimed["clip_id"] is None:
+                conn.execute(
+                    "UPDATE jobs SET lease_token = %s, lease_expires_at = %s WHERE job_id = %s",
+                    (claimed["lease_token"], claimed["lease_expires_at"], job_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE clip_exports SET status = 'exporting', started_at = clock_timestamp(),
+                           updated_at = clock_timestamp() WHERE export_id = %s""",
+                    (claimed["export_id"],),
+                )
+            return {**claimed, "lease_token": token,
+                    "lease_expires_at": claimed["lease_expires_at"].isoformat()}
 
-            result = dict(claimed)
-            result["lease_token"] = str(lease["lease_token"])
-            expires_at = lease["lease_expires_at"]
-            result["lease_expires_at"] = (
-                expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at
+    @staticmethod
+    def _verify_queue_lease_in_tx(conn: Connection, queue_id: str, token: str) -> bool:
+        return conn.execute(
+            """SELECT 1 FROM job_queue q JOIN jobs j ON j.job_id = q.job_id
+               WHERE q.queue_id = %s AND q.status = 'claimed' AND q.lease_token = %s::uuid
+                 AND q.lease_expires_at > clock_timestamp() AND j.status <> 'cancelled'""",
+            (queue_id, token),
+        ).fetchone() is not None
+
+    def verify_queue_lease(self, queue_id: str, token: str) -> bool:
+        with self._connect() as conn:
+            return self._verify_queue_lease_in_tx(conn, queue_id, token)
+
+    def renew_clip_lease(self, queue_id: str, token: str, ttl: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                """UPDATE job_queue SET lease_expires_at = clock_timestamp() + make_interval(secs => %s),
+                       heartbeat_at = %s, updated_at = %s
+                   WHERE queue_id = %s AND clip_id IS NOT NULL AND status = 'claimed'
+                     AND lease_token = %s::uuid AND lease_expires_at > clock_timestamp()""",
+                (ttl, _utc_now(), _utc_now(), queue_id, token),
+            ).rowcount == 1
+
+    @contextmanager
+    def manifest_lock(
+        self, job_id: str, queue_id: str, token: str
+    ) -> Iterator[tuple[Connection, dict[str, Any]]]:
+        """Serialize a manifest merge and receipt update with claims, cancellation, and recovery."""
+        with self.locked_job(job_id) as (conn, job):
+            if not self._verify_queue_lease_in_tx(conn, queue_id, token):
+                raise JobLeaseLostError(f"Lost active export lease for queue item '{queue_id}'")
+            yield conn, job
+
+    def get_export_inputs(self, export_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT e.*, r.overrides FROM clip_exports e JOIN clip_revisions r USING (revision_id)
+                   WHERE e.export_id = %s""",
+                (export_id,),
+            ).fetchone()
+            if row is None:
+                raise ClipRecordNotFoundError(f"Export '{export_id}' has no frozen revision")
+            return row
+
+    def finish_clip_export_in_tx(
+        self, conn: Connection, job: dict[str, Any], item: dict[str, Any],
+        *, output: dict[str, Any] | None = None, error: str | None = None,
+        error_code: str | None = None, cancelled: bool = False,
+    ) -> None:
+        """Commit one terminal receipt, its clip state, and its billing outcome."""
+        queue_id, clip_id, job_id = item["queue_id"], item["clip_id"], job["job_id"]
+        status = "exported" if output is not None else ("cancelled" if cancelled else "failed")
+        media = output or {}
+        receipt = conn.execute(
+            """
+            UPDATE clip_exports SET status = %s, error_message = %s, error_code = %s,
+                video_key = %s, subtitle_key = %s, poster_key = %s, file_size_bytes = %s, duration_sec = %s,
+                updated_at = clock_timestamp(), completed_at = clock_timestamp()
+            WHERE export_id = %s AND queue_id = %s AND status IN ('queued', 'exporting')
+            RETURNING revision_id, billing_key
+            """,
+            (status, error, error_code, media.get("video_key"), media.get("subtitle_key"),
+             media.get("poster_key"), media.get("file_size_bytes"), media.get("duration_sec"),
+             item["export_id"], queue_id),
+        ).fetchone()
+        if receipt is None:
+            return
+        now = _utc_now()
+        conn.execute(
+            """UPDATE job_queue SET status = %s, error_message = %s, updated_at = %s,
+                   lease_token = NULL, lease_expires_at = NULL WHERE queue_id = %s""",
+            ("completed" if output is not None else status, error, now, queue_id),
+        )
+        pending = conn.execute(
+            """SELECT 1 FROM job_queue WHERE job_id = %s AND clip_id = %s
+               AND status = 'queued' LIMIT 1""",
+            (job_id, clip_id),
+        ).fetchone() is not None
+        conn.execute(
+            """UPDATE job_clips SET render_status = %s, render_error = %s, updated_at = %s
+               WHERE job_id = %s AND clip_id = %s""",
+            ("rendering" if pending else ("ready" if output is not None else status),
+             None if pending else error, now, job_id, clip_id),
+        )
+        if output is not None:
+            conn.execute(
+                """UPDATE job_clips SET video_key = %s, subtitle_key = %s, poster_key = %s,
+                       file_size_bytes = %s, duration_sec = %s, exported_revision_id = %s
+                   WHERE job_id = %s AND clip_id = %s""",
+                (output["video_key"], output["subtitle_key"], output["poster_key"],
+                 output["file_size_bytes"], output["duration_sec"], receipt["revision_id"],
+                 job_id, clip_id),
             )
-            return result
+        self._settle_billing_in_tx(
+            conn, job, scopes={queue_id},
+            completed={receipt["billing_key"]} if output is not None else set(),
+        )
+        conn.execute(
+            """UPDATE jobs SET status = 'completed', updated_at = %s
+               WHERE job_id = %s AND status <> 'cancelled' AND NOT EXISTS (
+                   SELECT 1 FROM clip_exports WHERE job_id = %s AND status IN ('queued', 'exporting')
+               )""",
+            (now, job_id, job_id),
+        )
+        conn.execute("SELECT pg_notify(%s, %s)", (JOB_QUEUE_CHANNEL, job_id))
 
     def complete_queue_item(
         self,
@@ -2418,19 +2792,31 @@ class JobRepository:
             return False
         with self._connect() as conn:
             q_row = conn.execute(
-                "SELECT queue_id, job_id FROM job_queue WHERE queue_id = %s",
+                "SELECT * FROM job_queue WHERE queue_id = %s",
                 (queue_id,),
             ).fetchone()
             if q_row is None:
                 return False
             job_id = q_row["job_id"]
             job_row = conn.execute(
-                "SELECT job_id, lease_token FROM jobs WHERE job_id = %s FOR UPDATE",
+                "SELECT * FROM jobs WHERE job_id = %s FOR UPDATE",
                 (job_id,),
             ).fetchone()
             if job_row is None:
                 return False
+            if q_row["clip_id"] is not None:
+                if clean_token is not None and not self._verify_queue_lease_in_tx(conn, queue_id, clean_token):
+                    return False
+                if status == "claimed":
+                    return False
+                self.finish_clip_export_in_tx(
+                    conn, job_row, q_row, error=error_message or "Export ended before publication",
+                    cancelled=status == "cancelled",
+                )
+                return True
             if clean_token is not None:
+                if not self._verify_queue_lease_in_tx(conn, queue_id, clean_token):
+                    return False
                 current_token = str(job_row["lease_token"]) if job_row["lease_token"] is not None else None
                 if current_token != clean_token:
                     return False
@@ -2438,10 +2824,12 @@ class JobRepository:
             cur = conn.execute(
                 """
                 UPDATE job_queue
-                SET status = %s, error_message = %s, heartbeat_at = %s, updated_at = %s
+                SET status = %s, error_message = %s, heartbeat_at = %s, updated_at = %s,
+                    lease_token = CASE WHEN %s THEN NULL ELSE lease_token END,
+                    lease_expires_at = CASE WHEN %s THEN NULL ELSE lease_expires_at END
                 WHERE queue_id = %s
                 """,
-                (status, error_message, now, now, queue_id),
+                (status, error_message, now, now, status != "claimed", status != "claimed", queue_id),
             )
             if release_lease and status != "claimed":
                 if clean_token is not None:
@@ -2485,11 +2873,18 @@ class JobRepository:
             conn.execute(
                 """
                 UPDATE job_queue
-                SET status = 'cancelled', updated_at = %s
+                SET status = 'cancelled', updated_at = %s, lease_token = NULL, lease_expires_at = NULL
                 WHERE job_id = %s AND status IN ('queued', 'claimed')
                 """,
                 (now, job_id),
             )
+            cancelled_exports = conn.execute(
+                """UPDATE clip_exports SET status = 'cancelled', completed_at = clock_timestamp(),
+                       updated_at = clock_timestamp() WHERE job_id = %s AND status IN ('queued', 'exporting')
+                   RETURNING queue_id""",
+                (job_id,),
+            ).fetchall()
+            self._settle_billing_in_tx(conn, row, scopes={e["queue_id"] for e in cancelled_exports})
             conn.execute(
                 """
                 UPDATE job_blocks
@@ -2502,6 +2897,7 @@ class JobRepository:
                 """
                 UPDATE jobs
                 SET status = 'cancelled',
+                    analysis_status = CASE WHEN analysis_status = 'completed' THEN 'completed' ELSE 'cancelled' END,
                     lease_token = NULL,
                     lease_expires_at = NULL,
                     updated_at = %s
@@ -2571,5 +2967,7 @@ class JobRepository:
             "SELECT * FROM job_clips WHERE job_id = %s ORDER BY clip_id ASC",
             (job_id,),
         ).fetchall()
-        job_dict["clips"] = [self._normalize_clip_row(dict(c)) for c in clip_rows]
+        job_dict["clips"] = self._attach_clip_exports(
+            conn, [self._normalize_clip_row(dict(c)) for c in clip_rows]
+        )
         return job_dict

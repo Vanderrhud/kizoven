@@ -318,7 +318,7 @@ def test_review_selection_charges_all_clips_or_none(billing_app, owner, monkeypa
     monkeypatch.setattr(runner, "drain_queue_once", AsyncMock(return_value=0))
     response = client.post(url + "/select-clips", json=payload)
     assert response.status_code == (202 if async_mode else 200)
-    assert response.json()["status"] == ("queued" if async_mode else "completed")
+    assert response.json()["status"] == ("running" if async_mode else "completed")
     assert response.json()["job_config"]["selected_clip_ids"] == ["clip_01", "clip_02"]
     assert _accounting(billing_app, user)[-2:] == [("charge", -4, "clip_01"), ("charge", -4, "clip_02")]
     assert client.post(url + "/select-clips", json=payload).status_code == 409
@@ -336,8 +336,14 @@ def test_auto_402_keeps_analysis_and_starts_no_render(billing_app, owner, monkey
     fetch = Mock()
     monkeypatch.setattr(billing_app.state.registry.get_active("clip_fetcher"), "run", fetch)
     response = client.post(url + "/run-all")
-    assert response.status_code == 402
-    assert client.get(url).json()["error_code"] == "insufficient_credits"
+    assert response.status_code == 200
+    paused = response.json()
+    assert paused["status"] == "awaiting_selection"
+    assert paused["analysis_status"] == "completed"
+    assert paused["error_code"] == "insufficient_credits"
+    assert paused["telemetry"]["auto_export_paused_reason"] == "insufficient_credits"
+    assert [clip["render_status"] for clip in paused["clips"]] == ["draft", "draft"]
+    assert all(clip["exports"] == [] for clip in paused["clips"])
     assert _accounting(billing_app, user) == [("grant", 26, None), ("charge", -21, None)]
     fetch.assert_not_called()
 
@@ -369,16 +375,17 @@ def test_partial_render_only_refunds_unfinished_clip(billing_app, owner, monkeyp
     adapter = billing_app.state.registry.get_active("renderer")
     render = adapter.run
 
-    def publish_one_then_fail(ctx):
-        artifact = render(ctx)
-        artifact.outputs = artifact.outputs[:1]
-        ctx.workspace.write_json_artifact(adapter.output_artifact, artifact)
-        raise RuntimeError("second clip failed")
+    def render_with_one_failure(ctx):
+        if ctx.target_clip_id == "clip_02":
+            raise RuntimeError("second clip failed")
+        return render(ctx)
 
-    monkeypatch.setattr(adapter, "run", publish_one_then_fail)
-    with pytest.raises(RuntimeError, match="second clip failed"):
-        client.post(url + "/run-all")
-    assert client.post(url + "/cancel").status_code == 200
+    monkeypatch.setattr(adapter, "run", render_with_one_failure)
+    response = client.post(url + "/run-all")
+    assert response.status_code == 200
+    snapshot = response.json()
+    assert snapshot["status"] == "completed"
+    assert snapshot["export_summary"]["exported"] == snapshot["export_summary"]["failed"] == 1
     assert _accounting(billing_app, user) == [
         ("grant", 27, None), ("charge", -21, None), ("charge", -3, "clip_01"),
         ("charge", -3, "clip_02"), ("refund", 3, "clip_02"),
@@ -459,6 +466,8 @@ def test_cancel_after_analysis_charge_refunds_unfinished_work(billing_app, owner
         async def stop_during_transcription(blocks, ctx, registry, storage, **kwargs):
             kwargs["on_block_start"]("ingestor")
             registry.get_active("ingestor").run(ctx)
+            name = registry.get_active("ingestor").output_artifact
+            storage.save_file(ctx.job_id, name, ctx.workspace.resolve_artifact_path(name))
             kwargs["on_block_complete"]("ingestor")
             kwargs["on_block_start"]("transcriber")
             charged.set()
@@ -487,14 +496,12 @@ def test_cancel_after_analysis_charge_refunds_unfinished_work(billing_app, owner
     ]
 
 
-def test_auto_substitutes_reserve_clip_without_double_charging(billing_app, owner, monkeypatch):
+def test_auto_exports_planned_clips_and_preserves_unselected_drafts(billing_app, owner, monkeypatch):
     client, user = owner
     _fund(billing_app, user, 24)
     url = _new_job(client)
-    registry = billing_app.state.registry
-    curator = registry.get_active("curator")
-    fetcher = registry.get_active("clip_fetcher")
-    curate, fetch = curator.run, fetcher.run
+    curator = billing_app.state.registry.get_active("curator")
+    curate = curator.run
 
     def plan_one_with_reserve(ctx):
         plan = curate(ctx)
@@ -502,20 +509,12 @@ def test_auto_substitutes_reserve_clip_without_double_charging(billing_app, owne
         ctx.workspace.write_json_artifact(curator.output_artifact, plan)
         return plan
 
-    def fetch_reserve(ctx):
-        assert _accounting(billing_app, user)[-1] == ("charge", -3, "clip_01")
-        artifact = fetch(ctx)
-        artifact.clips = artifact.clips[1:]
-        ctx.workspace.write_json_artifact(fetcher.output_artifact, artifact)
-        return artifact
-
     monkeypatch.setattr(curator, "run", plan_one_with_reserve)
-    monkeypatch.setattr(fetcher, "run", fetch_reserve)
     completed = client.post(url + "/run-all").json()
-    assert [clip["clip_id"] for clip in completed["clips"]] == ["clip_02"]
-    assert _accounting(billing_app, user)[-3:] == [
-        ("charge", -3, "clip_01"), ("refund", 3, "clip_01"), ("charge", -3, "clip_02"),
+    assert [(clip["clip_id"], clip["render_status"]) for clip in completed["clips"]] == [
+        ("clip_01", "ready"), ("clip_02", "draft"),
     ]
+    assert _accounting(billing_app, user)[-1] == ("charge", -3, "clip_01")
 
 
 def test_review_can_enqueue_render_while_analysis_queue_is_still_claimed(billing_app, owner, monkeypatch):
@@ -535,5 +534,5 @@ def test_review_can_enqueue_render_while_analysis_queue_is_still_claimed(billing
     assert repo.claim_next_queue_item() is None
     repo.complete_queue_item(analysis["queue_id"])
     render = repo.claim_next_queue_item()
-    assert render["action"] == "resume_from_clip_fetcher"
+    assert render["action"] == f"export_clip:clip_01:{render['export_id']}"
     assert _accounting(billing_app, user)[-1] == ("charge", -3, "clip_01")
