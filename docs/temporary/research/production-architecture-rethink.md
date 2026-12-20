@@ -88,6 +88,32 @@ The founder audited the `2026-12-15` assumptions on `2026-12-20`, moved `D-012` 
    - Codex provides implementation + verification evidence across builds, happy paths, and failure recovery.
    - Measure usable drafts, exports completed, failures, and API/compute cost at every test batch.
 
+### 6. Backend Architecture Reconstruction Map (Implemented vs. Partial vs. Remaining)
+
+This map tracks architectural items from the Codex blueprints (excluding UI redesign and items rejected or parked by the founder) against the codebase on branch `feat/reconstruct-6block-core`:
+
+| Status | Architecture Item | Current State / Remaining Gap |
+| --- | --- | --- |
+| **Implemented** | PostgreSQL job leases, heartbeats, expiry-only recovery, and attempt-scoped staging/fenced publication | `jobs.lease_token`, `jobs.lease_expires_at`, `attempts/<lease_token>/`, and lease-checked completion/recovery live in `db.py`, `runner.py`, `workspace.py`, and `adapter.py`. |
+| **Implemented** | Full-duration credit preflight when source duration is known | Enforced before analysis in `runner.py` and `POST /api/jobs` + `/enqueue`. |
+| **Implemented** | Local upload anti-collision | `uploaded_media` jobs no longer deduplicate solely by raw filename; explicit `upload_fingerprint` supported. |
+| **Implemented** | Original audio track locking (`Ingestor` -> `Clip Fetcher`) | `selected_audio_format` and `selected_audio_language` persisted in `01_meta.json` and honored during fetch. |
+| **Implemented** | Renderer audio verification & independent per-clip manifest publication | `ffprobe` errors fail loudly; rendered MP4 audio verified; each clip publishes independently to `06_render_manifest.json`. |
+| **Implemented** | Honest `1080p` guard, inward-trim raw clip reuse, and Curator proportional scaling fix | Rejects `<1080p` upscale, reuses buffered raw clips on inward trims, and preserves `explicit_clip_range` across DB round-trips. |
+| **Implemented** | Persistent draft Quick-Fix overrides, `expected_head_revision_id` (`409`), and editor/renderer word parity | Plan-only draft edits persist in `job_clips` with `revision_id`; editor uses the same word-span intersection helper as Renderer. |
+| **Implemented** | Permanent account hard delete & durable media cleanup | Landed in Phase 1b on `main`. |
+| **Partial** | Two-engine / two-workflow split (Source Analysis vs. independent Per-Clip Export) | Draft overrides and single-clip rerenders are separated and Renderer publishes per clip, but primary `auto` and `select-clips` paths still queue Blocks 4–6 as one multi-clip batch job rather than independent per-clip export queue jobs with per-clip retry/state/receipts. |
+| **Partial** | Separate entity state machines (`Source` / `Discovery` / `Clip Revision` / `Export`) | `job_clips.render_status` and `revision_id` exist, but lifecycle still hangs off parent `jobs.status` without immutable source versions, frozen export revision snapshots, or per-clip export receipts. |
+| **Partial** | Staging-to-immutable upload pipeline | Filename collision is fixed and uploads lock once processing starts, but chunked/resumable uploads and separate staging-to-immutable verification are not built. |
+| **Remaining** | Separate worker process from HTTP API & cross-process durable SSE events | Worker currently runs inside the FastAPI process and SSE subscribers are process-local in memory (`JobRunner._subscribers`). Needs standalone worker entrypoint and PostgreSQL-backed event cursor or `LISTEN/NOTIFY`. |
+| **Remaining** | Multi-tool modular boundary (`platform/{identity,billing,assets,work}` vs. `tools/clipper`) | Modules remain unified under `app/` with `BlockRegistry` tied to the six Video Clipper blocks. |
+| **Remaining** | Playable draft preview pipeline | Review Mode still pauses after Block 3 (`Curator`) with no playable candidate video slices prior to export confirmation. |
+| **Remaining** | Split media delivery (playback grant with verified HTTP `206 Range` vs. attachment download) | Artifact endpoint still serves `307` redirects paired with credentialed requests rather than anonymous playback grants with auto-renewal vs. download disposition. |
+| **Remaining** | E2B worker direct manifest publication (`sandbox_worker.py`) | Remote worker output sync still relies on file `mtime`/`size` scanning rather than direct per-attempt manifest publication. |
+| **Remaining** | Media engine precision & Reframer optimization | Integer `90,000 ticks/s` timeline, pinned identical font binaries between browser and worker, sequential low-res proxy decoding in `Reframer`, and crop-track reuse for text-only rerenders are not built. |
+| **Remaining** | Curator discovery quality upgrades | Neighboring context across long transcript chunks and tighter sentence/pause boundary alignment for mixed Indonesian + English speech are not built. |
+| **Remaining** | Cursor/limit pagination on Assets Library API (`GET /jobs`, `GET /clips`) | Endpoints still return full lists without pagination. |
+
 ## Conclusion
 
 All reconstruction decisions have been audited against founder rulings (`2026-12-20`): `D-012` is moved to Inactive, and `D-013` in [DECISIONS.md](../../static/DECISIONS.md) is the clean active baseline alongside `D-011` and [PRODUCT.md](../../living/PRODUCT.md). Rejected AI assumptions (strict `60m / 1 GiB / 1 active / 3 per day` intake caps, Auto-Export `3 of 5` cap, Quick-Fix `±3s` trim cap, and hard `max_clips = 5` default forcing) are explicitly struck from active scope, and deferred lifecycle/pricing policies (72-hour automatic deletion, `no_matches` free outcome, commercial rates, V1 exclusion removals, and auto-retry lease policy) are marked as parked. Active behavioral contracts for the core 6-block stabilization live in OpenSpec (`reconstruct-6block-core`).
