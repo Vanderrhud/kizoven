@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, AsyncIterator, Callable, Iterator
 
 from app.billing.errors import InsufficientCreditsError
 from app.billing.pricing import analysis_cost, render_cost, rerender_cost
@@ -37,7 +38,21 @@ from app.contracts.schemas import (
 )
 from app.contracts.workspace import JobWorkspace
 from app.storage.adapter import LocalStorageAdapter, StorageAdapter, build_object_key
-from app.storage.db import JobRecordNotFoundError, JobRepository, JobStateConflictError
+from app.storage.db import (
+    JobLeaseLostError,
+    JobRecordNotFoundError,
+    JobRepository,
+    JobStateConflictError,
+)
+
+
+def _valid_positive_duration(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        return None
+    return fval
 
 
 class WorkerBusyError(RuntimeError):
@@ -85,6 +100,15 @@ class JobRunner:
         self.storage = storage or LocalStorageAdapter(self.jobs_dir)
         self.compute = compute or LocalComputeAdapter(max_concurrent=1)
         self._stale_after_sec = max(60, int(stale_after_sec))
+        self._lease_ttl_sec = max(
+            5, int(getattr(settings, "job_lease_ttl_sec", 120) or 120)
+        )
+        raw_hb = float(getattr(settings, "job_lease_heartbeat_sec", 30) or 30)
+        self._lease_heartbeat_sec = max(
+            1.0, min(raw_hb, max(1.0, self._lease_ttl_sec / 3.0))
+        )
+        if settings is not None and isinstance(self.repo, JobRepository):
+            self.repo.default_lease_ttl_sec = self._lease_ttl_sec
         self._lock = asyncio.Lock()
         self._reserved_slots: int = 0
         self._pending_compute_slots: int = 0
@@ -93,9 +117,96 @@ class JobRunner:
         self._dispatcher_task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._live_job_counts: dict[str, int] = {}
+        self._active_leases: dict[str, str] = {}
+        self._lost_lease_jobs: set[str] = set()
         self._live_lock = threading.Lock()
         if isinstance(self.compute, ComputeAdapter):
             self.compute.bind_erasure_repository(repo)
+
+    def _get_active_lease(self, job_id: str) -> str | None:
+        with self._live_lock:
+            return self._active_leases.get(job_id)
+
+    def _is_lease_lost(self, job_id: str) -> bool:
+        with self._live_lock:
+            return job_id in self._lost_lease_jobs
+
+    def _verify_active_lease(self, job_id: str) -> str | None:
+        """Verify that this worker still owns its active DB lease (if one is held)."""
+        token = self._get_active_lease(job_id)
+        if token is None:
+            return None
+        if self._is_lease_lost(job_id) or not self.repo.verify_job_lease(job_id, token):
+            with self._live_lock:
+                self._lost_lease_jobs.add(job_id)
+            raise JobLeaseLostError(f"Lost active lease for job '{job_id}'")
+        return token
+
+    def _should_stop_compute(self, job_id: str) -> bool:
+        return self._is_lease_lost(job_id) or self._is_cancelled(job_id)
+
+    def publish_staged_artifact(
+        self, job_id: str, attempt_token: str, rel_path: str
+    ) -> str:
+        """Fence on active DB lease before promoting a staged attempt artifact to committed storage."""
+        if not self.repo.verify_job_lease(job_id, attempt_token):
+            with self._live_lock:
+                self._lost_lease_jobs.add(job_id)
+            raise JobLeaseLostError(
+                f"Cannot publish '{rel_path}': lease lost for job '{job_id}'"
+            )
+        return self.storage.publish_attempt_artifact(job_id, attempt_token, rel_path)
+
+    @asynccontextmanager
+    async def _lease_heartbeat(
+        self,
+        job_id: str,
+        lease_token: str | None,
+        *,
+        queue_id: str | None = None,
+    ) -> AsyncIterator[None]:
+        """Periodically renew `jobs.lease_expires_at` and cancel compute immediately if ownership is lost."""
+        if not isinstance(lease_token, str) or not lease_token:
+            yield
+            return
+
+        with self._live_lock:
+            self._active_leases[job_id] = lease_token
+            self._lost_lease_jobs.discard(job_id)
+
+        async def _beat() -> None:
+            while True:
+                await asyncio.sleep(self._lease_heartbeat_sec)
+                try:
+                    renewed = await asyncio.to_thread(
+                        self.repo.renew_job_lease,
+                        job_id,
+                        lease_token,
+                        lease_ttl_sec=self._lease_ttl_sec,
+                        queue_id=queue_id,
+                    )
+                except Exception:
+                    continue
+                if not renewed:
+                    with self._live_lock:
+                        self._lost_lease_jobs.add(job_id)
+                    try:
+                        self.compute.cancel_job(job_id)
+                    except Exception:
+                        pass
+                    return
+
+        beat_task = asyncio.create_task(_beat())
+        try:
+            yield
+        finally:
+            beat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await beat_task
+            with self._live_lock:
+                if self._active_leases.get(job_id) == lease_token:
+                    del self._active_leases[job_id]
+                self._lost_lease_jobs.discard(job_id)
 
     def is_job_live(self, job_id: str) -> bool:
         with self._live_lock:
@@ -202,6 +313,8 @@ class JobRunner:
         job_id = job["job_id"]
         enriched = dict(job)
         enriched.pop("billing_pending", None)
+        enriched.pop("lease_token", None)
+        enriched.pop("lease_expires_at", None)
         enriched["artifacts"] = self.storage.list_files(job_id)
         q_pos = self.repo.get_queue_position(job_id)
         if q_pos is not None:
@@ -276,12 +389,29 @@ class JobRunner:
             completed_charges=self._completed_charges if self.billing is not None else None,
         )
 
-    def _check_credit_preflight(self, job: dict[str, Any]) -> None:
-        if (
-            self.billing is not None
-            and job.get("user_id")
-            and self.billing.get_balance(job["user_id"]) < analysis_cost(1, self.settings)
-        ):
+    def _check_credit_preflight(
+        self, job: dict[str, Any], *, duration_sec: float | None = None
+    ) -> None:
+        if self.billing is None or not job.get("user_id"):
+            return
+        known_duration = _valid_positive_duration(duration_sec)
+        if known_duration is None:
+            job_id = job.get("job_id")
+            if job_id and self.storage.exists(job_id, "01_meta.json"):
+                try:
+                    meta = self.storage.read_json(job_id, "01_meta.json")
+                    if isinstance(meta, dict):
+                        known_duration = _valid_positive_duration(meta.get("duration_sec"))
+                except Exception:
+                    known_duration = None
+        if known_duration is None:
+            known_duration = _valid_positive_duration(job.get("source_duration_sec"))
+        required = (
+            analysis_cost(known_duration, self.settings)
+            if known_duration is not None
+            else analysis_cost(1, self.settings)
+        )
+        if self.billing.get_balance(job["user_id"]) < required:
             raise InsufficientCreditsError()
 
     def _completed_charges(self, job_id: str) -> set[str]:
@@ -354,10 +484,21 @@ class JobRunner:
         self._charge_render(ctx, clip_ids)
 
     def _after_block(self, job: dict[str, Any], ctx: BlockContext, block_name: str) -> None:
+        self._verify_active_lease(ctx.job_id)
         if self.billing is None or not job.get("user_id"):
             return
         if block_name == "ingestor":
-            self._analysis_price(ctx.job_id)
+            price = self._analysis_price(ctx.job_id)
+            already_paid = (
+                isinstance(self.repo, JobRepository)
+                and self.repo.has_active_analysis_charge(ctx.job_id, job["user_id"])
+            )
+            if (
+                "" not in ctx.billing_keys
+                and not already_paid
+                and self.billing.get_balance(job["user_id"]) < price
+            ):
+                raise InsufficientCreditsError()
         elif block_name == "curator":
             self._settle_charges(ctx.job_id, {"analysis"})
         elif block_name == "clip_fetcher":
@@ -452,12 +593,15 @@ class JobRunner:
         """Load the storage inputs for evaluating a clip rerender."""
         raw_exists = self.storage.exists(job_id, f"clips_raw/{clip_id}.mp4")
         source_duration_sec = 0.0
+        source_height: int | None = None
         if self.storage.exists(job_id, "01_meta.json"):
             try:
                 meta = MetaArtifact.model_validate(self.storage.read_json(job_id, "01_meta.json"))
                 source_duration_sec = float(meta.duration_sec or 0.0)
+                source_height = meta.source_height
             except Exception:
                 source_duration_sec = 0.0
+                source_height = None
 
         cand = None
         if self.storage.exists(job_id, "03_clips_plan.json"):
@@ -492,6 +636,7 @@ class JobRunner:
         return {
             "raw_exists": raw_exists,
             "source_duration_sec": source_duration_sec,
+            "source_height": source_height,
             "plan_clip": cand,
             "raw_item": raw_item,
             "crop_plan_item": crop_plan_item,
@@ -507,16 +652,25 @@ class JobRunner:
         artifacts: dict[str, Any],
     ) -> list[str]:
         """Compute the required blocks from already-loaded inputs for this clip."""
+        cfg = JobConfig.model_validate(job_config)
+        target_res = new_overrides.output_resolution or cfg.output_resolution
+        source_height = artifacts.get("source_height")
+        if target_res == "1080p" and source_height is not None and int(source_height) < 1080:
+            raise ValueError("Source video resolution does not support honest 1080p export")
+
         if not artifacts["raw_exists"]:
             return ["clip_fetcher", "reframer", "renderer"]
 
-        cfg = JobConfig.model_validate(job_config)
         source_duration_sec = artifacts["source_duration_sec"]
         cand = artifacts["plan_clip"]
         raw_item = artifacts["raw_item"]
         if raw_item is None:
             return ["clip_fetcher", "reframer", "renderer"]
 
+        if target_res == "1080p" and raw_item.video_height is not None and int(raw_item.video_height) < 1080:
+            return ["clip_fetcher", "reframer", "renderer"]
+
+        trim_changed = False
         if cand is not None:
             target_spans = apply_clip_trim_overrides(
                 cand.spans,
@@ -528,7 +682,14 @@ class JobRunner:
                 abs(target_spans[0].start - cur_spans[0].start) > 1e-3
                 or abs(target_spans[-1].end - cur_spans[-1].end) > 1e-3
             ):
-                return ["clip_fetcher", "reframer", "renderer"]
+                trim_changed = True
+                inward_single_span = (
+                    len(target_spans) == 1
+                    and raw_item.buffer_start_sec - 1e-3 <= target_spans[0].start
+                    and target_spans[0].end <= raw_item.buffer_end_sec + 1e-3
+                )
+                if not inward_single_span:
+                    return ["clip_fetcher", "reframer", "renderer"]
         elif prev_overrides is not None and (
             new_overrides.trim_start_sec != prev_overrides.trim_start_sec
             or new_overrides.trim_end_sec != prev_overrides.trim_end_sec
@@ -545,6 +706,8 @@ class JobRunner:
         if target_framing == "fit_blur" and not all_fit_blur:
             return ["reframer", "renderer"]
         if target_framing != "fit_blur" and all_fit_blur:
+            return ["reframer", "renderer"]
+        if trim_changed and target_framing != "fit_blur":
             return ["reframer", "renderer"]
 
         return ["renderer"]
@@ -637,63 +800,93 @@ class JobRunner:
         queue_id = item["queue_id"]
         job_id = item["job_id"]
         action = str(item.get("action") or "run_all")
+        raw_lease = item.get("lease_token")
+        lease_token = raw_lease if isinstance(raw_lease, str) and raw_lease else None
+
+        def _complete_queue(status: str, error_message: str | None = None) -> None:
+            if lease_token is not None:
+                self.repo.complete_queue_item(
+                    queue_id,
+                    status=status,
+                    error_message=error_message,
+                    lease_token=lease_token,
+                    release_lease=True,
+                )
+            elif error_message is not None:
+                self.repo.complete_queue_item(
+                    queue_id, status=status, error_message=error_message
+                )
+            else:
+                self.repo.complete_queue_item(queue_id, status=status)
+
         try:
             with self.job_activity(job_id, claim=item):
-                try:
-                    if self._is_cancelled(job_id):
-                        self.repo.complete_queue_item(queue_id, status="cancelled")
-                        self._broadcast(job_id)
+                async with self._lease_heartbeat(job_id, lease_token, queue_id=queue_id):
+                    try:
+                        if self._is_cancelled(job_id):
+                            _complete_queue("cancelled")
+                            self._broadcast(job_id)
+                            return
+
+                        if action.startswith("run_block:"):
+                            block_name = action.split(":", 1)[1]
+                            await self._run_block_internal(
+                                job_id, block_name, on_compute_enter=on_compute_enter
+                            )
+                        elif action.startswith("rerender_clip:"):
+                            _, clip_id, start_block = action.split(":", 2)
+                            await self._run_single_clip_rerender(
+                                job_id, clip_id, start_block, queue_id=queue_id,
+                                resolution=item.get("render_resolution"), on_compute_enter=on_compute_enter,
+                            )
+                        elif action == "resume_from_clip_fetcher":
+                            await self._run_pipeline_internal(
+                                job_id, start_from="clip_fetcher", on_compute_enter=on_compute_enter
+                            )
+                        else:
+                            await self._run_pipeline_internal(
+                                job_id, start_from="ingestor", on_compute_enter=on_compute_enter
+                            )
+
+                        if self._is_cancelled(job_id):
+                            _complete_queue("cancelled")
+                        else:
+                            self._verify_active_lease(job_id)
+                            _complete_queue("completed")
+                    except JobLeaseLostError:
                         return
-
-                    if action.startswith("run_block:"):
-                        block_name = action.split(":", 1)[1]
-                        await self._run_block_internal(
-                            job_id, block_name, on_compute_enter=on_compute_enter
+                    except asyncio.CancelledError:
+                        if not self._is_lease_lost(job_id):
+                            if self.billing is not None and not action.startswith("rerender_clip:"):
+                                self.repo.cancel_job(job_id, completed_charges=self._completed_charges)
+                            _complete_queue("cancelled")
+                        raise
+                    except Exception as exc:
+                        if self._is_lease_lost(job_id):
+                            return
+                        self._settle_charges(
+                            job_id, {queue_id} if action.startswith("rerender_clip:") else {"analysis", "render"}
                         )
-                    elif action.startswith("rerender_clip:"):
-                        _, clip_id, start_block = action.split(":", 2)
-                        await self._run_single_clip_rerender(
-                            job_id, clip_id, start_block, queue_id=queue_id,
-                            resolution=item.get("render_resolution"), on_compute_enter=on_compute_enter,
-                        )
-                    elif action == "resume_from_clip_fetcher":
-                        await self._run_pipeline_internal(
-                            job_id, start_from="clip_fetcher", on_compute_enter=on_compute_enter
-                        )
-                    else:
-                        await self._run_pipeline_internal(
-                            job_id, start_from="ingestor", on_compute_enter=on_compute_enter
-                        )
-
-                    if self._is_cancelled(job_id):
-                        self.repo.complete_queue_item(queue_id, status="cancelled")
-                    else:
-                        self.repo.complete_queue_item(queue_id, status="completed")
-                except asyncio.CancelledError:
-                    if self.billing is not None and not action.startswith("rerender_clip:"):
-                        self.repo.cancel_job(job_id, completed_charges=self._completed_charges)
-                    self.repo.complete_queue_item(queue_id, status="cancelled")
-                    raise
-                except Exception as exc:
-                    self._settle_charges(
-                        job_id, {queue_id} if action.startswith("rerender_clip:") else {"analysis", "render"}
-                    )
-                    if self._is_cancelled(job_id) or isinstance(exc, (JobCancelledError, IngestCancelledError)):
-                        self.repo.complete_queue_item(queue_id, status="cancelled")
-                    else:
-                        self.repo.complete_queue_item(
-                            queue_id, status="failed", error_message=str(exc)
-                        )
-                        if not action.startswith("rerender_clip:"):
-                            if action.startswith("run_block:"):
-                                self._fail_queued_block(job_id, action.split(":", 1)[1], str(exc))
-                            job = self.repo.get_job(job_id)
-                            if job is not None and job.get("status") in ("queued", "running"):
-                                self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
-                self._broadcast(job_id)
+                        if self._is_cancelled(job_id) or isinstance(exc, (JobCancelledError, IngestCancelledError)):
+                            _complete_queue("cancelled")
+                        else:
+                            _complete_queue("failed", error_message=str(exc))
+                            if not action.startswith("rerender_clip:"):
+                                if action.startswith("run_block:"):
+                                    self._fail_queued_block(job_id, action.split(":", 1)[1], str(exc))
+                                job = self.repo.get_job(job_id)
+                                if job is not None and job.get("status") in ("queued", "running"):
+                                    self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
+                    self._broadcast(job_id)
         except JobNotFoundError:
+            if lease_token is not None:
+                with suppress(Exception):
+                    self.repo.release_job_lease(job_id, lease_token)
             return
         finally:
+            if lease_token is not None:
+                with suppress(Exception):
+                    self.repo.release_job_lease(job_id, lease_token)
             if on_slot_release is not None:
                 on_slot_release()
             self._ensure_dispatcher_awake()
@@ -718,8 +911,21 @@ class JobRunner:
             error_message=error,
         )
 
+    def _acquire_sync_lease(self, job_id: str, *, user_id: str | None = None) -> str | None:
+        """Acquire a DB job lease for synchronous execution, raising `WorkerBusyError` on conflict."""
+        if not isinstance(self.repo, JobRepository):
+            return None
+        token = self.repo.acquire_job_lease(
+            job_id, user_id=user_id, lease_ttl_sec=self._lease_ttl_sec
+        )
+        if token is None:
+            raise WorkerBusyError(
+                f"Job '{job_id}' already has an active lease or pending queued work"
+            )
+        return token
+
     async def run_block(self, job_id: str, block_name: str, *, user_id: str | None = None) -> dict[str, Any]:
-        """Run a single block synchronously under the worker lock."""
+        """Run a single block synchronously under the worker lock and PostgreSQL job lease."""
         if block_name not in BLOCK_ORDER:
             raise UnknownBlockError(f"Unknown block: {block_name}")
 
@@ -730,14 +936,20 @@ class JobRunner:
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
                 async with self._lock:
-                    return await self._run_block_internal(job_id, block_name)
+                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
+                    try:
+                        async with self._lease_heartbeat(job_id, lease_token):
+                            return await self._run_block_internal(job_id, block_name)
+                    finally:
+                        if lease_token is not None:
+                            self.repo.release_job_lease(job_id, lease_token)
         finally:
             self._ensure_dispatcher_awake()
 
     async def run_all(
         self, job_id: str, *, start_from: str = "ingestor", user_id: str | None = None
     ) -> dict[str, Any]:
-        """Run all 6 Lego blocks synchronously under the worker lock (honoring Review Mode)."""
+        """Run all 6 Lego blocks synchronously under the worker lock and PostgreSQL job lease."""
         try:
             with self.job_activity(job_id, user_id=user_id) as job:
                 self._check_credit_preflight(job)
@@ -745,7 +957,13 @@ class JobRunner:
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
                 async with self._lock:
-                    return await self._run_pipeline_internal(job_id, start_from=start_from)
+                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
+                    try:
+                        async with self._lease_heartbeat(job_id, lease_token):
+                            return await self._run_pipeline_internal(job_id, start_from=start_from)
+                    finally:
+                        if lease_token is not None:
+                            self.repo.release_job_lease(job_id, lease_token)
         finally:
             self._ensure_dispatcher_awake()
 
@@ -760,12 +978,41 @@ class JobRunner:
         if job is None:
             raise JobNotFoundError(f"Job not found: {job_id}")
         await self._execute_single_block(job, block_name, on_compute_enter=on_compute_enter)
+        if not self._is_cancelled(job_id):
+            self._verify_active_lease(job_id)
         refreshed = self.repo.get_job(job_id)
         assert refreshed is not None
         self._recompute_job_status(refreshed)
         snapshot = self._broadcast(job_id)
         assert snapshot is not None
         return snapshot
+
+    def _load_saved_clip_overrides(self, job_id: str) -> dict[str, ClipOverrides]:
+        """Load persisted per-clip draft/polish overrides from `job_clips`."""
+        if not isinstance(self.repo, JobRepository):
+            return {}
+        saved: dict[str, ClipOverrides] = {}
+        try:
+            rows = self.repo.list_job_clips(job_id=job_id)
+        except Exception:
+            return {}
+        for row in rows:
+            raw_ov = row.get("overrides")
+            if isinstance(raw_ov, dict) and raw_ov:
+                try:
+                    ov = ClipOverrides.model_validate(raw_ov)
+                except Exception:
+                    continue
+                if (
+                    ov.subtitle_preset is not None
+                    or ov.framing_mode is not None
+                    or ov.output_resolution is not None
+                    or ov.trim_start_sec is not None
+                    or ov.trim_end_sec is not None
+                    or ov.word_edits
+                ):
+                    saved[str(row["clip_id"])] = ov
+        return saved
 
     async def _run_pipeline_internal(
         self,
@@ -786,15 +1033,57 @@ class JobRunner:
         self._broadcast(job_id)
 
         if start_from == "clip_fetcher":
-            await self._execute_media_batch_blocks(
-                job, SANDBOX_MEDIA_BATCH_BLOCKS, on_compute_enter=on_compute_enter
+            saved_overrides = self._load_saved_clip_overrides(job_id)
+            selected_ids = list(cfg.selected_clip_ids or [])
+            relevant_overrides = (
+                {cid: ov for cid, ov in saved_overrides.items() if cid in selected_ids}
+                if selected_ids
+                else saved_overrides
             )
+            ctx_fields = getattr(BlockContext, "__dataclass_fields__", {})
+            if (
+                relevant_overrides
+                and "clip_overrides_by_id" not in ctx_fields
+                and len(selected_ids) == 1
+                and selected_ids[0] in relevant_overrides
+            ):
+                cid = selected_ids[0]
+                await self._execute_media_batch_blocks(
+                    job,
+                    SANDBOX_MEDIA_BATCH_BLOCKS,
+                    on_compute_enter=on_compute_enter,
+                    target_clip_id=cid,
+                    clip_overrides=relevant_overrides[cid],
+                )
+            else:
+                await self._execute_media_batch_blocks(
+                    job, SANDBOX_MEDIA_BATCH_BLOCKS, on_compute_enter=on_compute_enter
+                )
+                if relevant_overrides and "clip_overrides_by_id" not in ctx_fields and not self._should_stop_compute(job_id):
+                    workspace = self._build_workspace(job_id)
+                    for cid, ov in relevant_overrides.items():
+                        self._verify_active_lease(job_id)
+                        clip_ctx = self._build_context(
+                            job, workspace, target_clip_id=cid, clip_overrides=ov
+                        )
+                        await drain_on_cancel(
+                            self.compute.execute_media_batch(
+                                SANDBOX_MEDIA_BATCH_BLOCKS,
+                                clip_ctx,
+                                self.registry,
+                                self.storage,
+                                cancel_check=lambda: self._should_stop_compute(job_id),
+                            )
+                        )
+                    if not self._should_stop_compute(job_id):
+                        self._persist_job_clips_summary(job)
         elif start_from == "ingestor" and cfg.process_mode == "review":
             # Review Mode: execute Blocks 1..3 in 1 session, then release sandbox & pause
             await self._execute_media_batch_blocks(
                 job, ("ingestor", "transcriber", "curator"), on_compute_enter=on_compute_enter
             )
             if not self._is_cancelled(job_id):
+                self._verify_active_lease(job_id)
                 self.repo.update_job_status(job_id, "awaiting_selection", unless_cancelled=True)
                 snapshot = self._broadcast(job_id)
                 assert snapshot is not None
@@ -810,6 +1099,8 @@ class JobRunner:
                 job, BLOCK_ORDER[start_idx:], on_compute_enter=on_compute_enter
             )
 
+        if not self._is_cancelled(job_id):
+            self._verify_active_lease(job_id)
         refreshed = self.repo.get_job(job_id)
         assert refreshed is not None
         self._recompute_job_status(refreshed)
@@ -826,19 +1117,30 @@ class JobRunner:
         clip_overrides: ClipOverrides | None = None,
     ) -> BlockContext:
         cfg = JobConfig.model_validate(job.get("job_config") or {})
-        return BlockContext(
-            job_id=job["job_id"],
-            source_type=job["source_type"],
-            source_uri=job["source_uri"],
-            title=job["title"],
-            workspace=workspace,
-            min_clip_sec=float(job.get("min_clip_sec") or cfg.min_clip_sec),
-            max_clip_sec=float(job.get("max_clip_sec") or cfg.max_clip_sec),
-            job_config=cfg,
-            target_clip_id=target_clip_id,
-            clip_overrides=clip_overrides,
-            cancel_check=lambda: self._is_cancelled(job["job_id"]),
-        )
+        saved_overrides = self._load_saved_clip_overrides(job["job_id"])
+        effective_overrides = clip_overrides
+        if target_clip_id is not None and effective_overrides is None:
+            effective_overrides = saved_overrides.get(target_clip_id)
+
+        ctx_kwargs: dict[str, Any] = {
+            "job_id": job["job_id"],
+            "source_type": job["source_type"],
+            "source_uri": job["source_uri"],
+            "title": job["title"],
+            "workspace": workspace,
+            "min_clip_sec": float(job.get("min_clip_sec") or cfg.min_clip_sec),
+            "max_clip_sec": float(job.get("max_clip_sec") or cfg.max_clip_sec),
+            "job_config": cfg,
+            "target_clip_id": target_clip_id,
+            "clip_overrides": effective_overrides,
+            "cancel_check": lambda: self._should_stop_compute(job["job_id"]),
+        }
+        ctx_fields = getattr(BlockContext, "__dataclass_fields__", {})
+        if "attempt_token" in ctx_fields:
+            ctx_kwargs["attempt_token"] = self._get_active_lease(job["job_id"])
+        if "clip_overrides_by_id" in ctx_fields:
+            ctx_kwargs["clip_overrides_by_id"] = saved_overrides
+        return BlockContext(**ctx_kwargs)
 
     def _on_block_post_hooks(
         self, job: dict[str, Any], block_name: str, ctx: BlockContext, duration_ms: int
@@ -992,13 +1294,28 @@ class JobRunner:
                     f"Render manifest '06_render_manifest.json' missing output entry for clip '{target_clip_id}'"
                 )
             return
+        lease_token = self._verify_active_lease(job_id)
         if target_clip_id is not None:
             for row in rows:
-                self.repo.upsert_job_clip(
-                    job_id, job.get("user_id"), row, preserve_rendering_if_queued=True
-                )
+                if lease_token is not None:
+                    self.repo.upsert_job_clip(
+                        job_id,
+                        job.get("user_id"),
+                        row,
+                        preserve_rendering_if_queued=True,
+                        lease_token=lease_token,
+                    )
+                else:
+                    self.repo.upsert_job_clip(
+                        job_id, job.get("user_id"), row, preserve_rendering_if_queued=True
+                    )
         else:
-            self.repo.save_job_clips(job_id, job.get("user_id"), rows)
+            if lease_token is not None:
+                self.repo.save_job_clips(
+                    job_id, job.get("user_id"), rows, lease_token=lease_token
+                )
+            else:
+                self.repo.save_job_clips(job_id, job.get("user_id"), rows)
 
     async def _run_single_clip_rerender(
         self,
@@ -1048,10 +1365,11 @@ class JobRunner:
                 ctx,
                 self.registry,
                 self.storage,
-                cancel_check=lambda: self._is_cancelled(job_id),
+                cancel_check=lambda: self._should_stop_compute(job_id),
             ))
             if self._is_cancelled(job_id):
                 return job
+            self._verify_active_lease(job_id)
             self._persist_job_clips_summary(job, target_clip_id=clip_id)
             if key is not None:
                 self.repo.settle_billing(job_id, {queue_id}, {key})
@@ -1059,7 +1377,11 @@ class JobRunner:
             snapshot = self._broadcast(job_id)
             assert snapshot is not None
             return snapshot
+        except JobLeaseLostError:
+            raise
         except (Exception, asyncio.CancelledError) as exc:
+            if self._is_lease_lost(job_id):
+                raise JobLeaseLostError(f"Lost active lease for job '{job_id}'") from exc
             self._settle_charges(job_id, {queue_id})
             if self._is_cancelled(job_id):
                 raise
@@ -1087,6 +1409,7 @@ class JobRunner:
         def on_start(b_name: str) -> None:
             if self._is_cancelled(job_id):
                 raise JobCancelledError("Job was cancelled")
+            self._verify_active_lease(job_id)
             started_at[b_name] = time.monotonic()
             a = self.registry.get_active(b_name)
             self.repo.update_job_status(job_id, "running", unless_cancelled=True)
@@ -1105,6 +1428,7 @@ class JobRunner:
         def on_complete(b_name: str) -> None:
             if self._is_cancelled(job_id):
                 return
+            self._verify_active_lease(job_id)
             dur_ms = int(round((time.monotonic() - started_at.get(b_name, time.monotonic())) * 1000))
             a = self.registry.get_active(b_name)
             self.repo.update_block_state(
@@ -1132,7 +1456,11 @@ class JobRunner:
                 on_block_start=on_start,
                 on_block_complete=on_complete,
             ))
+        except JobLeaseLostError:
+            raise
         except (Exception, asyncio.CancelledError) as exc:
+            if self._is_lease_lost(job_id):
+                raise JobLeaseLostError(f"Lost active lease for job '{job_id}'") from exc
             self._settle_charges(job_id, {"analysis", "render"})
             is_cancelled = self._is_cancelled(job_id) or isinstance(
                 exc, (JobCancelledError, IngestCancelledError, asyncio.CancelledError)
@@ -1159,10 +1487,14 @@ class JobRunner:
         block_names: tuple[str, ...],
         *,
         on_compute_enter: Callable[[], None] | None = None,
+        target_clip_id: str | None = None,
+        clip_overrides: ClipOverrides | None = None,
     ) -> None:
         job_id = job["job_id"]
         workspace = self._build_workspace(job_id)
-        ctx = self._build_context(job, workspace)
+        ctx = self._build_context(
+            job, workspace, target_clip_id=target_clip_id, clip_overrides=clip_overrides
+        )
         current_block = block_names[0]
         started_at: dict[str, float] = {}
 
@@ -1170,6 +1502,7 @@ class JobRunner:
             nonlocal current_block
             if self._is_cancelled(job_id):
                 raise JobCancelledError("Job was cancelled")
+            self._verify_active_lease(job_id)
             current_block = b_name
             started_at[b_name] = time.monotonic()
             a = self.registry.get_active(b_name)
@@ -1189,6 +1522,7 @@ class JobRunner:
         def on_complete(b_name: str) -> None:
             if self._is_cancelled(job_id):
                 return
+            self._verify_active_lease(job_id)
             dur_ms = int(round((time.monotonic() - started_at.get(b_name, time.monotonic())) * 1000))
             a = self.registry.get_active(b_name)
             self.repo.update_block_state(
@@ -1215,9 +1549,13 @@ class JobRunner:
                 self.storage,
                 on_block_start=on_start,
                 on_block_complete=on_complete,
-                cancel_check=lambda: self._is_cancelled(job_id),
+                cancel_check=lambda: self._should_stop_compute(job_id),
             ))
+        except JobLeaseLostError:
+            raise
         except (Exception, asyncio.CancelledError) as exc:
+            if self._is_lease_lost(job_id):
+                raise JobLeaseLostError(f"Lost active lease for job '{job_id}'") from exc
             self._settle_charges(job_id, {"analysis", "render"})
             a = self.registry.get_active(current_block)
             is_cancelled = self._is_cancelled(job_id) or isinstance(
@@ -1271,13 +1609,24 @@ class JobRunner:
         try:
             async with self._lock:
                 with self.job_activity(job_id, user_id=user_id):
-                    self.select_clips_and_prepare(job_id, selected_clip_ids, enqueue=False)
+                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
                     try:
-                        return await self._run_pipeline_internal(job_id, start_from="clip_fetcher")
-                    except (Exception, asyncio.CancelledError):
-                        self._settle_charges(job_id, {"render"})
-                        self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
-                        raise
+                        self.select_clips_and_prepare(
+                            job_id, selected_clip_ids, enqueue=False, user_id=user_id
+                        )
+                        async with self._lease_heartbeat(job_id, lease_token):
+                            try:
+                                return await self._run_pipeline_internal(job_id, start_from="clip_fetcher")
+                            except JobLeaseLostError:
+                                raise
+                            except (Exception, asyncio.CancelledError):
+                                if not self._is_lease_lost(job_id):
+                                    self._settle_charges(job_id, {"render"})
+                                    self.repo.update_job_status(job_id, "failed", unless_cancelled=True)
+                                raise
+                    finally:
+                        if lease_token is not None:
+                            self.repo.release_job_lease(job_id, lease_token)
         finally:
             self._ensure_dispatcher_awake()
 

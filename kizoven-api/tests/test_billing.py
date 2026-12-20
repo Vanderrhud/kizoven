@@ -524,9 +524,9 @@ def test_review_can_enqueue_render_while_analysis_queue_is_still_claimed(billing
     url = _new_job(client, mode="review")
     repo = billing_app.state.repo
     job_id = url.rsplit("/", 1)[-1]
-    analysis = repo.enqueue_job(job_id)
-    assert repo.claim_next_queue_item()["queue_id"] == analysis["queue_id"]
     assert client.post(url + "/run-all").json()["status"] == "awaiting_selection"
+    analysis = repo.enqueue_job(job_id, preserve_job_status=True)
+    assert repo.claim_next_queue_item()["queue_id"] == analysis["queue_id"]
     runner = billing_app.state.runner
     monkeypatch.setattr(runner, "_ensure_dispatcher_awake", Mock())
     monkeypatch.setattr(runner, "drain_queue_once", AsyncMock(return_value=0))

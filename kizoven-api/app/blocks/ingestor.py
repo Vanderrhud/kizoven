@@ -344,12 +344,15 @@ def clean_description_summary(description: Any, *, max_chars: int = 800) -> str 
     return compact
 
 
-def select_original_audio_format(info: dict[str, Any]) -> str:
-    """Prefer original non-dubbed audio track when a source exposes multiple dubbed tracks."""
+def select_original_audio_track(
+    info: dict[str, Any],
+) -> tuple[str, str | None, str | None]:
+    """Select original non-dubbed audio track and return `(ytdlp_format, format_id, language)`."""
     formats = info.get("formats")
     if not isinstance(formats, list):
-        return "bestaudio/best"
-    native_lang = str(info.get("language") or info.get("orig_language") or "").strip().lower()
+        return "bestaudio/best", None, None
+    raw_native = str(info.get("language") or info.get("orig_language") or "").strip().lower()
+    native_lang = raw_native if raw_native not in ("", "und", "none") else ""
     audio_only = [
         f
         for f in formats
@@ -358,7 +361,7 @@ def select_original_audio_format(info: dict[str, Any]) -> str:
         and (f.get("vcodec") == "none" or (f.get("acodec") and f.get("acodec") != "none" and not f.get("width")))
     ]
     if not audio_only:
-        return "bestaudio/best"
+        return "bestaudio/best", None, None
 
     def score_fmt(fmt: dict[str, Any]) -> tuple[int, float]:
         note = str(fmt.get("format_note") or "").lower()
@@ -380,8 +383,19 @@ def select_original_audio_format(info: dict[str, Any]) -> str:
     best_score = score_fmt(best)
     if best_score[0] >= 2:
         fmt_id = str(best["format_id"]).strip()
-        return f"{fmt_id}/bestaudio/best"
-    return "bestaudio/best"
+        raw_fmt_lang = str(best.get("language") or "").strip().lower()
+        if raw_fmt_lang.endswith("-orig"):
+            raw_fmt_lang = raw_fmt_lang[:-5]
+        if raw_fmt_lang in ("", "und", "none", "orig"):
+            raw_fmt_lang = native_lang
+        selected_lang = raw_fmt_lang or None
+        return f"{fmt_id}/bestaudio/best", fmt_id, selected_lang
+    return "bestaudio/best", None, None
+
+
+def select_original_audio_format(info: dict[str, Any]) -> str:
+    """Prefer original non-dubbed audio track when a source exposes multiple dubbed tracks."""
+    return select_original_audio_track(info)[0]
 
 
 def strip_caption_noise(text: str) -> str:
@@ -727,7 +741,7 @@ class LiveIngestorAdapter(BlockAdapter):
 
         # Audio-Always (ADR-011): always extract 01_audio.mp3 when source has an audio track
         audio_target = ctx.workspace.resolve_artifact_path("01_audio.mp3")
-        audio_fmt = select_original_audio_format(info)
+        audio_fmt, selected_audio_fmt_id, selected_audio_lang = select_original_audio_track(info)
         has_extracted_audio = self._download_external_audio(
             ctx, clean_url, audio_target, audio_format=audio_fmt
         )
@@ -751,6 +765,8 @@ class LiveIngestorAdapter(BlockAdapter):
             caption_path=caption_path,
             audio_path="01_audio.mp3" if has_extracted_audio else None,
             detected_language=detected_lang,
+            selected_audio_format=selected_audio_fmt_id,
+            selected_audio_language=selected_audio_lang,
             thumbnail_url=thumbnail_url,
             channel=channel,
             source_width=width,

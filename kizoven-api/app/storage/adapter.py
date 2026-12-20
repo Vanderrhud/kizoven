@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
 import shutil
 import socket
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -25,6 +27,7 @@ from app.contracts.workspace import (
     JobWorkspace,
     cleanup_job_workspace,
     validate_artifact_rel_path,
+    validate_attempt_token,
     validate_job_id,
     validate_upload_filename,
 )
@@ -69,7 +72,15 @@ def is_temp_artifact(rel_path: str) -> bool:
         or norm.startswith("input.")
         or norm.startswith("temp/")
         or norm.startswith("uploads/")
+        or norm.startswith("attempts/")
     )
+
+
+def build_attempt_rel_path(attempt_token: str, rel_path: str) -> str:
+    """Build a validated attempt-scoped relative path `attempts/<attempt_token>/<rel_path>`."""
+    safe_token = validate_attempt_token(attempt_token)
+    clean_rel = validate_artifact_rel_path(rel_path)
+    return f"attempts/{safe_token}/{clean_rel}"
 
 
 def build_object_key(job_id: str, rel_path: str) -> str:
@@ -152,6 +163,30 @@ class StorageAdapter(ABC):
     @abstractmethod
     def delete_job_storage(self, job_id: str) -> None:
         """Delete all stored files belonging to `job_id`."""
+
+    def stage_attempt_file(
+        self, job_id: str, attempt_token: str, rel_path: str, local_path: Path
+    ) -> str:
+        """Stage a local file under `attempts/<attempt_token>/<rel_path>`."""
+        staged_rel = build_attempt_rel_path(attempt_token, rel_path)
+        return self.save_file(job_id, staged_rel, local_path)
+
+    def stage_attempt_json(
+        self, job_id: str, attempt_token: str, rel_path: str, data: Any
+    ) -> str:
+        """Stage a JSON artifact under `attempts/<attempt_token>/<rel_path>`."""
+        staged_rel = build_attempt_rel_path(attempt_token, rel_path)
+        return self.write_json(job_id, staged_rel, data)
+
+    @abstractmethod
+    def publish_attempt_artifact(
+        self, job_id: str, attempt_token: str, rel_path: str
+    ) -> str:
+        """Promote a staged attempt artifact to its canonical committed path `<rel_path>`."""
+
+    @abstractmethod
+    def cleanup_attempt_artifacts(self, job_id: str, attempt_token: str) -> int:
+        """Delete all staged artifacts under `attempts/<attempt_token>/` for `job_id`."""
 
 
 class LocalStorageAdapter(StorageAdapter):
@@ -266,6 +301,40 @@ class LocalStorageAdapter(StorageAdapter):
 
     def delete_job_storage(self, job_id: str) -> None:
         cleanup_job_workspace(self.jobs_dir, job_id)
+
+    def publish_attempt_artifact(
+        self, job_id: str, attempt_token: str, rel_path: str
+    ) -> str:
+        clean_rel = validate_artifact_rel_path(rel_path)
+        staged_rel = build_attempt_rel_path(attempt_token, clean_rel)
+        ws = self._ws(job_id)
+        ws.ensure_dirs()
+        src = ws.resolve_artifact_path(staged_rel)
+        if not src.is_file():
+            raise FileNotFoundError(
+                f"Staged attempt artifact not found: {job_id}/{staged_rel}"
+            )
+        dst = ws.resolve_artifact_path(clean_rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=".tmp_pub_")
+        os.close(fd)
+        try:
+            shutil.copy2(src, tmp_name)
+            os.replace(tmp_name, dst)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return clean_rel
+
+    def cleanup_attempt_artifacts(self, job_id: str, attempt_token: str) -> int:
+        ws = self._ws(job_id)
+        attempt_path = ws.attempt_dir(attempt_token)
+        if not attempt_path.exists():
+            return 0
+        count = sum(1 for p in attempt_path.rglob("*") if p.is_file())
+        ws.cleanup_attempt_dir(attempt_token)
+        return count
 
 
 class R2StorageAdapter(StorageAdapter):
@@ -442,7 +511,7 @@ class R2StorageAdapter(StorageAdapter):
         with self._cache_lock:
             cached = self._artifact_cache.get(job_id)
             if cached is not None:
-                return sorted(cached)
+                return sorted(f for f in cached if not f.startswith("attempts/"))
             self._listing_tokens[job_id] = token
 
         files: set[str] = set()
@@ -451,7 +520,9 @@ class R2StorageAdapter(StorageAdapter):
                 for obj in self._list_s3_prefix(prefix):
                     key = str(obj.get("Key") or "")
                     if key.startswith(prefix) and key != prefix:
-                        files.add(key[len(prefix):])
+                        rel = key[len(prefix):]
+                        if not rel.startswith("attempts/"):
+                            files.add(rel)
             with self._cache_lock:
                 # A listing started before erasure cannot repopulate an invalidated cache.
                 if files and self._listing_tokens.get(job_id) is token:
@@ -555,6 +626,68 @@ class R2StorageAdapter(StorageAdapter):
                     raise StorageCleanupError("Object deletion failed")
         if any(self._list_s3_prefix(prefix) for prefix in prefixes):
             raise StorageCleanupError("Objects still exist after cleanup")
+
+    def publish_attempt_artifact(
+        self, job_id: str, attempt_token: str, rel_path: str
+    ) -> str:
+        clean_rel = validate_artifact_rel_path(rel_path)
+        staged_rel = build_attempt_rel_path(attempt_token, clean_rel)
+        src_key = build_object_key(job_id, staged_rel)
+        dst_key = build_object_key(job_id, clean_rel)
+        content_type = _infer_content_type(clean_rel)
+        try:
+            if hasattr(self.s3, "copy_object"):
+                kwargs: dict[str, Any] = {
+                    "Bucket": self.bucket_name,
+                    "Key": dst_key,
+                    "CopySource": {"Bucket": self.bucket_name, "Key": src_key},
+                }
+                if content_type:
+                    kwargs["ContentType"] = content_type
+                    kwargs["MetadataDirective"] = "REPLACE"
+                self.s3.copy_object(**kwargs)
+            else:
+                resp = self.s3.get_object(Bucket=self.bucket_name, Key=src_key)
+                body = resp["Body"].read()
+                put_kwargs: dict[str, Any] = {
+                    "Bucket": self.bucket_name,
+                    "Key": dst_key,
+                    "Body": body,
+                }
+                if content_type:
+                    put_kwargs["ContentType"] = content_type
+                self.s3.put_object(**put_kwargs)
+        except ClientError as exc:
+            code = str((exc.response or {}).get("Error", {}).get("Code", ""))
+            if code in ("404", "NoSuchKey", "NotFound"):
+                raise FileNotFoundError(
+                    f"Staged R2 attempt artifact not found: {job_id}/{staged_rel}"
+                ) from exc
+            raise
+        with self._cache_lock:
+            self._artifact_cache.setdefault(job_id, set()).add(clean_rel)
+            self._uploaded_signatures.pop((job_id, clean_rel), None)
+        return dst_key
+
+    def cleanup_attempt_artifacts(self, job_id: str, attempt_token: str) -> int:
+        validate_job_id(job_id)
+        safe_token = validate_attempt_token(attempt_token)
+        removed = 0
+        prefix = f"temp/jobs/{job_id}/attempts/{safe_token}/"
+        job_temp_prefix = f"temp/jobs/{job_id}/"
+        for obj in self._list_s3_prefix(prefix):
+            key = obj.get("Key")
+            if not key:
+                continue
+            self.s3.delete_object(Bucket=self.bucket_name, Key=key)
+            removed += 1
+            rel = key[len(job_temp_prefix):] if key.startswith(job_temp_prefix) else ""
+            if rel:
+                with self._cache_lock:
+                    if job_id in self._artifact_cache:
+                        self._artifact_cache[job_id].discard(rel)
+                    self._uploaded_signatures.pop((job_id, rel), None)
+        return removed
 
 
 def create_storage_adapter(settings: Settings | None = None) -> StorageAdapter:

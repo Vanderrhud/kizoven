@@ -30,6 +30,7 @@ from app.contracts.errors import classify_probe_error
 from app.contracts.schemas import (
     BLOCK_ORDER,
     ClipOverrides,
+    ClipOverridesPatch,
     ClipsPlanArtifact,
     JobConfig,
     MetaArtifact,
@@ -38,7 +39,7 @@ from app.contracts.schemas import (
     TranscriptArtifact,
     apply_clip_trim_overrides,
     compute_clip_trim_bounds,
-    map_global_to_clip_time,
+    map_global_interval_to_clip_spans,
     total_spans_duration,
 )
 from app.contracts.workspace import (
@@ -63,6 +64,7 @@ from app.storage.db import (
     JobRecordNotFoundError,
     JobRepository,
     JobStateConflictError,
+    RevisionConflictError,
 )
 
 router = APIRouter(prefix="/api", tags=["autoclipper"])
@@ -77,6 +79,8 @@ class CreateJobRequest(BaseModel):
     source_uri: str = Field(min_length=1)
     title: str | None = None
     user_id: str | None = None
+    duration_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    upload_fingerprint: str | None = None
     min_clip_sec: float = Field(default=30.0, ge=5.0, le=300.0)
     max_clip_sec: float = Field(default=75.0, ge=10.0, le=600.0)
     job_config: dict[str, Any] | JobConfig | None = None
@@ -89,7 +93,7 @@ class CreateJobRequest(BaseModel):
             raise ValueError("source_uri must not be empty")
         return cleaned
 
-    @field_validator("title", "user_id")
+    @field_validator("title", "user_id", "upload_fingerprint")
     @classmethod
     def normalize_optional_str(cls, value: str | None) -> str | None:
         if value is None:
@@ -307,13 +311,16 @@ def create_job(
     try:
         with runner.repo._connect() as conn:
             auth._lock_active_user(conn, owner_id, session["session_id"])
-            existing = runner.repo.find_active_job_by_source(
-                normalized_uri,
-                user_id=owner_id,
-                created_window_sec=600,
-                normalizer=normalize_external_url if is_url_source else None,
-                conn=conn,
-            )
+            existing = None
+            if is_url_source or payload.upload_fingerprint:
+                existing = runner.repo.find_active_job_by_source(
+                    normalized_uri,
+                    user_id=owner_id,
+                    created_window_sec=600,
+                    normalizer=normalize_external_url if is_url_source else None,
+                    conn=conn,
+                    upload_fingerprint=payload.upload_fingerprint,
+                )
             job = existing or runner.repo.create_job(
                 job_id=job_id,
                 source_type=payload.source_type,
@@ -324,6 +331,8 @@ def create_job(
                 min_clip_sec=payload.min_clip_sec,
                 max_clip_sec=payload.max_clip_sec,
                 job_config=payload.job_config,
+                source_duration_sec=payload.duration_sec,
+                upload_fingerprint=payload.upload_fingerprint,
                 retention_hours=settings.output_retention_hours,
                 conn=conn,
             )
@@ -699,6 +708,8 @@ def _merge_clip_overrides(
         return existing.model_copy(deep=True)
     merged_data = existing.model_dump()
     for field_name in patch.model_fields_set:
+        if field_name not in ClipOverrides.model_fields:
+            continue
         if field_name == "word_edits":
             merged_data["word_edits"] = [we.model_dump() for we in patch.word_edits]
         else:
@@ -793,13 +804,21 @@ def get_clip_editor(
         for we in saved_overrides.word_edits
     }
 
+    clip_dur = total_spans_duration(effective_spans)
     clip_words: list[dict[str, Any]] = []
     for seg in transcript.segments:
         for w in seg.words:
-            clip_start = map_global_to_clip_time(w.start, effective_spans)
-            clip_end = map_global_to_clip_time(w.end, effective_spans)
-            if clip_start is None or clip_end is None:
+            mapped = map_global_interval_to_clip_spans(
+                w.start,
+                w.end,
+                effective_spans,
+                clip_dur=clip_dur,
+                allow_point=True,
+                coalesce_contiguous=True,
+            )
+            if not mapped:
                 continue
+            clip_start, clip_end = max(mapped, key=lambda iv: iv[1] - iv[0])
             start_ms = int(round(w.start * 1000))
             end_ms = int(round(w.end * 1000))
             clip_words.append(
@@ -871,6 +890,7 @@ def get_clip_editor(
     return {
         "job_id": job_id,
         "clip_id": clip_id,
+        "revision_id": (clip_row or {}).get("revision_id"),
         "title": (clip_row or {}).get("title") or plan_clip.title,
         "hook": (clip_row or {}).get("hook") or plan_clip.hook,
         "reason": (clip_row or {}).get("reason") if clip_row else plan_clip.reason,
@@ -901,7 +921,7 @@ def get_clip_editor(
 def patch_clip_overrides(
     job_id: str,
     clip_id: str,
-    payload: ClipOverrides,
+    payload: ClipOverridesPatch,
     request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -926,16 +946,29 @@ def patch_clip_overrides(
                     )
                 return merged.model_dump()
 
+            draft_defaults: dict[str, Any] | None = None
+            if plan_clip is not None:
+                draft_defaults = {
+                    "user_id": current_user.user_id,
+                    "title": plan_clip.title,
+                    "hook": plan_clip.hook,
+                    "reason": plan_clip.reason,
+                    "virality_score": plan_clip.virality_score,
+                    "duration_sec": total_spans_duration(plan_clip.spans),
+                    "social_caption": plan_clip.social_caption,
+                    "hashtags": list(plan_clip.hashtags or []),
+                }
+
             job = ctx_data["job"]
-            if ctx_data["clip_row"] is not None:
-                prev_overrides, updated_clip = runner.repo.patch_job_clip_overrides(
-                    job_id, clip_id, _merge_and_validate, user_id=current_user.user_id
-                )
-                overrides = updated_clip["overrides"]
-            else:
-                job = _require_owned_job(runner.repo, job_id, current_user)
-                prev_overrides = {}
-                overrides = _merge_and_validate({})
+            prev_overrides, updated_clip = runner.repo.patch_job_clip_overrides(
+                job_id,
+                clip_id,
+                _merge_and_validate,
+                user_id=current_user.user_id,
+                expected_head_revision_id=payload.expected_head_revision_id,
+                draft_defaults=draft_defaults,
+            )
+            overrides = updated_clip["overrides"]
 
             required_blocks = runner.compute_clip_required_blocks_from_artifacts(
                 job_config=job.get("job_config") or {},
@@ -944,6 +977,11 @@ def patch_clip_overrides(
                 prev_overrides=ClipOverrides.model_validate(prev_overrides),
                 artifacts=artifacts,
             )
+    except RevisionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Clip revision conflict: refresh before saving",
+        ) from exc
     except (ClipRecordNotFoundError, JobRecordNotFoundError, JobNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -951,6 +989,7 @@ def patch_clip_overrides(
     return {
         "job_id": job_id,
         "clip_id": clip_id,
+        "revision_id": updated_clip.get("revision_id"),
         "overrides": overrides,
         "required_blocks": required_blocks,
     }

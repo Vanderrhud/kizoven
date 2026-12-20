@@ -503,12 +503,11 @@ def test_live_renderer_poster_extraction_failure_is_non_fatal(tmp_path: Path) ->
     [
         ("clip_01", "clip_01", 1, "ffmpeg render failed for clip_01"),
         ("clip_01", "clip_01", 0, "missing or empty"),
-        (None, "clip_02", 1, "ffmpeg render failed for clip_02"),
         ("clip_01", None, 0, None),
     ],
-    ids=["single-ffmpeg-failure", "single-empty-mp4", "multi-late-failure", "poster-failure"],
+    ids=["single-ffmpeg-failure", "single-empty-mp4", "poster-failure"],
 )
-def test_live_renderer_stages_all_outputs_before_publication(
+def test_live_renderer_stages_single_clip_outputs_before_publication(
     tmp_path: Path,
     target_clip_id: str | None,
     fail_clip: str | None,
@@ -518,6 +517,8 @@ def test_live_renderer_stages_all_outputs_before_publication(
     ws = JobWorkspace(tmp_path, "job_render_staging")
     ws.ensure_dirs()
     clip_ids = ["clip_01", "clip_02"]
+    for clip_id in clip_ids:
+        ws.resolve_artifact_path(f"clips_raw/{clip_id}.mp4").write_bytes(b"raw")
     ws.write_json_artifact(
         "02_transcript.json",
         TranscriptArtifact(
@@ -763,3 +764,208 @@ def test_generate_ass_subtitles_intersects_words_per_span() -> None:
     assert len(hook_dialogues) == 2
     assert "0:00:00.50" in hook_dialogues[0] and "First" in hook_dialogues[0]
     assert "0:00:02.50" in hook_dialogues[1] and "Second" in hook_dialogues[1]
+
+
+def test_has_audio_stream_raises_on_missing_ffprobe_error_or_bad_json(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.mp4"
+    adapter_missing = LiveRendererAdapter()
+    with pytest.raises(FileNotFoundError):
+        adapter_missing._has_audio_stream(missing)
+
+    existing = tmp_path / "clip.mp4"
+    existing.write_bytes(b"FAKE")
+
+    # Non-zero ffprobe exit MUST raise RuntimeError (never silently return False)
+    adapter_nonzero = LiveRendererAdapter(
+        cmd_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="moov atom not found"
+        )
+    )
+    with pytest.raises(RuntimeError, match="ffprobe audio stream check failed"):
+        adapter_nonzero._has_audio_stream(existing)
+
+    # Invalid JSON MUST raise RuntimeError
+    adapter_bad_json = LiveRendererAdapter(
+        cmd_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="not-json", stderr=""
+        )
+    )
+    with pytest.raises(RuntimeError, match="invalid JSON"):
+        adapter_bad_json._has_audio_stream(existing)
+
+    # Valid JSON missing streams list MUST raise RuntimeError
+    adapter_malformed = LiveRendererAdapter(
+        cmd_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout='{"format": {}}', stderr=""
+        )
+    )
+    with pytest.raises(RuntimeError, match="malformed streams payload"):
+        adapter_malformed._has_audio_stream(existing)
+
+    # Only verified exit 0 + valid JSON with empty streams returns False
+    adapter_silent = LiveRendererAdapter(
+        cmd_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout='{"streams": []}', stderr=""
+        )
+    )
+    assert adapter_silent._has_audio_stream(existing) is False
+
+    # Verified audio stream returns True
+    adapter_audio = LiveRendererAdapter(
+        cmd_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout='{"streams": [{"codec_type": "audio"}]}', stderr=""
+        )
+    )
+    assert adapter_audio._has_audio_stream(existing) is True
+
+
+def test_live_renderer_independent_per_clip_publication_and_audio_loss_and_1080p_guards(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import ClipOverrides
+
+    ws = JobWorkspace(tmp_path, "job_render_per_clip")
+    ws.ensure_dirs()
+    clip_ids = ["clip_01", "clip_02"]
+    for cid in clip_ids:
+        ws.resolve_artifact_path(f"clips_raw/{cid}.mp4").write_bytes(b"raw")
+    ws.write_json_artifact(
+        "02_transcript.json",
+        TranscriptArtifact(
+            provider="deepgram",
+            language="en",
+            stage="word_precise",
+            segments=[TranscriptSegment(id="S001", start=0.0, end=1.5, text="Test")],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_clips_raw.json",
+        RawClipsArtifact(
+            fetcher_adapter="test",
+            clips=[
+                RawClipItem(
+                    clip_id=cid,
+                    raw_path=f"clips_raw/{cid}.mp4",
+                    buffer_start_sec=0.0,
+                    buffer_end_sec=1.5,
+                    trim_start_sec=0.0,
+                    trim_end_sec=1.5,
+                    video_width=1280,
+                    video_height=720,
+                )
+                for cid in clip_ids
+            ],
+        ),
+    )
+    ws.write_json_artifact(
+        "04_crop_plan.json",
+        CropPlanArtifact(
+            reframer_adapter="test",
+            plans=[
+                ClipCropPlan(
+                    clip_id=cid,
+                    source_width=1280,
+                    source_height=720,
+                    shots=[
+                        CropShot(
+                            start=0.0,
+                            end=1.5,
+                            layout="single_face",
+                            regions=[CropRegion(x=0.1, y=0.0, width=0.3164, height=1.0)],
+                        )
+                    ],
+                )
+                for cid in clip_ids
+            ],
+        ),
+    )
+
+    # 1. Per-clip independent publication: clip_01 publishes to output/ + 06_render_manifest.json
+    #    even when clip_02 fails during the same multi-clip batch!
+    def partial_fail_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"streams": [{"codec_type": "audio"}]}', stderr=""
+            )
+        rel = Path(cmd[-1])
+        target = ws.job_dir / rel
+        if rel.suffix == ".jpg":
+            target.write_bytes(b"\xff\xd8poster")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if rel.stem == "clip_02":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="clip_02 codec boom")
+        target.write_bytes(b"rendered_clip_01")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    adapter = LiveRendererAdapter(cmd_runner=partial_fail_runner, settings_provider=Settings)
+    ctx_batch = BlockContext(
+        job_id=ws.job_id,
+        source_type="uploaded_media",
+        source_uri="uploads/input.mp4",
+        title="Per Clip Pub",
+        workspace=ws,
+    )
+    with pytest.raises(RuntimeError, match="clip_02"):
+        adapter.run(ctx_batch)
+
+    assert ws.resolve_artifact_path("output/clip_01.mp4").read_bytes() == b"rendered_clip_01"
+    assert ws.resolve_artifact_path("output/clip_01.ass").is_file()
+    assert ws.resolve_artifact_path("output/clip_01.jpg").is_file()
+    assert not ws.resolve_artifact_path("output/clip_02.mp4").exists()
+    persisted_manifest = ws.read_json_artifact("06_render_manifest.json", RenderManifestArtifact)
+    assert [o.clip_id for o in persisted_manifest.outputs] == ["clip_01"]
+    assert not list(ws.output_dir.glob(".tmp_render_*"))
+
+    # 2. Post-render audio loss check fails loudly and does NOT overwrite published clip_01
+    def audio_lost_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "ffprobe":
+            probed = str(cmd[-1])
+            if "clips_raw" in probed:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout='{"streams": [{"codec_type": "audio"}]}', stderr=""
+                )
+            # Rendered output silently lost audio!
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"streams": []}', stderr="")
+        rel = Path(cmd[-1])
+        (ws.job_dir / rel).write_bytes(b"muted_output")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    adapter_audio_loss = LiveRendererAdapter(cmd_runner=audio_lost_runner, settings_provider=Settings)
+    with pytest.raises(RuntimeError, match="lost its audio stream"):
+        adapter_audio_loss.run(
+            BlockContext(
+                job_id=ws.job_id,
+                source_type="uploaded_media",
+                source_uri="uploads/input.mp4",
+                title="Audio Loss",
+                workspace=ws,
+                target_clip_id="clip_01",
+            )
+        )
+    assert ws.resolve_artifact_path("output/clip_01.mp4").read_bytes() == b"rendered_clip_01"
+
+    # 3. Honest 1080p guard rejects upscaling a 720p RawClipItem (both job_config & clip_overrides)
+    with pytest.raises(ValueError, match="Cannot render honest 1080p from a lower-resolution raw clip"):
+        adapter.run(
+            BlockContext(
+                job_id=ws.job_id,
+                source_type="uploaded_media",
+                source_uri="uploads/input.mp4",
+                title="Fake 1080p",
+                workspace=ws,
+                job_config=JobConfig(output_resolution="1080p"),
+            )
+        )
+    with pytest.raises(ValueError, match="Cannot render honest 1080p from a lower-resolution raw clip"):
+        adapter.run(
+            BlockContext(
+                job_id=ws.job_id,
+                source_type="uploaded_media",
+                source_uri="uploads/input.mp4",
+                title="Fake 1080p Override",
+                workspace=ws,
+                job_config=JobConfig(output_resolution="720p"),
+                target_clip_id="clip_01",
+                clip_overrides=ClipOverrides(output_resolution="1080p"),
+            )
+        )

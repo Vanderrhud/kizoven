@@ -456,7 +456,9 @@ class LiveRendererAdapter(BlockAdapter):
 
     def _has_audio_stream(self, raw_mp4: Path) -> bool:
         if not raw_mp4.is_file():
-            return False
+            raise FileNotFoundError(
+                f"Media file not found for audio stream check: {raw_mp4}"
+            )
         proc = self.cmd_runner(
             [
                 self.ffprobe_bin,
@@ -476,12 +478,38 @@ class LiveRendererAdapter(BlockAdapter):
             check=False,
         )
         if proc.returncode != 0:
-            return False
+            detail = (proc.stderr or proc.stdout or "").strip()
+            snippet = detail[-300:] if len(detail) > 300 else detail
+            raise RuntimeError(
+                f"ffprobe audio stream check failed for '{raw_mp4.name}' "
+                f"(exit {proc.returncode}): {snippet}"
+            )
         try:
             data = json.loads(proc.stdout)
-            return bool(data.get("streams"))
-        except Exception:
-            return False
+        except Exception as exc:
+            raise RuntimeError(
+                f"ffprobe returned invalid JSON during audio stream check for '{raw_mp4.name}': {exc}"
+            ) from exc
+        if not isinstance(data, dict) or not isinstance(data.get("streams"), list):
+            raise RuntimeError(
+                f"ffprobe returned malformed streams payload for '{raw_mp4.name}'"
+            )
+        return len(data["streams"]) > 0
+
+    @staticmethod
+    def _merge_manifest_outputs(
+        existing_manifest: RenderManifestArtifact | None,
+        published_outputs: list[RenderedClipItem],
+    ) -> list[RenderedClipItem]:
+        if existing_manifest is None:
+            return list(published_outputs)
+        updated_by_id = {o.clip_id: o for o in published_outputs}
+        merged_outputs = [
+            updated_by_id.get(o.clip_id, o) for o in existing_manifest.outputs
+        ]
+        seen_ids = {o.clip_id for o in merged_outputs}
+        merged_outputs.extend(o for o in published_outputs if o.clip_id not in seen_ids)
+        return merged_outputs
 
     def run(self, ctx: BlockContext) -> RenderManifestArtifact:
         existing_manifest = (
@@ -512,51 +540,68 @@ class LiveRendererAdapter(BlockAdapter):
                 f"Target clip_id '{ctx.target_clip_id}' not found in 04_clips_raw.json"
             )
 
-        with tempfile.TemporaryDirectory(
-            dir=ctx.workspace.output_dir, prefix=".tmp_render_"
-        ) as stage_dir_str:
-            stage_dir = Path(stage_dir_str)
-            stage_rel_dir = stage_dir.relative_to(ctx.workspace.job_dir).as_posix()
-            outputs: list[RenderedClipItem] = []
-            for item in target_raw:
-                plan = plans_by_id.get(item.clip_id)
-                if plan is None:
-                    continue
-                outputs.append(
-                    self._render_single_clip(ctx, item, plan, transcript, cfg, stage_rel_dir)
-                )
-
-            if not outputs:
-                raise RuntimeError("No matching clips found between 04_clips_raw.json and 04_crop_plan.json")
-
-            merged_outputs = outputs
-            if existing_manifest is not None:
-                updated_by_id = {o.clip_id: o for o in outputs}
-                merged_outputs = [
-                    updated_by_id.get(o.clip_id, o) for o in existing_manifest.outputs
-                ]
-                seen_ids = {o.clip_id for o in merged_outputs}
-                merged_outputs.extend(o for o in outputs if o.clip_id not in seen_ids)
-            manifest = RenderManifestArtifact(
-                renderer_adapter=self.adapter_name,
-                outputs=merged_outputs,
+        render_targets = [
+            (item, plans_by_id[item.clip_id])
+            for item in target_raw
+            if item.clip_id in plans_by_id
+        ]
+        if not render_targets:
+            raise RuntimeError(
+                "No matching clips found between 04_clips_raw.json and 04_crop_plan.json"
             )
 
-            for output in outputs:
-                clip_id = output.clip_id
-                for rel_path in (output.subtitle_path, output.output_path):
-                    os.replace(
-                        stage_dir / Path(rel_path).relative_to("output"),
-                        ctx.workspace.resolve_artifact_path(rel_path),
-                    )
-                target_poster = ctx.workspace.resolve_artifact_path(f"output/{clip_id}.jpg")
-                if output.poster_path is None:
-                    target_poster.unlink(missing_ok=True)
-                else:
-                    os.replace(stage_dir / f"{clip_id}.jpg", target_poster)
+        published_outputs: list[RenderedClipItem] = []
+        failures: list[tuple[str, Exception]] = []
+        latest_manifest: RenderManifestArtifact | None = None
 
-            ctx.workspace.write_json_artifact(self.output_artifact, manifest)
-        return manifest
+        for item, plan in render_targets:
+            try:
+                with tempfile.TemporaryDirectory(
+                    dir=ctx.workspace.output_dir,
+                    prefix=f".tmp_render_{item.clip_id}_",
+                ) as stage_dir_str:
+                    stage_dir = Path(stage_dir_str)
+                    stage_rel_dir = stage_dir.relative_to(ctx.workspace.job_dir).as_posix()
+                    output = self._render_single_clip(
+                        ctx, item, plan, transcript, cfg, stage_rel_dir
+                    )
+
+                    clip_id = output.clip_id
+                    for rel_path in (output.subtitle_path, output.output_path):
+                        os.replace(
+                            stage_dir / Path(rel_path).relative_to("output"),
+                            ctx.workspace.resolve_artifact_path(rel_path),
+                        )
+                    target_poster = ctx.workspace.resolve_artifact_path(f"output/{clip_id}.jpg")
+                    if output.poster_path is None:
+                        target_poster.unlink(missing_ok=True)
+                    else:
+                        os.replace(stage_dir / f"{clip_id}.jpg", target_poster)
+
+                published_outputs.append(output)
+                merged_outputs = self._merge_manifest_outputs(
+                    existing_manifest, published_outputs
+                )
+                latest_manifest = RenderManifestArtifact(
+                    renderer_adapter=self.adapter_name,
+                    outputs=merged_outputs,
+                )
+                ctx.workspace.write_json_artifact(self.output_artifact, latest_manifest)
+            except Exception as exc:
+                failures.append((item.clip_id, exc))
+
+        if failures:
+            if not published_outputs:
+                if len(failures) == 1:
+                    raise failures[0][1]
+                if all(isinstance(exc, ValueError) for _, exc in failures):
+                    detail = "; ".join(f"{cid}: {exc}" for cid, exc in failures)
+                    raise ValueError(detail)
+            detail = "; ".join(f"{cid}: {exc}" for cid, exc in failures)
+            raise RuntimeError(f"Failed to render clip(s): {detail}")
+
+        assert latest_manifest is not None
+        return latest_manifest
 
     def _render_single_clip(
         self,
@@ -574,6 +619,11 @@ class LiveRendererAdapter(BlockAdapter):
             if (ctx.target_clip_id == item.clip_id and ctx.clip_overrides and ctx.clip_overrides.output_resolution is not None)
             else ctx.job_config.output_resolution
         )
+        if eff_res == "1080p" and item.video_height is not None and item.video_height < 1080:
+            raise ValueError(
+                f"Cannot render honest 1080p from a lower-resolution raw clip "
+                f"({item.clip_id}: video_height={item.video_height})"
+            )
         if eff_res == "1080p" and out_w == 720 and out_h == 1280:
             out_w, out_h = 1080, 1920
 
@@ -707,6 +757,11 @@ class LiveRendererAdapter(BlockAdapter):
         if not mp4_abs.is_file() or mp4_abs.stat().st_size == 0:
             raise RuntimeError(
                 f"ffmpeg finished for {item.clip_id} but '{mp4_rel}' is missing or empty"
+            )
+
+        if has_audio and not self._has_audio_stream(mp4_abs):
+            raise RuntimeError(
+                f"Rendered output for {item.clip_id} lost its audio stream during encode"
             )
 
         poster_rel = f"{stage_rel_dir}/{item.clip_id}.jpg"

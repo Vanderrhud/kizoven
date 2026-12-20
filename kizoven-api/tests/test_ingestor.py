@@ -741,3 +741,73 @@ def test_download_external_audio_isolates_per_attempt_temp_dirs(tmp_path: Path) 
     assert len(seen_out_dirs) == 2
     assert seen_out_dirs[0] != seen_out_dirs[1]
     assert not any(p.name.startswith(".tmp_raw_audio_") for p in ws.job_dir.iterdir())
+
+
+def test_external_url_records_selected_audio_format_and_language_on_multi_dub_source(
+    tmp_path: Path,
+) -> None:
+    ws = JobWorkspace(tmp_path, "job_ext_multidub")
+    ws.ensure_dirs()
+
+    fake_info = {
+        "title": "Multi-Dub Japanese Talk",
+        "duration": 600.0,
+        "width": 1920,
+        "height": 1080,
+        "language": "ja",
+        "formats": [
+            {
+                "format_id": "251-dub-en",
+                "vcodec": "none",
+                "acodec": "opus",
+                "language": "en",
+                "format_note": "English dubbed",
+                "abr": 160,
+            },
+            {
+                "format_id": "251-orig",
+                "vcodec": "none",
+                "acodec": "opus",
+                "language": "ja-orig",
+                "format_note": "Japanese original",
+                "abr": 128,
+            },
+        ],
+    }
+
+    seen_audio_fmt_args: list[str] = []
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--dump-single-json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_info), stderr="")
+        if "-f" in cmd:
+            seen_audio_fmt_args.append(cmd[cmd.index("-f") + 1])
+            out_tpl = cmd[cmd.index("-o") + 1]
+            raw_wav = Path(out_tpl.replace("%(ext)s", "wav"))
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0", str(raw_wav)],
+                check=True,
+                capture_output=True,
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, **kwargs)
+
+    adapter = LiveIngestorAdapter(
+        cmd_runner=fake_cmd,
+        dns_resolver=_fake_public_dns,
+    )
+    ctx = BlockContext(
+        job_id="job_ext_multidub",
+        source_type="external_url",
+        source_uri="https://www.youtube.com/watch?v=multidub123",
+        title=None,
+        workspace=ws,
+    )
+    meta = adapter.run(ctx)
+
+    assert seen_audio_fmt_args == ["251-orig/bestaudio/best"]
+    assert meta.selected_audio_format == "251-orig"
+    assert meta.selected_audio_language == "ja"
+    persisted = ws.read_json_artifact("01_meta.json", MetaArtifact)
+    assert persisted.selected_audio_format == "251-orig"
+    assert persisted.selected_audio_language == "ja"

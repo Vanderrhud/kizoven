@@ -1228,3 +1228,210 @@ def test_multi_span_validates_per_part_physical_duration_and_triggers_recovery_o
     assert "clip_02_span_1" in out.skipped_clips[0].reason
     assert len(concat_calls) == 1
     assert any("clip_01" in arg for arg in concat_calls[0])
+
+
+def test_clip_fetcher_audio_lock_override_1080p_honesty_dimensions_and_inward_trim(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import ClipOverrides
+
+    ws = JobWorkspace(tmp_path, "job_fetch_lock_1080")
+    ws.ensure_dirs()
+    ws.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_fetch_lock_1080",
+            source_type="youtube_url",
+            source_uri="https://www.youtube.com/watch?v=lock1080",
+            title="1080p Original Audio",
+            duration_sec=1800.0,
+            ingest_mode="audio_first",
+            audio_path="01_audio.mp3",
+            selected_audio_format="251-orig",
+            selected_audio_language="ja",
+            source_width=1920,
+            source_height=1080,
+        ),
+    )
+    ws.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(
+            provider="gemini",
+            model="gemini-flash-latest",
+            target_max_clips=4,
+            clips=_make_plan_clips(4),
+        ),
+    )
+
+    yt_formats_seen: list[str] = []
+
+    def fake_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0].endswith("ffprobe"):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "35.0"},
+                        "streams": [
+                            {"codec_type": "video", "width": 1280, "height": 720},
+                            {"codec_type": "audio"},
+                        ],
+                    }
+                ),
+                stderr="",
+            )
+        if "yt-dlp" in Path(cmd[0]).name:
+            fmt = cmd[cmd.index("-f") + 1]
+            yt_formats_seen.append(fmt)
+            if "-g" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="force section fallback")
+            out_tpl = cmd[cmd.index("-o") + 1]
+            target = Path(out_tpl.replace("%(ext)s", "mp4"))
+            target.write_bytes(b"LOCKED_MP4")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "ffmpeg":
+            Path(cmd[-1]).write_bytes(b"SLICED_MP4")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    adapter = LiveClipFetcherAdapter(
+        settings_provider=lambda: Settings(),
+        cmd_runner=fake_cmd,
+        disk_usage_fn=lambda _p: shutil._ntuple_diskusage(10 * 1024**3, 2 * 1024**3, 8 * 1024**3),
+    )
+
+    # 1. Smart Source Cache carries selected_audio_format and populates video_width/video_height
+    ctx_cache = BlockContext(
+        job_id="job_fetch_lock_1080",
+        source_type="youtube_url",
+        source_uri="https://www.youtube.com/watch?v=lock1080",
+        title="1080p Original Audio",
+        workspace=ws,
+        job_config=JobConfig(output_resolution="720p", max_clips=4),
+        allow_source_cache=True,
+    )
+    out = adapter.run(ctx_cache)
+    assert yt_formats_seen
+    assert yt_formats_seen[0].startswith(
+        "bestvideo[height<=720][vcodec^=avc1]+251-orig/bestvideo[height<=720]+251-orig/"
+    )
+    assert out.clips[0].video_width == 1280
+    assert out.clips[0].video_height == 720
+
+    # 2. Inward trim on clip_01 (50..85 -> 55..75) reuses existing buffered raw clip WITHOUT refetching!
+    yt_formats_seen.clear()
+    ctx_inward = BlockContext(
+        job_id="job_fetch_lock_1080",
+        source_type="youtube_url",
+        source_uri="https://www.youtube.com/watch?v=lock1080",
+        title="1080p Original Audio",
+        workspace=ws,
+        job_config=JobConfig(output_resolution="720p", max_clips=4),
+        target_clip_id="clip_01",
+        clip_overrides=ClipOverrides(trim_start_sec=55.0, trim_end_sec=75.0),
+    )
+    out_inward = adapter.run(ctx_inward)
+    assert yt_formats_seen == []
+    c1 = next(c for c in out_inward.clips if c.clip_id == "clip_01")
+    assert c1.buffer_start_sec == 50.0
+    assert c1.buffer_end_sec == 85.0
+    assert c1.trim_start_sec == 55.0
+    assert c1.trim_end_sec == 75.0
+    assert c1.video_width == 1280 and c1.video_height == 720
+
+    # 3. Single-clip override output_resolution="1080p" overrides job_config="720p" in yt-dlp selector
+    #    (and carries selected_audio_format into both -g and --download-sections!)
+    yt_formats_seen.clear()
+    ctx_1080_override = BlockContext(
+        job_id="job_fetch_lock_1080",
+        source_type="youtube_url",
+        source_uri="https://www.youtube.com/watch?v=lock1080",
+        title="1080p Original Audio",
+        workspace=ws,
+        job_config=JobConfig(output_resolution="720p", max_clips=4),
+        target_clip_id="clip_01",
+        clip_overrides=ClipOverrides(output_resolution="1080p", trim_start_sec=55.0, trim_end_sec=75.0),
+    )
+    adapter.run(ctx_1080_override)
+    assert len(yt_formats_seen) >= 2
+    assert all(
+        f.startswith("bestvideo[height<=1080][vcodec^=avc1]+251-orig/bestvideo[height<=1080]+251-orig/")
+        for f in yt_formats_seen
+    )
+
+    # 4. Unsafe injected selected_audio_format is ignored safely
+    ws_unsafe = JobWorkspace(tmp_path, "job_fetch_unsafe_fmt")
+    ws_unsafe.ensure_dirs()
+    ws_unsafe.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_fetch_unsafe_fmt",
+            source_type="youtube_url",
+            source_uri="https://www.youtube.com/watch?v=unsafe1",
+            title="Unsafe Format Guard",
+            duration_sec=300.0,
+            ingest_mode="audio_first",
+            selected_audio_format="251+bad/inject",
+        ),
+    )
+    ws_unsafe.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(provider="gemini", model="test", clips=_make_plan_clips(1)),
+    )
+    yt_formats_seen.clear()
+    adapter.run(
+        BlockContext(
+            job_id="job_fetch_unsafe_fmt",
+            source_type="youtube_url",
+            source_uri="https://www.youtube.com/watch?v=unsafe1",
+            title="Unsafe Format Guard",
+            workspace=ws_unsafe,
+        )
+    )
+    assert yt_formats_seen and all("inject" not in f for f in yt_formats_seen)
+
+    # 5. Honest 1080p guard rejects source_height < 1080 (both via job_config and clip_overrides)
+    ws_720 = JobWorkspace(tmp_path, "job_fetch_720_only")
+    ws_720.ensure_dirs()
+    ws_720.write_json_artifact(
+        "01_meta.json",
+        MetaArtifact(
+            job_id="job_fetch_720_only",
+            source_type="youtube_url",
+            source_uri="https://www.youtube.com/watch?v=only720",
+            title="720p Source",
+            duration_sec=300.0,
+            ingest_mode="audio_first",
+            source_width=1280,
+            source_height=720,
+        ),
+    )
+    ws_720.write_json_artifact(
+        "03_clips_plan.json",
+        ClipsPlanArtifact(provider="gemini", model="test", clips=_make_plan_clips(1)),
+    )
+    with pytest.raises(ValueError, match="Source video resolution does not support honest 1080p export"):
+        adapter.run(
+            BlockContext(
+                job_id="job_fetch_720_only",
+                source_type="youtube_url",
+                source_uri="https://www.youtube.com/watch?v=only720",
+                title="720p Source",
+                workspace=ws_720,
+                job_config=JobConfig(output_resolution="1080p"),
+            )
+        )
+    with pytest.raises(ValueError, match="Source video resolution does not support honest 1080p export"):
+        adapter.run(
+            BlockContext(
+                job_id="job_fetch_720_only",
+                source_type="youtube_url",
+                source_uri="https://www.youtube.com/watch?v=only720",
+                title="720p Source",
+                workspace=ws_720,
+                job_config=JobConfig(output_resolution="720p"),
+                target_clip_id="clip_01",
+                clip_overrides=ClipOverrides(output_resolution="1080p"),
+            )
+        )

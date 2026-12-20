@@ -12,9 +12,9 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
 | Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
 | Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and permanent account deletion under `/api/account/*`. |
-| Billing Module | `kizoven-api/app/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, and balance and ledger reads under `/api/billing/*`. The job runner charges Video Clipper analysis and render work and refunds failed or cancelled work. |
-| Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, queue dispatch, recovery, and job lifecycle management. |
-| Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing. |
+| Billing Module | `kizoven-api/app/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, full-duration credit preflight when source duration is known, and balance and ledger reads under `/api/billing/*`. The job runner charges Video Clipper analysis and render work and refunds failed or cancelled work. |
+| Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, PostgreSQL-leased queue dispatch with heartbeats, expiry-only crash recovery, attempt-fenced artifact publication, and job lifecycle management. |
+| Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing across six blocks: Ingestor (with audio track locking), Transcriber, Curator, Clip Fetcher, Reframer, and Renderer (with verified audio checks and per-clip publication). |
 | LLM Adapter | `kizoven-api/app/llm/` | Provider-agnostic language model execution and fallback routing. |
 | Data Contracts | `kizoven-api/app/contracts/` | Shared processing contracts and workspace validation. |
 | Compute Adapter | `kizoven-api/app/compute/` | Abstract execution of processing workloads. |
@@ -34,10 +34,10 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 
 ### Video Clipper
 
-1. The user submits a video URL or uploads a video through the workspace.
-2. The backend creates a job and dispatches it through the processing queue.
-3. The processing pipeline executes six modular blocks: Ingestor, Transcriber, Curator, Clip Fetcher, Reframer, and Renderer.
-4. Auto Mode executes the complete pipeline. Review Mode pauses after curation for user selection before continuing.
+1. The user submits a video URL or uploads a video through the workspace. Distinct local uploads are isolated per job without filename-only deduplication, and enqueueing performs full-duration credit preflight whenever source duration is known before analysis.
+2. The backend creates a job and dispatches it through the PostgreSQL-leased processing queue. Active executions acquire a lease token with an expiration window, renew it via periodic heartbeats, and stage artifacts per attempt so stale or expired workers cannot publish over a newer attempt. Recovery fails and refunds only jobs whose lease has expired.
+3. The processing pipeline executes six modular blocks: Ingestor (sealing the selected audio track identity for downstream fetch), Transcriber, Curator, Clip Fetcher (honoring the locked audio track and reusing buffered raw clips on inward trims), Reframer, and Renderer (verifying audio streams and publishing each rendered clip independently into `06_render_manifest.json`).
+4. Auto Mode executes the complete pipeline by default. Review Mode pauses after curation for user selection and optional draft clip edits before rendering. Draft and rendered clip overrides persist in PostgreSQL with optimistic concurrency revision tokens (`expected_head_revision_id`), and editor word ranges share the same boundary-intersection logic as the renderer.
 5. The workspace receives job updates through Server-Sent Events and retrieves generated clips and artifacts through the API.
 
 ### Assets Library
@@ -46,8 +46,8 @@ The workspace retrieves video job data from the backend and reads saved browser-
 
 ## Data Storage
 
-- PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, queue entries, and clip metadata. The account API reads and writes preferences directly in PostgreSQL.
-- Media files and processing artifacts are stored through the storage adapter on the local filesystem or in Cloudflare R2. PostgreSQL tracks outstanding writers and commits job-scoped media cleanup records with job and account erasure. A background worker retries and verifies local and configured object storage cleanup after commit. Pending cleanup is tied to its original storage location. Outstanding R2 upload grants keep cleanup pending until write quiescence can be verified.
+- PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, leased queue entries (`lease_token`, `lease_expires_at`), and persistent draft/rendered clip metadata and revision overrides. The account API reads and writes preferences directly in PostgreSQL.
+- Media files and processing artifacts are stored through the storage adapter on the local filesystem or in Cloudflare R2. Worker runs stage artifacts under attempt-scoped staging paths and fence publication against the active lease before updating canonical manifests. PostgreSQL tracks outstanding writers and commits job-scoped media cleanup records with job and account erasure. A background worker retries and verifies local and configured object storage cleanup after commit. Pending cleanup is tied to its original storage location. Outstanding R2 upload grants keep cleanup pending until write quiescence can be verified.
 - Browser local storage holds previously saved images under a user-scoped key. These images remain available for preview, download, and deletion only in the original browser and origin; new image creation is not available.
 
 Database schemas and artifact contracts are defined in the code.
@@ -61,7 +61,7 @@ Database schemas and artifact contracts are defined in the code.
 
 ## Technical Constraints and Rules
 
-See D-002, D-006, and D-007 in [DECISIONS.md](../static/DECISIONS.md) for architectural requirements.
+See D-002, D-006, D-007, and D-013 in [DECISIONS.md](../static/DECISIONS.md) for architectural requirements.
 
 Current integrations do not necessarily fulfill all provider independence requirements.
 

@@ -930,10 +930,7 @@ class LiveCuratorAdapter(BlockAdapter):
         eff_max_sec = ctx.max_clip_sec or jcfg.max_clip_sec
 
         # Auto-compute proportional min_clips..max_clips from source duration when not explicitly overridden
-        explicit_range = (
-            "min_clips" in jcfg.model_fields_set
-            or "max_clips" in jcfg.model_fields_set
-        )
+        explicit_range = bool(jcfg.explicit_clip_range)
         if not explicit_range and meta is not None and meta.duration_sec > 0:
             eff_min_clips, eff_max_clips = default_dynamic_clip_range(
                 meta.duration_sec, eff_min_sec, eff_max_sec

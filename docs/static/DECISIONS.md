@@ -78,6 +78,16 @@
 - Considered alternatives: Blocking public launch until speech-led, hybrid, and visual-only/silent discovery all pass automated benchmarks; shipping the lightweight browser-canvas Image Upscaler alongside Auto Clipper.
 - Boundaries: Existing user-saved local upscaler images remain readable and downloadable on the original browser/origin; serious Image/Video Upscaling starts only after Auto Clipper passes its launch readiness gates.
 
+### D-013 — Additive 6-Block Stabilization Without Unapproved Product Caps
+
+- Date: 2026-12-20
+- Decision: Stabilize Kizoven incrementally on top of the existing three applications (`D-002`), PostgreSQL database (`D-005`), six modular video processing blocks (`D-006`), provider-agnostic boundaries (`D-007`), credit-only immediate-debit/idempotent-refund ledger (`D-010`), default `process_mode = "auto"` with existing presets (`angle_preset`, `framing_mode`, `subtitle_preset`, `720p`/`1080p`), and existing codebase duration bounds (`10s–10800s`) without adding unapproved product caps. Focus core backend stabilization on PostgreSQL job leases (`lease_token`, `lease_expires_at`) with heartbeat and expiry-only recovery, attempt-scoped artifact staging and fenced publication, full-duration credit preflight when source duration is known before analysis, audio track locking from Ingestor through Clip Fetcher, local upload anti-collision, Renderer audio-stream verification and independent per-clip manifest publication, honest `1080p` export guarding and inward-trim raw clip reuse, Curator proportional clip scaling (`explicit_clip_range`), and persistent draft Quick-Fix overrides in `job_clips` with optimistic concurrency (`expected_head_revision_id`) and unified editor/renderer word boundary intersection.
+- Rationale: `D-012` bundled unapproved pre-launch product caps and deferred lifecycle commitments (72-hour automatic deletion, bounded Auto-Export limits, and zero-match free outcomes) alongside core infrastructure stabilization. Separating approved reliability fixes from unapproved caps keeps active architecture decisions authoritative while delivering verifiable stability improvements incrementally.
+- Considered alternatives: Retaining `D-012` with unapproved intake, Auto-Export, trim, and retention caps; performing a ground-up platform rewrite.
+- Boundaries: Parked and not active locked requirements — 72-hour automatic deletion scheduling, `no_matches` zero-clip free outcomes, V1 feature-exclusion removals, commercial credit rates (current environment rates remain development settings), and auto-retry versus fail-on-expiry policy (retain current fail-and-refund on expired lease). Rejected as active commitments — strict 60-minute / 1 GiB / daily discovery intake caps, Auto-Export `3 of 5` cap, Quick-Fix `±3s` per-edge trim cap, and hard `max_clips = 5` default forcing. Per-change behavioral contracts live in OpenSpec (`D-008`), not here.
+
+## Inactive
+
 ### D-012 — Incremental Reconstruction and Single-Executor Pre-Launch Baseline
 
 - Date: 2026-12-15
@@ -85,5 +95,4 @@
 - Rationale: Sequential additive changes deliver a testable, working system at every phase without the multi-month stall and dual-writer overhead of a ground-up platform rewrite.
 - Considered alternatives: Full multi-wave platform rewrite with dual-cohort writers and separate worker pools prior to launch; switching immediately to a reserve/capture/release credit model before validating core creator demand.
 - Boundaries: Per-phase behavioral contracts, pre-launch bounds, and billing/curation/storage deltas live in OpenSpec (`D-008`), not here.
-
-## Inactive
+- Superseded by D-013.

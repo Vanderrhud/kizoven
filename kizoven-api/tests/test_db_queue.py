@@ -11,14 +11,18 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from app.auth.store import AuthRepository
+from app.billing.store import BillingStore
 from app.blocks.stubs import create_default_registry
 from app.contracts.schemas import JobConfig
 from app.storage.db import (
     ClipRecordNotFoundError,
     JobActiveError,
+    JobLeaseLostError,
     JobRecordNotFoundError,
     JobRepository,
     JobStateConflictError,
+    RevisionConflictError,
 )
 
 TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper_test"
@@ -190,14 +194,23 @@ def test_postgres_repository_pool_indexes_user_isolation_and_job_clips() -> None
         assert hydrated["telemetry"]["stt_provider"] == "deepgram"
         assert len(hydrated["clips"]) == 2
 
-        # 4. Simulate interrupted running state -> Startup Crash Recovery
+        # 4. Simulate interrupted running state -> Startup Crash Recovery (lease-aware)
         repo.update_job_status("pg_job_alpha", "running")
         repo.update_block_state(job_id="pg_job_alpha", block_name="ingestor", status="running", duration_ms=420)
+        # Active unexpired lease is protected from startup crash recovery
+        assert repo.recover_orphaned_jobs("Server rebooted") == 0
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - INTERVAL '5 seconds' WHERE job_id = %s",
+                ("pg_job_alpha",),
+            )
         recovered_count = repo.recover_orphaned_jobs("Server rebooted")
         assert recovered_count == 1
         after_recovery = repo.get_job("pg_job_alpha")
         assert after_recovery is not None
         assert after_recovery["status"] == "failed"
+        assert after_recovery["lease_token"] is None
+        assert after_recovery["lease_expires_at"] is None
         assert after_recovery["blocks"][0]["duration_ms"] == 420
 
         # 5. Re-enqueue and Cancel
@@ -234,12 +247,18 @@ def test_reconcile_stale_jobs_marks_aged_orphans_failed_and_skips_live_jobs() ->
             repo.update_job_status(jid, "running")
             repo.update_block_state(job_id=jid, block_name="ingestor", status="running")
 
-        # Age pg_stale_job and pg_live_job back by 2 hours
+        # Age pg_stale_job and pg_live_job (and their leases) back by 2 hours
         old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
         with repo._connect() as conn:
             for jid in ("pg_stale_job", "pg_live_job"):
                 conn.execute(
-                    "UPDATE jobs SET updated_at = %s WHERE job_id = %s", (old_ts, jid)
+                    """
+                    UPDATE jobs
+                    SET updated_at = %s,
+                        lease_expires_at = clock_timestamp() - INTERVAL '2 hours'
+                    WHERE job_id = %s
+                    """,
+                    (old_ts, jid),
                 )
                 conn.execute(
                     "UPDATE job_blocks SET updated_at = %s WHERE job_id = %s", (old_ts, jid)
@@ -810,5 +829,321 @@ def test_provider_deadline_releases_only_quiescent_erasure_guards():
         for job_id in ("provider_pending", "provider_unknown"):
             with pytest.raises(JobActiveError):
                 repo.delete_job_if_inactive(job_id)
+    finally:
+        repo.close()
+
+
+@pytest.mark.parametrize("via_reconcile", [False, True])
+def test_job_lease_claim_protects_active_and_recovers_expired_with_billing(via_reconcile: bool) -> None:
+    repo = JobRepository(database_url=TEST_POSTGRES_URL, pool_min=1, pool_max=4)
+    try:
+        repo.clear_all()
+        billing = BillingStore(connect=repo._connect)
+        repo.billing = billing
+        auth = AuthRepository(database_url=TEST_POSTGRES_URL, pool=repo._pool)
+        user_row = auth.create_email_user(
+            email=f"lease_{uuid4().hex[:8]}@example.com",
+            name="Lease User",
+            password_hash="not-used-in-unit-test",
+        )
+        uid = user_row.user_id
+        billing.grant(uid, 50, reason="test_seed", idempotency_key=f"seed:{uid}")
+
+        # Verify partial lease expiry index exists
+        with repo._connect() as conn:
+            idx_rows = conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"
+            ).fetchall()
+            assert "jobs_lease_expiry_idx" in {r["indexname"] for r in idx_rows}
+
+        defaults = create_default_registry().list_blocks()
+        job_id = f"lease_job_{uuid4().hex[:8]}"
+        repo.create_job(
+            job_id=job_id,
+            source_type="youtube_url",
+            source_uri=f"https://youtu.be/{job_id}",
+            title="Lease Test",
+            user_id=uid,
+            block_defaults=defaults,
+        )
+        repo.enqueue_job(job_id, action="run_all")
+        claimed = repo.claim_next_queue_item(worker_id="worker-lease", lease_ttl_sec=120)
+        assert claimed is not None
+        assert claimed["lease_token"]
+        assert claimed["lease_expires_at"]
+
+        repo.update_job_status(job_id, "running")
+        repo.update_block_state(job_id=job_id, block_name="transcriber", status="running")
+        charge_key = repo.charge_analysis(job_id, 21)
+        assert charge_key is not None
+        assert billing.get_balance(uid) == 29
+
+        # Even if updated_at looks old, an unexpired lease MUST NOT be failed or reconciled
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        with repo._connect() as conn:
+            conn.execute("UPDATE jobs SET updated_at = %s WHERE job_id = %s", (old_ts, job_id))
+            conn.execute("UPDATE job_queue SET updated_at = %s WHERE job_id = %s", (old_ts, job_id))
+
+        assert repo.recover_orphaned_jobs("startup check") == 0
+        assert repo.reconcile_stale_jobs(stale_after_sec=60) == []
+        assert repo.get_job(job_id)["status"] == "running"
+        assert repo.get_job(job_id)["lease_token"] == claimed["lease_token"]
+        assert billing.get_balance(uid) == 29
+
+        # Expire the lease -> recovery clears lease, fails running state, and refunds unsettled charge
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - INTERVAL '5 seconds' WHERE job_id = %s",
+                (job_id,),
+            )
+
+        if via_reconcile:
+            assert repo.reconcile_stale_jobs(
+                stale_after_sec=600,
+                completed_charges=lambda _jid: set(),
+            ) == [job_id]
+        else:
+            assert repo.recover_orphaned_jobs(
+                "expired lease",
+                completed_charges=lambda _jid: set(),
+            ) == 1
+
+        after = repo.get_job(job_id)
+        assert after is not None
+        assert after["status"] == "failed"
+        assert after["lease_token"] is None
+        assert after["lease_expires_at"] is None
+        tr_blk = next(b for b in after["blocks"] if b["block_name"] == "transcriber")
+        assert tr_blk["status"] == "failed"
+        assert _queue_items(repo, job_id)[0]["status"] == "failed"
+        assert billing.get_balance(uid) == 50
+    finally:
+        repo.close()
+
+
+def test_job_lease_lifecycle_renew_verify_release_and_fencing() -> None:
+    repo = JobRepository(database_url=TEST_POSTGRES_URL, pool_min=1, pool_max=4)
+    try:
+        repo.clear_all()
+        job_id = f"lease_life_{uuid4().hex[:8]}"
+        repo.create_job(
+            job_id=job_id,
+            source_type="youtube_url",
+            source_uri=f"https://youtu.be/{job_id}",
+            title="Lease Lifecycle",
+            user_id="owner_1",
+            block_defaults=[],
+        )
+
+        # Acquire sync lease
+        wrong_user_token = repo.acquire_job_lease(job_id, user_id="other_user", lease_ttl_sec=60)
+        assert wrong_user_token is None
+
+        token = repo.acquire_job_lease(job_id, user_id="owner_1", lease_ttl_sec=60)
+        assert token is not None
+        assert repo.verify_job_lease(job_id, token) is True
+        assert repo.verify_job_lease(job_id, str(uuid4())) is False
+        assert repo.verify_job_lease(job_id, "not-a-uuid") is False
+
+        # Second acquire fails while held
+        assert repo.acquire_job_lease(job_id, user_id="owner_1", lease_ttl_sec=60) is None
+
+        # Active lease blocks deletion
+        with pytest.raises(JobActiveError):
+            repo.delete_job_if_inactive(job_id)
+
+        # Renew succeeds for holder and fails for wrong token
+        before_exp = repo.get_job(job_id)["lease_expires_at"]
+        assert repo.renew_job_lease(job_id, str(uuid4()), lease_ttl_sec=180) is False
+        assert repo.renew_job_lease(job_id, token, lease_ttl_sec=180) is True
+        after_exp = repo.get_job(job_id)["lease_expires_at"]
+        assert after_exp is not None and before_exp is not None and after_exp > before_exp
+
+        # Fenced clip writes reject stale/wrong lease tokens and accept the active holder
+        clip_payload = {
+            "clip_id": "clip_01",
+            "title": "Clip 1",
+            "hook": "Hook",
+            "video_key": "output/clip_01.mp4",
+            "subtitle_key": "output/clip_01.ass",
+        }
+        with pytest.raises(JobLeaseLostError):
+            repo.save_job_clips(job_id, "owner_1", [clip_payload], lease_token=str(uuid4()))
+        with pytest.raises(JobLeaseLostError):
+            repo.upsert_job_clip(job_id, "owner_1", clip_payload, lease_token=str(uuid4()))
+
+        saved = repo.save_job_clips(job_id, "owner_1", [clip_payload], lease_token=token)
+        assert len(saved) == 1 and saved[0]["revision_id"]
+
+        # Release fails for wrong token, succeeds for holder
+        assert repo.release_job_lease(job_id, str(uuid4())) is False
+        assert repo.release_job_lease(job_id, token) is True
+        assert repo.verify_job_lease(job_id, token) is False
+        assert repo.get_job(job_id)["lease_token"] is None
+
+        # Queued claim fencing + cancel_job clearing lease
+        q_item = repo.enqueue_job(job_id, action="run_all")
+        assert repo.acquire_job_lease(job_id, user_id="owner_1") is None
+        claimed = repo.claim_next_queue_item(worker_id="worker-fence", lease_ttl_sec=90)
+        assert claimed is not None and claimed["queue_id"] == q_item["queue_id"]
+        assert repo.complete_queue_item(
+            claimed["queue_id"], status="completed", lease_token=str(uuid4())
+        ) is False
+        assert repo.verify_job_lease(job_id, claimed["lease_token"]) is True
+
+        cancelled = repo.cancel_job(job_id)
+        assert cancelled is not None
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["lease_token"] is None
+        assert cancelled["lease_expires_at"] is None
+        assert repo.verify_job_lease(job_id, claimed["lease_token"]) is False
+    finally:
+        repo.close()
+
+
+def test_patch_job_clip_overrides_persistent_draft_and_revision_conflict() -> None:
+    repo = JobRepository(database_url=TEST_POSTGRES_URL, pool_min=1, pool_max=4)
+    try:
+        repo.clear_all()
+        job_id = f"draft_job_{uuid4().hex[:8]}"
+        repo.create_job(
+            job_id=job_id,
+            source_type="youtube_url",
+            source_uri=f"https://youtu.be/{job_id}",
+            title="Draft Job",
+            user_id="draft_owner",
+            block_defaults=[],
+        )
+
+        # Missing clip with non-empty expected_head_revision_id -> RevisionConflictError
+        with pytest.raises(RevisionConflictError):
+            repo.patch_job_clip_overrides(
+                job_id,
+                "clip_01",
+                lambda clip: {**clip["overrides"], "subtitle_preset": "clean_karaoke"},
+                user_id="draft_owner",
+                expected_head_revision_id="stale-rev",
+                draft_defaults={"title": "Draft Clip 1", "hook": "Great hook", "virality_score": 88},
+            )
+        assert repo.get_job_clip(job_id, "clip_01") is None
+
+        # Missing clip with draft_defaults creates persistent draft row with fresh revision_id
+        prev, draft = repo.patch_job_clip_overrides(
+            job_id,
+            "clip_01",
+            lambda clip: {**clip["overrides"], "subtitle_preset": "clean_karaoke"},
+            user_id="draft_owner",
+            draft_defaults={
+                "title": "Draft Clip 1",
+                "hook": "Great hook",
+                "virality_score": 88,
+                "duration_sec": 35.0,
+            },
+        )
+        assert prev == {}
+        assert draft["render_status"] == "draft"
+        assert draft["video_key"] == ""
+        assert draft["subtitle_key"] == ""
+        assert draft["overrides"] == {"subtitle_preset": "clean_karaoke"}
+        rev1 = draft["revision_id"]
+        assert rev1
+
+        # Matching expected_head_revision_id succeeds and rotates revision_id
+        prev2, updated = repo.patch_job_clip_overrides(
+            job_id,
+            "clip_01",
+            lambda clip: {**clip["overrides"], "framing_mode": "fit_blur"},
+            user_id="draft_owner",
+            expected_head_revision_id=rev1,
+        )
+        assert prev2 == {"subtitle_preset": "clean_karaoke"}
+        assert updated["overrides"] == {
+            "subtitle_preset": "clean_karaoke",
+            "framing_mode": "fit_blur",
+        }
+        rev2 = updated["revision_id"]
+        assert rev2 and rev2 != rev1
+
+        # Stale expected_head_revision_id raises RevisionConflictError without modifying DB
+        with pytest.raises(RevisionConflictError):
+            repo.patch_job_clip_overrides(
+                job_id,
+                "clip_01",
+                lambda clip: {**clip["overrides"], "output_resolution": "1080p"},
+                user_id="draft_owner",
+                expected_head_revision_id=rev1,
+            )
+        persisted = repo.get_job_clip(job_id, "clip_01")
+        assert persisted is not None
+        assert persisted["revision_id"] == rev2
+        assert persisted["overrides"] == {
+            "subtitle_preset": "clean_karaoke",
+            "framing_mode": "fit_blur",
+        }
+    finally:
+        repo.close()
+
+
+def test_job_config_preserves_explicit_clip_range_and_upload_fingerprint_dedupe() -> None:
+    repo = JobRepository(database_url=TEST_POSTGRES_URL, pool_min=1, pool_max=4)
+    try:
+        repo.clear_all()
+        # Default JobConfig() -> explicit_clip_range stays False across DB save & hydrate
+        j_default = repo.create_job(
+            job_id=f"cfg_default_{uuid4().hex[:8]}",
+            source_type="youtube_url",
+            source_uri="https://youtu.be/cfg_default",
+            title="Default Config",
+            user_id="cfg_user",
+            block_defaults=[],
+            job_config=JobConfig(),
+            source_duration_sec=185.5,
+        )
+        assert j_default["job_config"]["explicit_clip_range"] is False
+        assert j_default["source_duration_sec"] == 185.5
+        hydrated_default = repo.get_job(j_default["job_id"])
+        assert hydrated_default is not None
+        assert hydrated_default["job_config"]["explicit_clip_range"] is False
+        assert hydrated_default["source_duration_sec"] == 185.5
+
+        # Explicit max_clips -> explicit_clip_range is True across DB save & hydrate
+        j_explicit = repo.create_job(
+            job_id=f"cfg_explicit_{uuid4().hex[:8]}",
+            source_type="youtube_url",
+            source_uri="https://youtu.be/cfg_explicit",
+            title="Explicit Config",
+            user_id="cfg_user",
+            block_defaults=[],
+            job_config={"max_clips": 4},
+        )
+        assert j_explicit["job_config"]["explicit_clip_range"] is True
+        hydrated_explicit = repo.get_job(j_explicit["job_id"])
+        assert hydrated_explicit is not None
+        assert hydrated_explicit["job_config"]["explicit_clip_range"] is True
+
+        # uploaded_media only deduplicates when upload_fingerprint is explicitly provided and matches
+        j_up1 = repo.create_job(
+            job_id=f"upload_a_{uuid4().hex[:8]}",
+            source_type="uploaded_media",
+            source_uri="uploads/clip.mp4",
+            title="Upload A",
+            user_id="cfg_user",
+            block_defaults=[],
+            upload_fingerprint="sha256:aaa111",
+        )
+        assert j_up1["upload_fingerprint"] == "sha256:aaa111"
+
+        # Same filename without fingerprint or with different fingerprint -> NO dedupe
+        assert repo.find_active_job_by_source("uploads/clip.mp4", user_id="cfg_user") is None
+        assert repo.find_active_job_by_source(
+            "uploads/clip.mp4", user_id="cfg_user", upload_fingerprint="sha256:bbb222"
+        ) is None
+
+        # Same filename AND matching fingerprint -> deduplicates to j_up1
+        matched = repo.find_active_job_by_source(
+            "uploads/clip.mp4", user_id="cfg_user", upload_fingerprint="sha256:aaa111"
+        )
+        assert matched is not None
+        assert matched["job_id"] == j_up1["job_id"]
     finally:
         repo.close()

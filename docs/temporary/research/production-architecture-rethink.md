@@ -6,7 +6,7 @@ for: Consolidated single-source tracker of approved reconstruction decisions, op
 
 # Kizoven Master Reconstruction & Decision Tracker
 
-> Use [Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) for current milestones, work items, and pending management decisions. Sections 3–4 retain the historical technical audit and guardrails. Check current code, active decisions, and OpenSpec for implementation and approved behavior.
+> Use [Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) for current milestones, work items, and pending management decisions. **Active baseline (`2026-12-20`)**: `D-013` in [DECISIONS.md](../../static/DECISIONS.md) supersedes `D-012` and removes unapproved product caps from active scope. Sections 3–4 retain the historical technical audit and guardrails. Check current code, active decisions, and OpenSpec for implementation and approved behavior.
 
 ## Question
 
@@ -14,23 +14,23 @@ How should Kizoven resolve its competing plans, track what is already locked ver
 
 ## Findings
 
-### 1. Approved Decisions & Direction (Locked `2026-12-15`)
+### 1. Approved Decisions, Rejected Assumptions & Parked Items (Audited `2026-12-20`)
 
-All commitments below are approved by the founder and anchored by `D-011` and `D-012` in [DECISIONS.md](../../static/DECISIONS.md):
+The founder audited the `2026-12-15` assumptions on `2026-12-20`, moved `D-012` to Inactive, and established `D-013` in [DECISIONS.md](../../static/DECISIONS.md) alongside `D-011` as the clean active baseline:
 
-| # | Area | Locked Commitment |
-| --- | --- | --- |
-| **1** | **Architecture & rollout (`D-012`)** | Keep the three apps (`kizoven-web`, `kizoven-app`, `kizoven-api`), PostgreSQL, and the six-block processing responsibilities (`D-002`, `D-005`, `D-006`). Use sequential, additive changes and run **one execution worker** during founder self-testing with DB-backed job ownership leases and attempt-fenced artifact publication. Reject ground-up dual-writer rewrites. |
-| **2** | **Launch content scope (`D-011`)** | Revise prior `6C` gate: launch for **speech-led highlights** plus **narrated hybrid tutorials/demos** that stand on speech. Reject pure visual-only/silent inputs cleanly at zero net charge until Milestone 3. Remove temporary Canvas Upscaler creation while keeping owner-scoped read/download access for prior local images. |
-| **3** | **Intake bounds (`1A`)** | Direct File Upload as first-class alongside Public YouTube VODs and direct HTTPS video file URLs behind independent feature switches. Pre-launch bounds: **10s–60m, 1 GiB, 1 active discovery per account, 3 discoveries per account per day** (operator-adjustable for self-testing). Metadata probe first, bounded acquisition after quote confirmation, and seal one verified input and audio track per job. |
-| **4** | **Output quality & Auto-Export (`2C`)** | Default path produces **playable drafts** first; offer opt-in bounded **Auto-Export** (up to 3 clips from up to 5 drafts) bound to an explicit user/rate/expiry/max-credit ceiling on the same export path. Keep drafts if export cannot start. **V1 includes both `720p` and honest `1080p`** (offer `1080p` only when source resolution/crop supports it — never upscale `720p`). |
-| **5** | **Credit settlement (`D-010`, `3A`)** | Keep immediate integer credit debit + idempotent refunds (no `reserve/capture/release` rewrite). Debit measured discovery after sealing; valid **zero-match** discovery refunds in full (rate-limited/capped). Saving draft edits and re-downloading existing exports are free; media-changing re-exports use normal render pricing. |
-| **6** | **Quick-Fix Editor scope** | Corrective polish only (no multitrack studio or multi-hour proxy timeline): same-language STT typo word/cue fixes, caption toggle/style/placement, smart crop (`auto`/`smart_crop`) vs `fit_full_frame`, plus **bounded ±3s per-edge boundary nudges** snapped to reliable word/cue boundaries. Save revisions independently of payment; freeze settings at export confirmation. |
-| **7** | **Pre-launch retention promise** | One uniform configurable **72-hour project window** for editing and downloads starting when drafts become available, displaying exact expiry timestamps. Protect active inputs until work settles; reject expired work cleanly and run durable cleanup. |
-| **8** | **Validation & commercialization path** | **No external 10-creator invite pilot** — the founder will **self-test end-to-end** on own staging/EC2 infrastructure (using operator credits) until quality, reliability, UI polish, and unit costs pass; then wire **1 prepaid credit pack** + public signup + production hosting/domain for public launch. |
-| **9** | **Account deletion policy** | Implement **real permanent account & workspace data hard delete** in `kizoven-api` so the Privacy Policy promise stays truthful (do not weaken copy to deactivation-only). |
-| **10** | **Target languages (Mixed ID + EN)** | Support and evaluate **mixed Indonesian and English** content across UI copy, speech-to-text accuracy, highlight curation, and subtitle rendering. |
-| **11** | **Full UI overhaul before launch** | Current UI on `main@cafe65b` is not launch-ready; rebuild and polish UI on top of the unified Auto Clipper & Quick-Fix flow in Phase 4 (and finalize before public launch) instead of patching legacy UI twice. |
+| # | Area | Status (`2026-12-20`) | Ruling / Active Commitment |
+| --- | --- | --- | --- |
+| **1** | **Architecture & core stabilization (`D-013`)** | **Approved** | Keep the three apps (`kizoven-web`, `kizoven-app`, `kizoven-api`), PostgreSQL, six modular blocks (`D-002`, `D-005`, `D-006`), provider independence (`D-007`), and default `process_mode = "auto"` with existing presets (`angle_preset`, `framing_mode`, `subtitle_preset`, `720p`/`1080p`). Stabilize sequentially with PostgreSQL job leases (`lease_token`, `lease_expires_at`), heartbeat, expiry-only recovery, and attempt-scoped artifact staging/fenced publication. |
+| **2** | **Launch content scope (`D-011`)** | **Approved** | Launch for **speech-led highlights** plus **narrated hybrid tutorials/demos** that stand on speech. Remove temporary Canvas Upscaler creation while keeping owner-scoped read/download access for prior local images. *(Note: `no_matches` 0-clip free outcome is **Parked** — see row 5.)* |
+| **3** | **Intake bounds (`1A`)** | **Rejected by founder (2026-12-20)** | Pre-launch strict intake caps (`10s–60m`, `1 GiB`, `1 active discovery`, `3 discoveries/day`) are **Rejected by founder (2026-12-20)**. Keep existing codebase duration bounds (`10s–10800s`) without daily discovery caps. Keep audio track locking (`selected_audio_format`/`selected_audio_language`) from Ingestor through Clip Fetcher and local upload anti-collision. |
+| **4** | **Output quality & Auto-Export (`2C`)** | **Partially Rejected (`2026-12-20`)** | **Auto-Export cap (`up to 3 clips from up to 5 drafts`) is Rejected by founder (2026-12-20)**. Keep default `process_mode = "auto"` alongside Review Mode. **Approved**: honest `1080p` export guard (never upscale `720p` intermediate or `<1080p` source), inward-trim raw clip reuse within buffer bounds, Renderer audio verification (no silent mute export), and independent per-clip publication to `06_render_manifest.json`. |
+| **5** | **Credit settlement & preflight (`D-010`, `D-013`)** | **Approved (Preflight) / Parked (`no_matches`, rates)** | **Approved**: Keep immediate integer credit debit + idempotent refunds, and perform full-duration credit preflight when source duration is known before analysis. **Parked**: `no_matches` 0-clip free outcome, commercial credit rates (`7/3/4` remain dev env settings), and auto-retry vs fail-on-expiry policy (keep current fail+refund on expired lease). |
+| **6** | **Quick-Fix Editor & Curator clip count** | **Partially Rejected (`2026-12-20`)** | **Quick-Fix trim nudge cap (`±3s per edge`) is Rejected by founder (2026-12-20)** (no ±3s trim cap). **Hard `max_clips = 5` default forcing is Rejected/Parked by founder (2026-12-20)** as a hard cap (fix `JobConfig.model_dump()` bug via `explicit_clip_range` so proportional clip scaling works when not explicitly overridden). **Approved**: persistent draft Quick-Fix `PATCH` overrides in `job_clips`, `expected_head_revision_id` (`409` conflict guard), and unified editor/renderer word boundary intersection. |
+| **7** | **72-hour automatic deletion scheduler** | **Parked** | **Parked** (not an active locked requirement). Do not treat a 72-hour automatic deletion scheduler as a mandatory commitment in `reconstruct-6block-core`. |
+| **8** | **Validation & commercialization path** | **Approved** | Founder self-tests end-to-end on own staging/EC2 infrastructure (using operator credits) before wiring commercial checkout, production hosting, and public launch. |
+| **9** | **Account deletion policy** | **Approved** | Real permanent account & workspace data hard delete in `kizoven-api` so the Privacy Policy promise stays truthful. |
+| **10** | **Target languages (Mixed ID + EN)** | **Approved** | Support and evaluate mixed Indonesian and English content across UI copy, speech-to-text accuracy, highlight curation, and subtitle rendering. |
+| **11** | **Full UI overhaul before launch** | **Approved** | Rebuild and polish UI on top of the stabilized Auto Clipper & Quick-Fix flow instead of patching legacy UI twice. |
 
 ### 2. Decisions Still Pending Founder Approval or Discussion
 
@@ -39,13 +39,15 @@ All commitments below are approved by the founder and anchored by `D-011` and `D
 - [x] **Cleanup of legacy design docs & Git branches (Done 2026-12-15)**: Deleted `frontend/redesign` and `brainstorming/frontend`; preserved `DESIGN-PROGRESS.md`, `DESIGN-SPECIFICATION.md`, and `MASTER-UI-UX-DESIGN-PARAMETERS.md` outside `docs/living/` at `/root/kizoven-archive/design-docs/` as UI/UX reference material for the Phase 4 redesign.
 - [x] **Clean baseline health verification (Done 2026-12-15)**: Verified `kizoven-api` pytest against disposable `autoclipper_test`, `kizoven-app` and `kizoven-web` quality checks, unit tests, and production builds, plus strict OpenSpec validation on `main@cafe65b`.
 
-#### 2B. Explicitly Deferred Until Self-Testing & Pre-Launch Evidence (Zero Rework Required Now)
+#### 2B. Parked / Explicitly Deferred Items (Not Active Locked Requirements)
 
-- [ ] Commercial credit pack sizes, payment gateway provider (e.g., QRIS/Stripe), currencies, and discounts.
-- [ ] Final commercial credit rates and any promotional free re-export allowance (`D-010` open boundary).
-- [ ] Retention windows beyond 72 hours or separate paid storage tiers.
-- [ ] Final commercial hosting vendor, cloud region, multi-worker fleet scaling, dedicated `YTDLP_PROXY` budget, and provider swaps.
-- [ ] Pure visual-only/silent AI discovery, subtitle translation/dubbing, Brand Kit, and GPU Image/Video Upscaling (Milestone 3).
+- [ ] **Parked**: 72-hour automatic deletion scheduler and paid retention tiers.
+- [ ] **Parked**: `no_matches` 0-clip free outcome.
+- [ ] **Parked**: V1 feature exclusion list removals (do not treat historical Codex V1 exclusion proposals as mandatory deletions).
+- [ ] **Parked**: Commercial credit rates (`7/3/4` remain development environment settings), credit pack sizes, payment gateway provider (e.g., QRIS/Stripe), currencies, discounts, and any promotional free re-export allowance (`D-010` open boundary).
+- [ ] **Parked**: Auto-retry vs fail-on-expiry policy on expired leases (retain current fail + idempotent refund on expired lease).
+- [ ] **Deferred**: Final commercial hosting vendor, cloud region, multi-worker fleet scaling, dedicated `YTDLP_PROXY` budget, and provider swaps.
+- [ ] **Deferred**: Pure visual-only/silent AI discovery, subtitle translation/dubbing, Brand Kit, and GPU Image/Video Upscaling (Milestone 3).
 
 ### 3. Consolidated Verified Code & Copy Defects (`main@cafe65b`)
 
@@ -64,29 +66,28 @@ All commitments below are approved by the founder and anchored by `D-011` and `D
 
 ### 4. Retained Technical Contracts & Guardrails (Consolidated from Codex Audits)
 
-- **Parameter Progressive Disclosure & V1 Exclusions**: Keep simple Quick Defaults upfront (`input`, optional default account preset, `Find clips` + bounded Auto-Export toggle, `Export recommended clips`), optional Advanced Project settings (`search_window`, verified `audio_track`, `goal`/`focus`, `speech_hints` + glossary, `length_preference`, `candidate_limit` without forced `min_clips`, `aspect_ratio`, `framing`, `caption_mode`/`style`/`placement`, `audio_treatment`, honest `quality` `720p`/`1080p`), and Quick-Fix Corrective Polish on durable revisions. Explicitly **exclude** from V1: multitrack/4h editing proxies, thumbnail sprite sheets, waveform timelines, forced `min_clips`, virality sliders, mandatory keyword matching, multi-span cuts, split-screen, keyframed crops, auto-remove silence/filler, translation/dubbing, custom fonts, background music mixing, and raw codec/bitrate/model selectors.
+- **Parameter Progressive Disclosure & Historical V1 Exclusions *(Parked — do not treat exclusions as active removals; `D-013` governs active scope)***: Historical audit guidance favored progressive disclosure alongside existing presets (`angle_preset`, `framing_mode`, `subtitle_preset`, `720p`/`1080p`), verified `audio_track`, honest `quality` `720p`/`1080p`, and Quick-Fix durable revisions. Note: bounded Auto-Export (`3 of 5`), Quick-Fix `±3s` per-edge trim cap, strict `60m / 1 GiB / 3 per day` intake caps, and hard `max_clips = 5` forcing were **Rejected by founder (2026-12-20)**; the V1 feature exclusion list removals are **Parked**.
 - **Media Player & Clean Preview Delivery**: Use one thin headless controller over native HTML5 `<video>` (no third-party playback framework in V1), enforce a single active decoder across draft review, gallery, and Assets, support `playsInline` and mobile `375px` layouts, issue separate playback grants (`crossOrigin="anonymous"` to R2 with verified HTTP `206 Range` and auto-renewal) vs attachment downloads, and stream lightweight clean short candidate slices for Quick-Fix previews.
 - **WYSIWYG Parity & Data Safety**: Standardize on an integer `90,000 ticks/s` source timeline, unify word-span boundary inclusion between editor and renderer, use deterministic even-aligned integer crop math, pin identical font binaries across browser and worker images, use a deterministic light blur recipe for `fit_full_frame`, enforce `expected_head_revision_id` (`409` multi-tab conflict protection), publish worker manifests directly, protect active artifacts via tombstones/pinning during deletion, paginate Assets Library summaries, and keep internal frontend media boundaries clean (`src/lib/media/`, `src/components/media/`, `src/features/clipper/editor/`) for future tool reuse.
 
 ### 5. Milestones, Execution Order & Anti-Chaos Operating Rules
 
 1. **Milestones**:
-   - *Milestone 1 — Clean Baseline & Shippable Auto Clipper Core* (Upscaler creation removed while preserving prior local downloads, real account hard delete + aligned pricing/privacy copy, reliable upload + behind-switch URLs, playable drafts + bounded Auto-Export + Quick-Fix, verified `720p` & honest `1080p` export, and rebuilt workspace/landing UI on the new flow).
+   - *Milestone 1 — Clean Baseline & Shippable Auto Clipper Core* (Upscaler creation removed while preserving prior local downloads, real account hard delete + aligned pricing/privacy copy, core 6-block backend stabilization under `D-013` / `reconstruct-6block-core`, reliable upload & audio track locking, persistent Quick-Fix revisions, verified `720p` & honest `1080p` export, and rebuilt workspace/landing UI).
    - *Milestone 2 — Founder Self-Testing Validation, Commerce & Public Launch* (rigorous founder self-testing across Indonesian & English videos, reliability/unit-cost verification, final UI visual QA + 1 prepaid credit pack + Google OAuth/abuse controls + production hosting/domain).
    - *Milestone 3 — Multi-Tool Expansion* (starts only after Milestone 2 passes: server-backed Image Upscaling → Video Upscaling + parked visual-only discovery).
-2. **Six Sequential Implementation Phases** (each phase runs through one active OpenSpec change and leaves the system buildable and verified):
-   - *Phase 1*: Remove Image Upscaler creation/marketing surfaces (preserve user-scoped local download access), implement real account hard delete (`DELETE /account` + cascading/object cleanup), and fix `subscription` copy in public pricing pages.
-   - *Phase 2*: Execution ownership (`startup_recover` lease expiry, DB job lease + heartbeat, attempt-fenced staging & publication, single-executor safe drain, billing reconciliation).
-   - *Phase 3*: Seal intake & quote binding (staging-to-immutable upload first, source quality & track locking, independent URL connector switches & bounded acquisition).
-   - *Phase 4*: Playable candidate slices, durable Quick-Fix persistence (`expected_head_revision_id`, ±3s snapped edge nudge), playback grant + Range delivery, per-clip verified `720p` + honest `1080p` export, and full UI overhaul on the unified Auto Clipper + Quick-Fix experience (desktop & `375px` mobile verified).
-   - *Phase 5*: Discovery quality & lifecycle (`no_matches` free outcome, drop forced `min_clips`, bounded sentence/pause alignment evaluated on mixed **Indonesian + English** test footage, exclude uncertain cuts from Auto-Export, enforce 72h expiry).
-   - *Phase 6*: Founder self-testing end-to-end cost & reliability instrumentation, 1 prepaid credit pack + payment gateway + OAuth/production hosting + multi-worker dispatch only when measured bottlenecks require it.
+2. **Sequential Implementation Phases** (each phase runs through one active OpenSpec change and leaves the system buildable and verified; aligned with `D-013`):
+   - *Phase 1 (Completed)*: Remove Image Upscaler creation/marketing surfaces (preserve user-scoped local download access), implement real account hard delete (`DELETE /account` + cascading/object cleanup), and fix `subscription` copy in public pricing pages.
+   - *Core 6-Block Stabilization (`reconstruct-6block-core`, active per `D-013`)*: PostgreSQL job leases (`lease_token`, `lease_expires_at`) with heartbeat and expiry-only recovery, attempt-scoped artifact staging and fenced publication, full-duration credit preflight when source duration is known, audio track locking from Ingestor through Clip Fetcher, upload anti-collision, Renderer audio verification and per-clip manifest publication, honest `1080p` guard and inward-trim raw clip reuse, Curator `explicit_clip_range` proportional scaling fix, and persistent draft Quick-Fix `PATCH` overrides in `job_clips` with `expected_head_revision_id` (`409`) and unified editor/renderer word boundary intersection.
+   - *Follow-on UI & Media Delivery*: Playable candidate previews, playback grant + Range delivery, and full UI overhaul on the stabilized Auto Clipper + Quick-Fix experience (desktop & `375px` mobile verified).
+   - *Parked / Future Evaluation*: `no_matches` 0-clip free outcome, 72-hour automatic deletion scheduler, commercial credit rates, auto-retry vs fail-on-expiry policy, and V1 feature exclusion list removals (revisit only if explicitly approved by the founder).
+   - *Pre-Launch & Commerce*: Founder self-testing end-to-end cost & reliability instrumentation, 1 prepaid credit pack + payment gateway + OAuth/production hosting + multi-worker dispatch only when measured bottlenecks require it.
 3. **Anti-Chaos Operating Rules**:
-   - Founder owns product promises and approved baseline decisions; reopen only on real test or cost evidence.
+   - Founder owns product promises and approved baseline decisions (`D-011`, `D-013`); reopen only on real test or cost evidence.
    - Follow the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715) for OpenSpec sequencing and backlog intake.
    - Codex provides implementation + verification evidence across builds, happy paths, and failure recovery.
    - Measure usable drafts, exports completed, failures, and API/compute cost at every test batch.
 
 ## Conclusion
 
-All reconstruction decisions (including `1080p` in V1, real account hard delete, mixed Indonesian + English scope, founder self-testing, and full UI overhaul on the new Clipper flow), pending cleanup items, deferred items, verified codebase findings, retained technical contracts, and phased execution steps are now synchronized here and reflected in [DECISIONS.md](../../static/DECISIONS.md) (`D-011`, `D-012`) and [PRODUCT.md](../../living/PRODUCT.md). No application code or OpenSpec contracts have been modified yet.
+All reconstruction decisions have been audited against founder rulings (`2026-12-20`): `D-012` is moved to Inactive, and `D-013` in [DECISIONS.md](../../static/DECISIONS.md) is the clean active baseline alongside `D-011` and [PRODUCT.md](../../living/PRODUCT.md). Rejected AI assumptions (strict `60m / 1 GiB / 1 active / 3 per day` intake caps, Auto-Export `3 of 5` cap, Quick-Fix `±3s` trim cap, and hard `max_clips = 5` default forcing) are explicitly struck from active scope, and deferred lifecycle/pricing policies (72-hour automatic deletion, `no_matches` free outcome, commercial rates, V1 exclusion removals, and auto-retry lease policy) are marked as parked. Active behavioral contracts for the core 6-block stabilization live in OpenSpec (`reconstruct-6block-core`).

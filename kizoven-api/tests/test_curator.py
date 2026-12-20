@@ -1068,3 +1068,84 @@ def test_overlapping_and_duplicate_candidate_spans_merge_before_duration_checks(
     assert clip.spans[1].segment_ids == ["S004"]
 
 
+def test_curator_dynamic_clip_range_survives_job_config_model_dump_roundtrip(
+    tmp_path: Path,
+) -> None:
+    from app.blocks.curator import default_dynamic_clip_range
+
+    # 1. Default JobConfig round-tripped via model_dump() (simulating DB JSONB reload)
+    #    has explicit_clip_range=False -> MUST scale dynamically with duration_sec=3600s!
+    default_reloaded = JobConfig.model_validate(JobConfig().model_dump())
+    assert default_reloaded.explicit_clip_range is False
+    expected_min, expected_max = default_dynamic_clip_range(3600.0, 30.0, 75.0)
+    assert expected_max > 5
+
+    ws_dyn, ctx_dyn = _setup_curator_job(
+        tmp_path,
+        "job_cur_dyn_reload",
+        job_config=default_reloaded,
+        duration_sec=3600.0,
+    )
+    seen_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": "Dynamic Highlight",
+                                                    "hook": "Hook",
+                                                    "virality_score": 90,
+                                                    "spans": [
+                                                        {
+                                                            "start_segment_id": "S002",
+                                                            "end_segment_id": "S004",
+                                                        }
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(_env_file=None, gemini_api_key="gem_key_456"),
+        http_client_factory=_make_client_factory(handler),
+    )
+    plan_dyn = adapter.run(ctx_dyn)
+    assert plan_dyn.target_max_clips == expected_max
+    assert f"between {expected_min} and {expected_max}" in seen_prompts[0]
+
+    # 2. Explicit min_clips/max_clips round-tripped via model_dump() keeps explicit_clip_range=True
+    explicit_reloaded = JobConfig.model_validate(
+        JobConfig(min_clips=2, max_clips=3).model_dump()
+    )
+    assert explicit_reloaded.explicit_clip_range is True
+    seen_prompts.clear()
+    ws_exp, ctx_exp = _setup_curator_job(
+        tmp_path,
+        "job_cur_exp_reload",
+        job_config=explicit_reloaded,
+        duration_sec=3600.0,
+    )
+    plan_exp = adapter.run(ctx_exp)
+    assert plan_exp.target_max_clips == 3
+    assert "between 2 and 3" in seen_prompts[0]
+
+

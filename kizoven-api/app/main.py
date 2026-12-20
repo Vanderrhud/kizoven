@@ -88,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database_url=cfg.database_url,
         pool_min=cfg.db_pool_min,
         pool_max=cfg.db_pool_max,
+        default_lease_ttl_sec=cfg.job_lease_ttl_sec,
     )
     auth_repo = AuthRepository(
         database_url=cfg.database_url,
@@ -107,12 +108,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings=cfg,
         stale_after_sec=int(cfg.e2b_sandbox_timeout_sec) + 120,
     )
-    # Perform immediate startup crash recovery for any orphaned running jobs/blocks
+    # Perform immediate lease-aware startup crash recovery for expired/orphaned jobs
     runner.startup_recover()
+
+    reconcile_interval_sec = max(10, min(60, int(cfg.job_lease_heartbeat_sec)))
 
     async def _reconcile_loop() -> None:
         while True:
-            await asyncio.sleep(60)
+            await asyncio.sleep(reconcile_interval_sec)
             try:
                 runner.reconcile_stale_jobs()
             except Exception:

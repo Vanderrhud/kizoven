@@ -43,9 +43,11 @@ class Settings(BaseSettings):
     r2_connect_timeout_sec: int = 5
     r2_read_timeout_sec: int = 60
 
-    # PostgreSQL connection pool configuration
+    # PostgreSQL connection pool & multi-worker job lease configuration
     db_pool_min: int = 1
     db_pool_max: int = 10
+    job_lease_ttl_sec: int = 120
+    job_lease_heartbeat_sec: int = 30
 
     # ComputeAdapter configuration (local host or E2B Sandbox 1 Job = 1 Sandbox)
     compute_backend: Literal["local", "e2b"] = "local"

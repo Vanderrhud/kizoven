@@ -1916,9 +1916,14 @@ def test_patch_supports_plan_only_clip(atomic_api_job):
     body = response.json()
     assert body["job_id"] == job_id
     assert body["clip_id"] == "clip_02"
+    assert body["revision_id"]
     assert body["overrides"]["trim_start_sec"] == 11.0
+    assert "expected_head_revision_id" not in body["overrides"]
     assert body["required_blocks"] == ["clip_fetcher", "reframer", "renderer"]
-    assert runner.repo.get_job_clip(job_id, "clip_02") is None
+    persisted = runner.repo.get_job_clip(job_id, "clip_02")
+    assert persisted is not None
+    assert persisted["overrides"]["trim_start_sec"] == 11.0
+    assert persisted["revision_id"] == body["revision_id"]
 
 
 @pytest.mark.parametrize("clip_id", ["clip_01", "clip_02"])
@@ -2754,3 +2759,401 @@ def test_synchronous_run_blocks_erasure_through_cancelled_worker_exit(tmp_path, 
         asyncio.run(run())
     finally:
         runner.repo.close()
+
+
+def test_uploaded_media_anti_collision_and_fingerprint_dedup(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    try:
+        client, _ = _make_authed_client(app)
+
+        first = client.post(
+            "/api/jobs",
+            json={"source_type": "uploaded_media", "source_uri": "clip.mp4"},
+        )
+        assert first.status_code == 201
+        first_body = first.json()
+        assert first_body.get("deduplicated") is not True
+
+        second = client.post(
+            "/api/jobs",
+            json={"source_type": "uploaded_media", "source_uri": "clip.mp4"},
+        )
+        assert second.status_code == 201
+        second_body = second.json()
+        assert second_body.get("deduplicated") is not True
+        assert second_body["job_id"] != first_body["job_id"]
+
+        fp_first = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "clip.mp4",
+                "upload_fingerprint": "sha256:clip-v1",
+            },
+        )
+        assert fp_first.status_code == 201
+        fp_job_id = fp_first.json()["job_id"]
+        assert fp_job_id not in {first_body["job_id"], second_body["job_id"]}
+
+        fp_dup = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "clip.mp4",
+                "upload_fingerprint": "sha256:clip-v1",
+            },
+        )
+        assert fp_dup.status_code == 200
+        assert fp_dup.json()["job_id"] == fp_job_id
+        assert fp_dup.json()["deduplicated"] is True
+
+        fp_other = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "clip.mp4",
+                "upload_fingerprint": "sha256:clip-v2",
+            },
+        )
+        assert fp_other.status_code == 201
+        assert fp_other.json()["job_id"] != fp_job_id
+        assert fp_other.json().get("deduplicated") is not True
+    finally:
+        app.state.repo.close()
+
+
+def test_patch_plan_only_review_clip_persists_reloads_and_guards_revision(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import (
+        ClipCandidate,
+        ClipSpan,
+        ClipsPlanArtifact,
+        MetaArtifact,
+        TranscriptArtifact,
+        TranscriptSegment,
+        WordTimestamp,
+    )
+    from app.contracts.workspace import JobWorkspace
+
+    app = _make_app(tmp_path)
+    try:
+        client, _ = _make_authed_client(app)
+        created = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "review_draft.mp4",
+                "job_config": {"process_mode": "review"},
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+
+        ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        ws.write_json_artifact(
+            "01_meta.json",
+            MetaArtifact(
+                job_id=job_id,
+                source_type="uploaded_media",
+                source_uri="uploads/review_draft.mp4",
+                title="Review Draft",
+                duration_sec=60.0,
+                ingest_mode="audio_first",
+            ),
+        )
+        ws.write_json_artifact(
+            "02_transcript.json",
+            TranscriptArtifact(
+                provider="deepgram",
+                language="en",
+                stage="word_precise",
+                segments=[
+                    TranscriptSegment(
+                        id="S001",
+                        start=10.0,
+                        end=20.0,
+                        text="Hello world",
+                        speaker="speaker_0",
+                        words=[
+                            WordTimestamp(word="Hello", start=11.2, end=11.7, speaker="speaker_0"),
+                            WordTimestamp(word="world", start=11.8, end=12.3, speaker="speaker_0"),
+                        ],
+                    )
+                ],
+            ),
+        )
+        ws.write_json_artifact(
+            "03_clips_plan.json",
+            ClipsPlanArtifact(
+                provider="gemini",
+                model="gemini-flash-latest",
+                clips=[
+                    ClipCandidate(
+                        clip_id="clip_01",
+                        title="Draft Review Clip",
+                        hook="Hook opener",
+                        reason="Great insight",
+                        virality_score=91,
+                        start=10.0,
+                        end=20.0,
+                        segment_ids=["S001"],
+                        spans=[ClipSpan(start=10.0, end=20.0, segment_ids=["S001"])],
+                        social_caption="Draft caption",
+                        hashtags=["#kizoven"],
+                    )
+                ],
+            ),
+        )
+        app.state.repo.update_job_status(job_id, "awaiting_selection")
+        assert app.state.repo.get_job_clip(job_id, "clip_01") is None
+
+        before = client.get(f"/api/jobs/{job_id}/clips/clip_01/editor")
+        assert before.status_code == 200
+        assert before.json()["revision_id"] is None
+
+        p1 = client.patch(
+            f"/api/jobs/{job_id}/clips/clip_01",
+            json={
+                "subtitle_preset": "clean_karaoke",
+                "trim_start_sec": 11.0,
+                "word_edits": [{"start_ms": 11200, "end_ms": 11700, "text": "Fixed"}],
+            },
+        )
+        assert p1.status_code == 200
+        p1_body = p1.json()
+        rev1 = p1_body["revision_id"]
+        assert isinstance(rev1, str) and rev1
+        assert "expected_head_revision_id" not in p1_body["overrides"]
+        assert p1_body["overrides"]["subtitle_preset"] == "clean_karaoke"
+        assert p1_body["overrides"]["trim_start_sec"] == 11.0
+
+        persisted = app.state.repo.get_job_clip(job_id, "clip_01")
+        assert persisted is not None
+        assert persisted["revision_id"] == rev1
+        assert persisted["title"] == "Draft Review Clip"
+        assert persisted["overrides"]["subtitle_preset"] == "clean_karaoke"
+
+        reloaded = client.get(f"/api/jobs/{job_id}/clips/clip_01/editor")
+        assert reloaded.status_code == 200
+        ed = reloaded.json()
+        assert ed["revision_id"] == rev1
+        assert ed["overrides"]["subtitle_preset"] == "clean_karaoke"
+        assert ed["overrides"]["trim_start_sec"] == 11.0
+        edited_word = next(w for w in ed["clip_words"] if w["start_ms"] == 11200)
+        assert edited_word["text"] == "Fixed"
+
+        p2 = client.patch(
+            f"/api/jobs/{job_id}/clips/clip_01",
+            json={
+                "framing_mode": "fit_blur",
+                "expected_head_revision_id": rev1,
+            },
+        )
+        assert p2.status_code == 200
+        p2_body = p2.json()
+        rev2 = p2_body["revision_id"]
+        assert isinstance(rev2, str) and rev2 and rev2 != rev1
+        assert "expected_head_revision_id" not in p2_body["overrides"]
+        assert p2_body["overrides"]["subtitle_preset"] == "clean_karaoke"
+        assert p2_body["overrides"]["framing_mode"] == "fit_blur"
+
+        stale = client.patch(
+            f"/api/jobs/{job_id}/clips/clip_01",
+            json={
+                "subtitle_preset": "boxed_highlight",
+                "expected_head_revision_id": rev1,
+            },
+        )
+        assert stale.status_code == 409
+        assert "revision conflict" in stale.json()["detail"].lower()
+
+        after_stale = app.state.repo.get_job_clip(job_id, "clip_01")
+        assert after_stale is not None
+        assert after_stale["revision_id"] == rev2
+        assert after_stale["overrides"]["subtitle_preset"] == "clean_karaoke"
+    finally:
+        app.state.repo.close()
+
+
+def test_clip_editor_includes_boundary_crossing_words_matching_renderer(
+    tmp_path: Path,
+) -> None:
+    from app.contracts.schemas import (
+        ClipCandidate,
+        ClipSpan,
+        ClipsPlanArtifact,
+        MetaArtifact,
+        TranscriptArtifact,
+        TranscriptSegment,
+        WordTimestamp,
+        map_global_interval_to_clip_spans,
+    )
+    from app.contracts.workspace import JobWorkspace
+
+    app = _make_app(tmp_path)
+    try:
+        client, _ = _make_authed_client(app)
+        created = client.post(
+            "/api/jobs",
+            json={"source_type": "uploaded_media", "source_uri": "boundary.mp4"},
+        )
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+
+        spans = [
+            ClipSpan(start=10.0, end=14.0, segment_ids=["S001"]),
+            ClipSpan(start=20.0, end=24.0, segment_ids=["S002"]),
+        ]
+        words_s1 = [
+            WordTimestamp(word="Before", start=8.0, end=9.0, speaker="speaker_0"),
+            WordTimestamp(word="EdgeStart", start=9.7, end=10.4, speaker="speaker_0"),
+            WordTimestamp(word="InsideOne", start=11.0, end=11.5, speaker="speaker_0"),
+            WordTimestamp(word="EdgeGap", start=13.6, end=14.3, speaker="speaker_0"),
+            WordTimestamp(word="InGap", start=15.0, end=16.0, speaker="speaker_0"),
+        ]
+        words_s2 = [
+            WordTimestamp(word="EdgeSpan2", start=19.8, end=20.3, speaker="speaker_1"),
+            WordTimestamp(word="EdgeEnd", start=23.5, end=24.4, speaker="speaker_1"),
+            WordTimestamp(word="After", start=25.0, end=26.0, speaker="speaker_1"),
+        ]
+
+        ws = JobWorkspace(app.state.runner.jobs_dir, job_id)
+        ws.ensure_dirs()
+        ws.write_json_artifact(
+            "01_meta.json",
+            MetaArtifact(
+                job_id=job_id,
+                source_type="uploaded_media",
+                source_uri="uploads/boundary.mp4",
+                title="Boundary Test",
+                duration_sec=60.0,
+                ingest_mode="audio_first",
+            ),
+        )
+        ws.write_json_artifact(
+            "02_transcript.json",
+            TranscriptArtifact(
+                provider="deepgram",
+                language="en",
+                stage="word_precise",
+                segments=[
+                    TranscriptSegment(
+                        id="S001",
+                        start=8.0,
+                        end=16.0,
+                        text="Before EdgeStart InsideOne EdgeGap InGap",
+                        speaker="speaker_0",
+                        words=words_s1,
+                    ),
+                    TranscriptSegment(
+                        id="S002",
+                        start=19.8,
+                        end=26.0,
+                        text="EdgeSpan2 EdgeEnd After",
+                        speaker="speaker_1",
+                        words=words_s2,
+                    ),
+                ],
+            ),
+        )
+        ws.write_json_artifact(
+            "03_clips_plan.json",
+            ClipsPlanArtifact(
+                provider="gemini",
+                model="gemini-flash-latest",
+                clips=[
+                    ClipCandidate(
+                        clip_id="clip_01",
+                        title="Boundary Clip",
+                        hook="EdgeStart",
+                        virality_score=88,
+                        start=10.0,
+                        end=24.0,
+                        segment_ids=["S001", "S002"],
+                        spans=spans,
+                    )
+                ],
+            ),
+        )
+
+        res = client.get(f"/api/jobs/{job_id}/clips/clip_01/editor")
+        assert res.status_code == 200
+        clip_words = res.json()["clip_words"]
+        assert [w["orig_word"] for w in clip_words] == [
+            "EdgeStart",
+            "InsideOne",
+            "EdgeGap",
+            "EdgeSpan2",
+            "EdgeEnd",
+        ]
+
+        expected = []
+        for w in [*words_s1, *words_s2]:
+            mapped = map_global_interval_to_clip_spans(
+                w.start,
+                w.end,
+                spans,
+                clip_dur=8.0,
+                allow_point=True,
+                coalesce_contiguous=True,
+            )
+            if mapped:
+                s, e = max(mapped, key=lambda iv: iv[1] - iv[0])
+                expected.append((w.word, s, e))
+
+        actual = [
+            (w["orig_word"], w["clip_start_sec"], w["clip_end_sec"])
+            for w in clip_words
+        ]
+        assert actual == expected
+    finally:
+        app.state.repo.close()
+
+
+def test_enqueue_with_known_duration_enforces_full_duration_credit_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.billing.pricing import analysis_cost
+
+    app = _make_app(tmp_path)
+    try:
+        one_min_credits = analysis_cost(60.0, app.state.settings)
+        ten_min_credits = analysis_cost(600.0, app.state.settings)
+        assert ten_min_credits > one_min_credits
+
+        cookies, user = _issue_auth_cookies(
+            app, email="preflight@example.com", credits=one_min_credits
+        )
+        client = TestClient(app, cookies=cookies)
+        monkeypatch.setattr(app.state.runner, "drain_queue_once", AsyncMock())
+        monkeypatch.setattr(app.state.runner, "_ensure_dispatcher_awake", Mock())
+
+        created = client.post(
+            "/api/jobs",
+            json={
+                "source_type": "uploaded_media",
+                "source_uri": "ten_min.mp4",
+                "duration_sec": 600.0,
+            },
+        )
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+
+        blocked = client.post(f"/api/jobs/{job_id}/enqueue")
+        assert blocked.status_code == 402
+        assert blocked.json() == {"code": "insufficient_credits"}
+        assert app.state.repo.get_job(job_id)["status"] == "created"
+
+        app.state.billing.grant(
+            user.user_id,
+            ten_min_credits - one_min_credits,
+            reason="topup",
+            idempotency_key=f"topup:{job_id}",
+        )
+        allowed = client.post(f"/api/jobs/{job_id}/enqueue")
+        assert allowed.status_code == 202
+        assert allowed.json()["status"] == "queued"
+    finally:
+        app.state.repo.close()

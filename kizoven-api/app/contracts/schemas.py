@@ -51,6 +51,7 @@ class JobConfig(BaseModel):
     subtitle_preset: SubtitlePreset = "viral_pop"
     output_resolution: OutputResolution = "720p"
     selected_clip_ids: list[str] | None = None
+    explicit_clip_range: bool = False
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "JobConfig":
@@ -58,6 +59,10 @@ class JobConfig(BaseModel):
             raise ValueError("max_clip_sec must be strictly greater than min_clip_sec")
         if self.max_clips < self.min_clips:
             raise ValueError("max_clips must be greater than or equal to min_clips")
+        if "explicit_clip_range" not in self.model_fields_set and (
+            "min_clips" in self.model_fields_set or "max_clips" in self.model_fields_set
+        ):
+            self.explicit_clip_range = True
         return self
 
 
@@ -94,6 +99,12 @@ class ClipOverrides(BaseModel):
         ):
             raise ValueError("trim_end_sec must be strictly greater than trim_start_sec")
         return self
+
+
+class ClipOverridesPatch(ClipOverrides):
+    """PATCH payload for per-clip overrides with optional optimistic concurrency guard."""
+
+    expected_head_revision_id: str | None = None
 
 
 class HeatmapPeak(BaseModel):
@@ -136,6 +147,8 @@ class MetaArtifact(BaseModel):
     caption_path: str | None = None
     audio_path: str | None = None
     detected_language: str | None = None
+    selected_audio_format: str | None = None
+    selected_audio_language: str | None = None
     thumbnail_url: str | None = None
     channel: str | None = None
     source_width: int | None = None
@@ -439,6 +452,8 @@ class RawClipItem(BaseModel):
     trim_start_sec: float = Field(ge=0.0)
     trim_end_sec: float = Field(gt=0.0)
     spans: list[ClipSpan] = Field(default_factory=list)
+    video_width: int | None = None
+    video_height: int | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "RawClipItem":

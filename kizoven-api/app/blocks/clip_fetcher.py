@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,60 @@ SMART_CACHE_MIN_FREE_BYTES = int(2.5 * 1024 * 1024 * 1024)
 MULTI_SPAN_MIN_PART_DURATION_SEC = 0.5
 MULTI_SPAN_MAX_PART_DRIFT_SEC = 0.5
 MULTI_SPAN_PART_DRIFT_RATIO = 0.25
+_SAFE_AUDIO_FORMAT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_AUDIO_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
+
+
+def _sanitize_audio_format_id(fmt_id: str | None) -> str | None:
+    if not fmt_id:
+        return None
+    cleaned = fmt_id.strip()
+    if not cleaned or not _SAFE_AUDIO_FORMAT_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_audio_language(lang: str | None) -> str | None:
+    if not lang:
+        return None
+    cleaned = lang.strip().lower()
+    if cleaned.endswith("-orig"):
+        cleaned = cleaned[:-5]
+    if (
+        not cleaned
+        or cleaned in ("und", "none", "orig")
+        or not _SAFE_AUDIO_LANG_RE.fullmatch(cleaned)
+    ):
+        return None
+    return cleaned
+
+
+def _build_audio_locked_format_prefix(
+    max_height: int,
+    *,
+    selected_audio_format: str | None = None,
+    selected_audio_language: str | None = None,
+) -> str:
+    """Build yt-dlp format selector prefix preferring the ingested original audio track."""
+    safe_fmt = _sanitize_audio_format_id(selected_audio_format)
+    safe_lang = _sanitize_audio_language(selected_audio_language)
+    parts: list[str] = []
+    if safe_fmt:
+        parts.extend(
+            [
+                f"bestvideo[height<={max_height}][vcodec^=avc1]+{safe_fmt}",
+                f"bestvideo[height<={max_height}]+{safe_fmt}",
+                f"bv*+{safe_fmt}",
+            ]
+        )
+    if safe_lang:
+        parts.extend(
+            [
+                f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[language^={safe_lang}]",
+                f"bestvideo[height<={max_height}]+bestaudio[language^={safe_lang}]",
+            ]
+        )
+    return ("/".join(parts) + "/") if parts else ""
 
 
 def _default_ytdlp_bin() -> str:
@@ -117,8 +172,18 @@ class LiveClipFetcherAdapter(BlockAdapter):
         self.disk_usage_fn = disk_usage_fn
 
     @staticmethod
-    def _effective_max_height(ctx: BlockContext, cfg: Settings) -> int:
-        res = (ctx.job_config.output_resolution or "720p").strip().lower()
+    def _effective_output_resolution(ctx: BlockContext) -> str:
+        if (
+            ctx.target_clip_id is not None
+            and ctx.clip_overrides is not None
+            and ctx.clip_overrides.output_resolution is not None
+        ):
+            return ctx.clip_overrides.output_resolution.strip().lower()
+        return (ctx.job_config.output_resolution or "720p").strip().lower()
+
+    @classmethod
+    def _effective_max_height(cls, ctx: BlockContext, cfg: Settings) -> int:
+        res = cls._effective_output_resolution(ctx)
         target_h = 720 if res == "720p" else 1080
         return max(360, min(int(cfg.clip_max_height), target_h))
 
@@ -159,9 +224,17 @@ class LiveClipFetcherAdapter(BlockAdapter):
         cache_dir: Path,
         max_height: int,
         cfg: Settings,
+        selected_audio_format: str | None = None,
+        selected_audio_language: str | None = None,
     ) -> Path | None:
         """Download external source once into an out-of-workspace temp dir for fast local slicing."""
+        audio_prefix = _build_audio_locked_format_prefix(
+            max_height,
+            selected_audio_format=selected_audio_format,
+            selected_audio_language=selected_audio_language,
+        )
         fmt = (
+            f"{audio_prefix}"
             f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
             f"bv*[height<={max_height}]+ba/bv*+ba/b"
         )
@@ -222,6 +295,12 @@ class LiveClipFetcherAdapter(BlockAdapter):
         )
         cfg = self.settings_provider()
         meta = ctx.workspace.read_json_artifact("01_meta.json", MetaArtifact)
+        eff_res = self._effective_output_resolution(ctx)
+        if eff_res == "1080p" and meta.source_height is not None and meta.source_height < 1080:
+            raise ValueError(
+                f"Source video resolution does not support honest 1080p export "
+                f"(source_height={meta.source_height})"
+            )
         plan = ctx.workspace.read_json_artifact("03_clips_plan.json", ClipsPlanArtifact)
         ctx.workspace.clips_raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -257,12 +336,39 @@ class LiveClipFetcherAdapter(BlockAdapter):
         skipped: list[SkippedClipItem] = []
 
         eff_max_height = self._effective_max_height(ctx, cfg)
+        existing_by_id = (
+            {c.clip_id: c for c in existing_raw_artifact.clips}
+            if existing_raw_artifact is not None
+            else {}
+        )
         cache_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         cached_source_path: Path | None = None
         resolved_streams: list[str] | None = None
 
+        # Fast-path inward trim reuse: if targeted single-span clip fits inside its existing
+        # buffered raw file (and meets effective resolution), avoid network/ffmpeg refetching.
+        pre_reused_by_id: dict[str, RawClipItem] = {}
+        if (
+            ctx.target_clip_id is not None
+            and ctx.clip_overrides is not None
+            and (
+                ctx.clip_overrides.trim_start_sec is not None
+                or ctx.clip_overrides.trim_end_sec is not None
+            )
+            and len(primary_clips) == 1
+        ):
+            reused = self._try_reuse_buffered_raw_clip(
+                ctx=ctx,
+                meta=meta,
+                clip=primary_clips[0],
+                existing_item=existing_by_id.get(primary_clips[0].clip_id),
+                eff_res=eff_res,
+            )
+            if reused is not None:
+                pre_reused_by_id[reused.clip_id] = reused
+
         try:
-            if self._should_use_smart_source_cache(
+            if not pre_reused_by_id and self._should_use_smart_source_cache(
                 ctx=ctx, meta=meta, primary_count=len(primary_clips)
             ):
                 cache_tmp_dir = tempfile.TemporaryDirectory(
@@ -273,18 +379,25 @@ class LiveClipFetcherAdapter(BlockAdapter):
                     cache_dir=Path(cache_tmp_dir.name),
                     max_height=eff_max_height,
                     cfg=cfg,
+                    selected_audio_format=meta.selected_audio_format,
+                    selected_audio_language=meta.selected_audio_language,
                 )
                 if cached_source_path is None:
                     cache_tmp_dir.cleanup()
                     cache_tmp_dir = None
 
             if (
-                cached_source_path is None
+                not pre_reused_by_id
+                and cached_source_path is None
                 and meta.source_type in ("youtube_url", "external_url")
                 and primary_clips
             ):
                 resolved_streams = self._resolve_external_stream_urls(
-                    meta.source_uri, cfg, max_height=eff_max_height
+                    meta.source_uri,
+                    cfg,
+                    max_height=eff_max_height,
+                    selected_audio_format=meta.selected_audio_format,
+                    selected_audio_language=meta.selected_audio_language,
                 )
 
             is_local_disk_slice = (
@@ -299,6 +412,9 @@ class LiveClipFetcherAdapter(BlockAdapter):
                 ffmpeg_threads = 2
 
             def _process_one(clip: ClipCandidate) -> tuple[RawClipItem | None, SkippedClipItem | None]:
+                if clip.clip_id in pre_reused_by_id:
+                    return pre_reused_by_id[clip.clip_id], None
+
                 raw_spans = clip.spans or [
                     ClipSpan(start=clip.start, end=clip.end, segment_ids=list(clip.segment_ids))
                 ]
@@ -334,6 +450,7 @@ class LiveClipFetcherAdapter(BlockAdapter):
                             max_height=eff_max_height,
                             ffmpeg_threads=ffmpeg_threads,
                         )
+                        final_probe = self._probe_clip_streams(staged_mp4)
                         # Lock duration to physical ffprobe duration when shorter than requested
                         requested_dur = total_spans_duration(clamped_spans)
                         eff_spans = self._clamp_spans_to_physical_duration(
@@ -356,6 +473,8 @@ class LiveClipFetcherAdapter(BlockAdapter):
                             trim_start_sec=eff_start,
                             trim_end_sec=eff_end,
                             spans=eff_spans,
+                            video_width=final_probe.get("width"),
+                            video_height=final_probe.get("height"),
                         )
                         os.replace(staged_mp4, out_path)
                     return item, None
@@ -420,6 +539,71 @@ class LiveClipFetcherAdapter(BlockAdapter):
             )
         ctx.workspace.write_json_artifact(self.output_artifact, artifact)
         return artifact
+
+    def _try_reuse_buffered_raw_clip(
+        self,
+        *,
+        ctx: BlockContext,
+        meta: MetaArtifact,
+        clip: ClipCandidate,
+        existing_item: RawClipItem | None,
+        eff_res: str,
+    ) -> RawClipItem | None:
+        """Reuse an existing single-span buffered raw clip when inward trim fits within its bounds."""
+        if existing_item is None or ctx.clip_overrides is None:
+            return None
+        if len(existing_item.spans) > 1:
+            return None
+
+        raw_spans = clip.spans or [
+            ClipSpan(start=clip.start, end=clip.end, segment_ids=list(clip.segment_ids))
+        ]
+        trimmed_spans = apply_clip_trim_overrides(
+            raw_spans,
+            ctx.clip_overrides,
+            source_duration_sec=meta.duration_sec,
+        )
+        clamped_spans = clamp_clip_spans(trimmed_spans, meta.duration_sec)
+        if len(clamped_spans) != 1:
+            return None
+
+        req_start = clamped_spans[0].start
+        req_end = clamped_spans[0].end
+        if (
+            req_start < existing_item.buffer_start_sec - 1e-3
+            or req_end > existing_item.buffer_end_sec + 1e-3
+        ):
+            return None
+
+        existing_mp4 = ctx.workspace.resolve_artifact_path(existing_item.raw_path)
+        probe = self._probe_clip_streams(existing_mp4)
+        if not probe.get("has_video"):
+            return None
+        expects_audio = bool(meta.audio_path)
+        if expects_audio and not probe.get("has_audio"):
+            return None
+
+        eff_width = probe.get("width") or existing_item.video_width
+        eff_height = probe.get("height") or existing_item.video_height
+        if eff_res == "1080p" and (eff_height is None or eff_height < 1080):
+            return None
+
+        needed_end_offset = req_end - existing_item.buffer_start_sec
+        physical_dur = float(probe.get("duration_sec") or 0.0)
+        if physical_dur + 0.1 < needed_end_offset:
+            return None
+
+        return RawClipItem(
+            clip_id=clip.clip_id,
+            raw_path=existing_item.raw_path,
+            buffer_start_sec=existing_item.buffer_start_sec,
+            buffer_end_sec=existing_item.buffer_end_sec,
+            trim_start_sec=req_start,
+            trim_end_sec=req_end,
+            spans=clamped_spans,
+            video_width=eff_width,
+            video_height=eff_height,
+        )
 
     @staticmethod
     def _clamp_spans_to_physical_duration(
@@ -584,6 +768,8 @@ class LiveClipFetcherAdapter(BlockAdapter):
                         cfg=cfg,
                         fallback_format=fallback_format,
                         max_height=max_height,
+                        selected_audio_format=meta.selected_audio_format,
+                        selected_audio_language=meta.selected_audio_language,
                     )
             else:
                 part_files = []
@@ -609,6 +795,8 @@ class LiveClipFetcherAdapter(BlockAdapter):
                                 cfg=cfg,
                                 fallback_format=fallback_format,
                                 max_height=max_height,
+                                selected_audio_format=meta.selected_audio_format,
+                                selected_audio_language=meta.selected_audio_language,
                             )
                         part_files.append(part_path)
                     self._concat_span_files(
@@ -653,13 +841,19 @@ class LiveClipFetcherAdapter(BlockAdapter):
 
     def _probe_clip_streams(self, mp4_path: Path) -> dict[str, Any]:
         if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
-            return {"has_video": False, "has_audio": False, "duration_sec": 0.0}
+            return {
+                "has_video": False,
+                "has_audio": False,
+                "duration_sec": 0.0,
+                "width": None,
+                "height": None,
+            }
         cmd = [
             self.ffprobe_bin,
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type",
+            "format=duration:stream=codec_type,width,height",
             "-of",
             "json",
             str(mp4_path),
@@ -672,11 +866,23 @@ class LiveClipFetcherAdapter(BlockAdapter):
             check=False,
         )
         if proc.returncode != 0:
-            return {"has_video": False, "has_audio": False, "duration_sec": 0.0}
+            return {
+                "has_video": False,
+                "has_audio": False,
+                "duration_sec": 0.0,
+                "width": None,
+                "height": None,
+            }
         try:
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
-            return {"has_video": False, "has_audio": False, "duration_sec": 0.0}
+            return {
+                "has_video": False,
+                "has_audio": False,
+                "duration_sec": 0.0,
+                "width": None,
+                "height": None,
+            }
 
         streams = data.get("streams") or []
         has_video = any(
@@ -685,12 +891,32 @@ class LiveClipFetcherAdapter(BlockAdapter):
         has_audio = any(
             isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams
         )
+        video_width: int | None = None
+        video_height: int | None = None
+        for s in streams:
+            if isinstance(s, dict) and s.get("codec_type") == "video":
+                try:
+                    w = int(s.get("width") or 0)
+                    h = int(s.get("height") or 0)
+                    if w > 0:
+                        video_width = w
+                    if h > 0:
+                        video_height = h
+                except (TypeError, ValueError):
+                    pass
+                break
         raw_dur = (data.get("format") or {}).get("duration")
         try:
             dur = max(0.0, round(float(raw_dur), 3))
         except (TypeError, ValueError):
             dur = 0.0
-        return {"has_video": has_video, "has_audio": has_audio, "duration_sec": dur}
+        return {
+            "has_video": has_video,
+            "has_audio": has_audio,
+            "duration_sec": dur,
+            "width": video_width,
+            "height": video_height,
+        }
 
     def _inject_audio_from_master(
         self,
@@ -888,11 +1114,23 @@ class LiveClipFetcherAdapter(BlockAdapter):
         raise FileNotFoundError(f"Uploaded media source not found: {source_uri}")
 
     def _resolve_external_stream_urls(
-        self, url: str, cfg: Settings, *, max_height: int | None = None
+        self,
+        url: str,
+        cfg: Settings,
+        *,
+        max_height: int | None = None,
+        selected_audio_format: str | None = None,
+        selected_audio_language: str | None = None,
     ) -> list[str] | None:
         """Resolve direct HTTPS video/audio stream URLs ONCE via `yt-dlp -g` for all clips."""
         max_h = max_height or cfg.clip_max_height
+        audio_prefix = _build_audio_locked_format_prefix(
+            max_h,
+            selected_audio_format=selected_audio_format,
+            selected_audio_language=selected_audio_language,
+        )
         fmt = (
+            f"{audio_prefix}"
             f"bestvideo[height<={max_h}][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/"
             f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[ext=m4a]/"
             f"best[height<={max_h}][ext=mp4][protocol^=http]/"
@@ -1025,18 +1263,31 @@ class LiveClipFetcherAdapter(BlockAdapter):
         cfg: Settings,
         fallback_format: bool = False,
         max_height: int | None = None,
+        selected_audio_format: str | None = None,
+        selected_audio_language: str | None = None,
     ) -> None:
         if target_mp4.exists():
             target_mp4.unlink()
 
         section = f"*{start_sec:.3f}-{end_sec:.3f}"
         max_h = max_height or cfg.clip_max_height
-        adaptive_fmt = f"bv*[height<={max_h}]+ba/bv*+ba/b"
-        universal_fmt = "bv*+ba/b"
+        safe_fmt = _sanitize_audio_format_id(selected_audio_format)
+        audio_prefix = _build_audio_locked_format_prefix(
+            max_h,
+            selected_audio_format=selected_audio_format,
+            selected_audio_language=selected_audio_language,
+        )
+        if safe_fmt:
+            adaptive_fmt = f"bv*[height<={max_h}]+{safe_fmt}/bv*[height<={max_h}]+ba/bv*+{safe_fmt}/bv*+ba/b"
+            universal_fmt = f"bv*+{safe_fmt}/bv*+ba/b"
+        else:
+            adaptive_fmt = f"bv*[height<={max_h}]+ba/bv*+ba/b"
+            universal_fmt = "bv*+ba/b"
         if fallback_format:
             fmt = adaptive_fmt
         else:
             fmt = (
+                f"{audio_prefix}"
                 f"bestvideo[height<={max_h}][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/"
                 f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[ext=m4a]/"
                 f"best[height<={max_h}][ext=mp4][protocol^=http]/"

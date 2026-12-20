@@ -31,6 +31,15 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def validate_attempt_token(attempt_token: str) -> str:
+    """Ensure attempt_token contains only safe alphanumeric, underscore, or hyphen characters."""
+    if not attempt_token or not JOB_ID_PATTERN.fullmatch(attempt_token):
+        raise InvalidArtifactPathError(
+            f"Invalid attempt_token '{attempt_token}': must match ^[a-zA-Z0-9_-]+$"
+        )
+    return attempt_token
+
+
 def validate_artifact_rel_path(relative_name: str) -> str:
     """Validate and normalize a relative artifact path without touching the local filesystem."""
     if not relative_name or relative_name.strip() == "":
@@ -133,6 +142,29 @@ class JobWorkspace:
     def uploads_dir(self) -> Path:
         return self.job_dir / "uploads"
 
+    @property
+    def attempts_dir(self) -> Path:
+        return self.job_dir / "attempts"
+
+    def attempt_dir(self, attempt_token: str) -> Path:
+        """Resolve and return the attempt-scoped staging directory `jobs/<job_id>/attempts/<attempt_token>`."""
+        safe_token = validate_attempt_token(attempt_token)
+        attempts_root = (self.job_dir / "attempts").resolve()
+        if attempts_root != self.jobs_root / self.job_id / "attempts":
+            raise InvalidArtifactPathError(
+                "Attempts directory must not resolve outside job namespace"
+            )
+        candidate = (attempts_root / safe_token).resolve()
+        if not candidate.is_relative_to(attempts_root) or candidate == attempts_root:
+            raise InvalidArtifactPathError(
+                f"Attempt path escapes attempts directory: {safe_token}"
+            )
+        return candidate
+
+    def cleanup_attempt_dir(self, attempt_token: str) -> None:
+        """Remove an attempt-scoped staging directory from disk if present."""
+        remove_workspace_path(self.attempt_dir(attempt_token))
+
     def ensure_dirs(self) -> None:
         """Create the canonical per-job directory structure."""
         self.job_dir.mkdir(parents=True, exist_ok=True)
@@ -209,7 +241,11 @@ class JobWorkspace:
         files: list[str] = []
         for path in sorted(self.job_dir.rglob("*")):
             rel = path.relative_to(self.job_dir)
-            if path.is_file() and not any(part.startswith(".tmp_") for part in rel.parts):
+            if (
+                path.is_file()
+                and not any(part.startswith(".tmp_") for part in rel.parts)
+                and (not rel.parts or rel.parts[0] != "attempts")
+            ):
                 files.append(rel.as_posix())
         return files
 
