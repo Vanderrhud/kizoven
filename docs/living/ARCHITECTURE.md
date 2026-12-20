@@ -40,6 +40,8 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 4. Engine 2 runs Clip Fetcher, Reframer, and Renderer for each confirmed clip. Each export binds a frozen revision and writes a receipt with its outcome. Parallel sibling clips hold separate queue leases and merge shared manifests under a per-job lock. Edits advance the draft head while an export runs, and a failed or expired export is refunded and can be retried independently.
 5. The API streams authorized job snapshots from PostgreSQL `job_events`. SSE clients resume with `Last-Event-ID` or `after_event_id` and retrieve generated clips and artifacts through the API.
 
+Job owners can request short-lived playback grants for rendered clips, clean subtitle-free clips, and posters. Playback URLs work without cookies and support HTTP `206` byte ranges. The grants tell clients when to renew, and editor reads indicate whether the clean clip is available. Separate download grants serve clip media as attachments with header-safe filenames. R2 grants point directly to object storage. Local grants use signed URLs and check that the job still exists on each request. Set the same `MEDIA_GRANT_SECRET` on all API instances that share local storage. An instance with no configured secret generates its own signing key at startup.
+
 With `EMBEDDED_WORKER=false`, the API enqueues background work and the standalone worker claims it, reconciles stale leases, and sweeps durable media cleanup. PostgreSQL `LISTEN/NOTIFY` wakes the worker and SSE readers through one shared listener per process, with polling during listener outages. [Split deployment commands](../../README.md#4-run)
 
 ### Assets Library

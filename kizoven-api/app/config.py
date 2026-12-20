@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     r2_force_ipv4: bool = True
     r2_connect_timeout_sec: int = 5
     r2_read_timeout_sec: int = 60
+    media_playback_grant_ttl_sec: PositiveInt = 900
+    media_download_grant_ttl_sec: PositiveInt = 300
+    media_grant_secret: str = ""
 
     # PostgreSQL connection pool & multi-worker job lease configuration
     db_pool_min: int = 1
@@ -126,6 +129,13 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     google_client_secret: str = ""
     google_oauth_redirect_uri: str = ""
+
+    @field_validator("media_playback_grant_ttl_sec")
+    @classmethod
+    def validate_playback_grant_ttl(cls, ttl: int) -> int:
+        if ttl < 2:
+            raise ValueError("Playback grants must allow renewal before expiration")
+        return ttl
 
 
 def get_settings() -> Settings:

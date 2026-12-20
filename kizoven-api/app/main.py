@@ -2,16 +2,17 @@
 
 import asyncio
 import logging
+import secrets
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.media_grants import MediaCORSMiddleware
 from app.api.routes import router as api_router
 from app.auth.account_routes import router as account_router
 from app.auth.routes import router as auth_router
@@ -112,15 +113,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for o in str(getattr(cfg, "cors_allow_origins", "") or "").split(",")
         if o.strip()
     ]
-    if origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_credentials="*" not in origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+    app.add_middleware(MediaCORSMiddleware, origins=origins)
     app.state.settings = cfg
+    app.state.media_grant_key = cfg.media_grant_secret.encode() or secrets.token_bytes(32)
     app.state.repo = repo
     app.state.auth_repo = auth_repo
     app.state.billing = runner.billing

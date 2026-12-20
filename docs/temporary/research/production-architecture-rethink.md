@@ -107,8 +107,8 @@ This map tracks architectural items from the Codex blueprints (excluding UI rede
 | **Partial** | Staging-to-immutable upload pipeline | Filename collision is fixed and uploads lock once processing starts, but chunked/resumable uploads and separate staging-to-immutable verification are not built. |
 | **Implemented** | Separate worker process from HTTP API & cross-process durable SSE events *(Wave A1, archived `2026-12-21-separate-worker-and-durable-sse`)* | Standalone `python -m app.worker` (`--once` + graceful shutdown), `EMBEDDED_WORKER=false` control-plane isolation, PostgreSQL `job_events`, shared `LISTEN/NOTIFY` hub with polling fallback, and `Last-Event-ID`/`after_event_id` resumable SSE live in `worker.py`, `db.py`, `runner.py`, `main.py`, and `routes.py`. |
 | **Remaining** | Multi-tool modular boundary (`platform/{identity,billing,assets,work}` vs. `tools/clipper`) | Modules remain unified under `app/` with `BlockRegistry` tied to the six Video Clipper blocks. |
-| **Remaining** | Playable draft preview pipeline | Review Mode still pauses after Block 3 (`Curator`) with no playable candidate video slices prior to export confirmation. |
-| **Remaining** | Split media delivery (playback grant with verified HTTP `206 Range` vs. attachment download) | Artifact endpoint still serves `307` redirects paired with credentialed requests rather than anonymous playback grants with auto-renewal vs. download disposition. |
+| **Parked** | Playable draft preview pipeline *(Parked 2026-12-21)* | Deferred by founder until after founder self-testing to keep V1 lean (`Auto` result-first; Quick-Fix on rendered clips streams clean `clips_raw` via `#7`). |
+| **Implemented** | Split media delivery (playback grant with verified HTTP `206 Range` vs. attachment download) *(Wave B1, archived `2026-12-21-split-media-delivery`)* | Owner-scoped `playback-grant` (`rendered` / `clean` / `poster`, cookie-free, `cross_origin="anonymous"`, `renew_after_sec`, `HTTP 206`) and `download-grant` (`attachment` with sanitized filename), HMAC-signed `/api/media/stream/{token}` with `O_NOFOLLOW` + job-existence check, R2 presigned disposition params, and `clean_video_available` live in `media_grants.py`, `routes.py`, `adapter.py`, `config.py`, and `main.py`. |
 | **Remaining** | E2B worker direct manifest publication (`sandbox_worker.py`) | Remote worker output sync still relies on file `mtime`/`size` scanning rather than direct per-attempt manifest publication. |
 | **Remaining** | Media engine precision & Reframer optimization | Integer `90,000 ticks/s` timeline, pinned identical font binaries between browser and worker, sequential low-res proxy decoding in `Reframer`, and crop-track reuse for text-only rerenders are not built. |
 | **Remaining** | Curator discovery quality upgrades | Neighboring context across long transcript chunks and tighter sentence/pause boundary alignment for mixed Indonesian + English speech are not built. |
@@ -120,10 +120,9 @@ This map tracks architectural items from the Codex blueprints (excluding UI rede
 - **Wave A — Two-Engine Core & Execution Isolation *(Completed)***:
   1. *(Done — Wave A1)* Separate worker process entrypoint from HTTP API + cross-process durable SSE events (PostgreSQL `job_events` + `LISTEN/NOTIFY`, archived `2026-12-21-separate-worker-and-durable-sse`).
   2. *(Done — Wave A2)* Two-engine / two-workflow split + separate entity state machines (independent per-clip export queue jobs, per-queue-item leases & locked manifest merges, frozen `clip_revisions`, `clip_exports` receipts, graceful Auto-Mode low-balance pause at `awaiting_selection`, and lightweight `subtitle_style` overrides, archived `2026-12-21-two-engine-clip-exports`).
-- **Wave B — Media Preview Delivery & Discovery Quality**:
-  4. Playable draft preview pipeline (lightweight candidate video slices after Curator, before export payment).
-  5. Split media delivery (anonymous playback grants with verified HTTP `206 Range` + auto-renewal vs. attachment downloads).
-  6. Curator discovery quality upgrades (neighboring chunk context and tighter sentence/pause alignment for mixed Indonesian + English speech).
+- **Wave B — Media Delivery & Discovery Quality** *(Playable draft preview `#6` parked on 2026-12-21 until founder self-testing)*:
+  1. *(Done — Wave B1)* Split media delivery (`#7`: anonymous/signed playback grants with verified HTTP `206 Range` + auto-renewal for rendered and clean raw clips vs. attachment download grants, archived `2026-12-21-split-media-delivery`).
+  2. *(Next — Wave B2)* Curator discovery quality upgrades (`#10`: neighboring chunk context and tighter sentence/pause alignment for mixed Indonesian + English speech).
 - **Wave C — Scale Hardening & Media Engine Precision**:
   7. Resumable/chunked upload pipeline with staging-to-immutable verification.
   8. E2B worker direct manifest publication (`sandbox_worker.py`, replacing `mtime`/`size` scan).

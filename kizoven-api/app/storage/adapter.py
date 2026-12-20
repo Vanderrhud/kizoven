@@ -131,8 +131,8 @@ class StorageAdapter(ABC):
         """Serialize and write a JSON artifact directly from memory."""
 
     @abstractmethod
-    def exists(self, job_id: str, rel_path: str) -> bool:
-        """Return True if `(job_id, rel_path)` exists in storage."""
+    def exists(self, job_id: str, rel_path: str, *, fresh: bool = False) -> bool:
+        """Check artifact existence, bypassing any positive cache when fresh is set."""
 
     @abstractmethod
     def list_files(self, job_id: str) -> list[str]:
@@ -146,7 +146,9 @@ class StorageAdapter(ABC):
 
     @abstractmethod
     def get_presigned_download_url(
-        self, job_id: str, rel_path: str, expires_sec: int = 3600
+        self, job_id: str, rel_path: str, expires_sec: int = 3600, *,
+        response_content_disposition: str | None = None,
+        response_content_type: str | None = None,
     ) -> str | None:
         """Return a presigned download/playback URL (or local API path in `local` mode)."""
 
@@ -237,7 +239,7 @@ class LocalStorageAdapter(StorageAdapter):
         target.write_text(_serialize_json_payload(data), encoding="utf-8")
         return rel_path
 
-    def exists(self, job_id: str, rel_path: str) -> bool:
+    def exists(self, job_id: str, rel_path: str, *, fresh: bool = False) -> bool:
         return self._ws(job_id).has_artifact(rel_path)
 
     def list_files(self, job_id: str) -> list[str]:
@@ -260,7 +262,9 @@ class LocalStorageAdapter(StorageAdapter):
         }
 
     def get_presigned_download_url(
-        self, job_id: str, rel_path: str, expires_sec: int = 3600
+        self, job_id: str, rel_path: str, expires_sec: int = 3600, *,
+        response_content_disposition: str | None = None,
+        response_content_type: str | None = None,
     ) -> str | None:
         if not self.exists(job_id, rel_path):
             return None
@@ -493,10 +497,10 @@ class R2StorageAdapter(StorageAdapter):
         self._uploaded_signatures.pop((job_id, clean_rel), None)
         return key
 
-    def exists(self, job_id: str, rel_path: str) -> bool:
+    def exists(self, job_id: str, rel_path: str, *, fresh: bool = False) -> bool:
         clean_rel = validate_artifact_rel_path(rel_path)
         cached = self._artifact_cache.get(job_id)
-        if cached is not None and clean_rel in cached:
+        if not fresh and cached is not None and clean_rel in cached:
             return True
         key = build_object_key(job_id, clean_rel)
         try:
@@ -552,13 +556,19 @@ class R2StorageAdapter(StorageAdapter):
         }
 
     def get_presigned_download_url(
-        self, job_id: str, rel_path: str, expires_sec: int = 3600
+        self, job_id: str, rel_path: str, expires_sec: int = 3600, *,
+        response_content_disposition: str | None = None,
+        response_content_type: str | None = None,
     ) -> str | None:
-        key = build_object_key(job_id, rel_path)
+        params = {"Bucket": self.bucket_name, "Key": build_object_key(job_id, rel_path)}
+        if response_content_disposition is not None:
+            params["ResponseContentDisposition"] = response_content_disposition
+        if response_content_type is not None:
+            params["ResponseContentType"] = response_content_type
         return str(
             self.s3.generate_presigned_url(
                 "get_object",
-                Params={"Bucket": self.bucket_name, "Key": key},
+                Params=params,
                 ExpiresIn=expires_sec,
             )
         )

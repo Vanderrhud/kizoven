@@ -8,13 +8,25 @@ import shutil
 import subprocess
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.api.media_grants import (
+    STREAM_PREFIX,
+    MediaGrant,
+    content_disposition,
+    local_media_response,
+    media_content_type,
+    resolve_local_media,
+    safe_download_filename,
+    sign_media_grant,
+    validate_media_path,
+    verify_media_grant,
+)
 from app.auth.dependencies import SessionContext, get_current_user, session_is_current
 from app.auth.store import AuthenticatedUser, UserInactiveError
 from app.billing.store import Connection
@@ -71,6 +83,8 @@ from app.storage.db import (
 router = APIRouter(prefix="/api", tags=["autoclipper"])
 
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+PlaybackVariant = Literal["rendered", "clean", "poster"]
+DownloadVariant = Literal["rendered", "clean"]
 
 
 class CreateJobRequest(BaseModel):
@@ -739,6 +753,145 @@ def get_artifact(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+def _clip_media_path(
+    job_id: str, clip_id: str, clip: dict[str, Any], variant: PlaybackVariant
+) -> str:
+    if variant == "clean":
+        return validate_media_path(f"clips_raw/{clip_id}.mp4")
+
+    key = clip.get("poster_key") if variant == "poster" else clip.get("video_key")
+    if not key:
+        if variant == "poster":
+            raise InvalidArtifactPathError("Missing poster")
+        return validate_media_path(f"output/{clip_id}.mp4")
+
+    rel = validate_media_path(key)
+    for namespace in ("outputs", "temp"):
+        if rel.startswith(f"{namespace}/jobs/"):
+            _, matched, rel = rel.partition(f"{namespace}/jobs/{job_id}/")
+            if not matched:
+                raise InvalidArtifactPathError("Invalid media object key for job")
+            break
+    return validate_media_path(rel)
+
+
+def _issue_clip_media_grant(
+    request: Request,
+    job_id: str,
+    clip_id: str,
+    current_user: AuthenticatedUser,
+    variant: PlaybackVariant,
+    *,
+    attachment: bool,
+) -> JSONResponse:
+    runner = _get_runner(request)
+    cfg = request.app.state.settings
+    ttl = cfg.media_download_grant_ttl_sec if attachment else cfg.media_playback_grant_ttl_sec
+    disposition = "attachment" if attachment else "inline"
+    try:
+        validate_job_id(job_id)
+        validate_upload_filename(clip_id)
+        with runner.repo.locked_job(job_id, user_id=current_user.user_id) as (conn, _job):
+            if not session_is_current(request, conn, current_user.user_id):
+                raise HTTPException(status_code=401, detail="Authentication required.")
+            clip = conn.execute(
+                "SELECT title, video_key, poster_key FROM job_clips WHERE job_id = %s AND clip_id = %s",
+                (job_id, clip_id),
+            ).fetchone() or {}
+            rel = _clip_media_path(job_id, clip_id, clip, variant)
+            content_type = media_content_type(rel, poster=variant == "poster")
+            if runner.storage.backend_name == "local":
+                exists = resolve_local_media(runner.jobs_dir, job_id, rel).is_file()
+            else:
+                exists = runner.storage.exists(job_id, rel, fresh=True)
+            if not exists:
+                raise HTTPException(status_code=404, detail="Clip media not found")
+
+            filename = safe_download_filename(clip.get("title") or "", clip_id) if attachment else ""
+            expires = int(datetime.now(timezone.utc).timestamp()) + ttl
+            if runner.storage.backend_name == "local":
+                grant = MediaGrant(job_id, rel, disposition, filename, content_type, expires)
+                token = sign_media_grant(grant, request.app.state.media_grant_key)
+                url = f"{STREAM_PREFIX}{token}"
+            else:
+                url = runner.storage.get_presigned_download_url(
+                    job_id, rel, expires_sec=ttl,
+                    response_content_disposition=content_disposition(disposition, filename),
+                    response_content_type=content_type,
+                )
+                if not url:
+                    raise HTTPException(status_code=404, detail="Clip media not found")
+    except (InvalidJobIdError, InvalidArtifactPathError, JobRecordNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="Clip media not found") from exc
+
+    grant_data = {
+        "url": url,
+        "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+        "expires_in_sec": ttl,
+        "content_type": content_type,
+    }
+    if attachment:
+        grant_data.update(filename=filename, disposition=disposition)
+    else:
+        grant_data.update(
+            variant=variant, renew_after_sec=max(1, ttl * 3 // 4),
+            supports_range=True, cross_origin="anonymous",
+        )
+    return JSONResponse(grant_data, headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/playback-grant")
+def create_playback_grant(
+    job_id: str,
+    clip_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    variant: PlaybackVariant | None = Body(default=None, embed=True),
+    query_variant: PlaybackVariant | None = Query(default=None, alias="variant"),
+) -> JSONResponse:
+    return _issue_clip_media_grant(
+        request, job_id, clip_id, current_user, variant or query_variant or "rendered",
+        attachment=False,
+    )
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/download-grant")
+def create_download_grant(
+    job_id: str,
+    clip_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    variant: DownloadVariant | None = Body(default=None, embed=True),
+    query_variant: DownloadVariant | None = Query(default=None, alias="variant"),
+) -> JSONResponse:
+    return _issue_clip_media_grant(
+        request, job_id, clip_id, current_user, variant or query_variant or "rendered",
+        attachment=True,
+    )
+
+
+@router.get("/media/stream/{token}")
+@router.head("/media/stream/{token}")
+def stream_local_media(token: str, request: Request) -> Response:
+    try:
+        grant = verify_media_grant(token, request.app.state.media_grant_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Invalid or expired media grant") from exc
+
+    runner = _get_runner(request)
+    if runner.storage.backend_name != "local" or runner.repo.get_job(grant.j) is None:
+        raise HTTPException(status_code=404, detail="Clip media not found")
+
+    try:
+        target = resolve_local_media(runner.jobs_dir, grant.j, grant.p)
+        ranges = request.headers.getlist("range")
+        return local_media_response(
+            runner.jobs_dir, target, grant, request.method, ",".join(ranges) if ranges else None,
+        )
+    except (InvalidJobIdError, InvalidArtifactPathError, OSError) as exc:
+        raise HTTPException(status_code=404, detail="Clip media not found") from exc
+
+
 def _merge_clip_overrides(
     existing: ClipOverrides, patch: ClipOverrides | None
 ) -> ClipOverrides:
@@ -965,6 +1118,7 @@ def get_clip_editor(
         "trim_bounds": trim_bounds,
         **trim_bounds,
         "can_fast_rerender": can_fast_rerender,
+        "clean_video_available": can_fast_rerender,
     }
 
 
