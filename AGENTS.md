@@ -3,7 +3,7 @@
 ## This Project
 
 - Name: Kizoven.
-- For assigned work, start at [Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) and follow the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715).
+- Cockpit monitor (mode C+A, AI-maintained 1-page summary): [Kokpit Kizoven](https://app.notion.com/p/43c77ea3e81a810b8a63def017912216?pvs=204). Do not sync the archived 8-role Project HQ.
 - Product context: `docs/living/PRODUCT.md`.
 - Architecture: `docs/living/ARCHITECTURE.md`.
 - Stack, setup, and testing: `README.md`.
@@ -35,7 +35,7 @@ Before declaring a task complete, check this table and report which documents we
 | Selected or changed technology or direction | New entry in `DECISIONS.md` |
 | Changed project setup or execution | `README.md` |
 | Changed the documentation system | `GUIDE.md` and relevant documentation triggers in `AGENTS.md` |
-| Discovered unrelated ideas or findings | Backlog entry in [Work Items](https://app.notion.com/p/43a77ea3e81a81da88e9ee9c2f8b3584) |
+| Completed a meaningful feature, architecture milestone, or direction change | Refresh 1-page [Kokpit Kizoven](https://app.notion.com/p/43c77ea3e81a810b8a63def017912216?pvs=204) |
 | Planned, modified, or archived a feature change | `openspec/changes/` and `openspec/specs/` via OpenSpec CLI |
 | Fixed bugs or refactored code without changing documented behavior or architecture | None |
 

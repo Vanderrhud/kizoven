@@ -25,9 +25,9 @@ Research documents require an expiration date. The research template does not ex
 
 ## Project Coordination
 
-[Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) holds the roadmap, work items, and management decisions. Follow the [Operating Protocol](https://app.notion.com/p/43a77ea3e81a8131b57fe8bbab4f9715) for coordination and reporting. Keep product and engineering documentation in this repository, and link to repository sources for technical evidence.
+[Kokpit Kizoven](https://app.notion.com/p/43c77ea3e81a810b8a63def017912216?pvs=204) is the single-page, human-readable status and focus monitor (mode C+A). AI agents maintain it only when real implementation or direction changes land; the founder does not manually maintain Notion trackers. The older 8-role [Project HQ](https://app.notion.com/p/43a77ea3e81a819c949cd95440696a4f) and its databases are kept as a passive archive and must not be synced.
 
-Use [Work Items](https://app.notion.com/p/43a77ea3e81a81da88e9ee9c2f8b3584) for new backlog entries. The [legacy inbox](../temporary/INBOX.md) and [reconstruction tracker](../temporary/research/production-architecture-rethink.md) remain migration references. Preserve the tracker's [technical findings](../temporary/research/production-architecture-rethink.md#3-consolidated-verified-code--copy-defects-maincafe65b) and [guardrails](../temporary/research/production-architecture-rethink.md#4-retained-technical-contracts--guardrails-consolidated-from-codex-audits) until any material still needed has a durable repository or OpenSpec home. Retire either document after migration review and owner approval.
+Keep product, architecture, and engineering documentation in this repository and OpenSpec. The [legacy inbox](../temporary/INBOX.md) and [reconstruction tracker](../temporary/research/production-architecture-rethink.md) remain temporary references; preserve the tracker's [technical findings](../temporary/research/production-architecture-rethink.md#3-consolidated-verified-code--copy-defects-maincafe65b), [guardrails](../temporary/research/production-architecture-rethink.md#4-retained-technical-contracts--guardrails-consolidated-from-codex-audits), and architecture status map until no longer needed.
 
 ## Documentation Map
 
@@ -39,7 +39,7 @@ Use [Work Items](https://app.notion.com/p/43a77ea3e81a81da88e9ee9c2f8b3584) for 
 | `docs/living/PRODUCT.md` | Living | Who is the product for, what problem does it solve, and what is intentionally excluded? |
 | `docs/living/ARCHITECTURE.md` | Living | What components exist, and how do they interact? |
 | `docs/static/DECISIONS.md` | Static | Why was a decision made, and when did it change? |
-| `docs/temporary/INBOX.md` | Temporary | Where were backlog ideas and findings captured before Project HQ? |
+| `docs/temporary/INBOX.md` | Temporary | Legacy backlog reference (archived; not actively maintained). |
 | `docs/temporary/research/` | Temporary | What supporting research is currently in use? |
 | `openspec/` | Living / Change-driven | What changes are planned, and what behavioral specs govern implemented capabilities? |
 
