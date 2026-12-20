@@ -49,6 +49,19 @@ DEFAULT_TIME_WINDOW_SEC = 1200.0  # 20-minute structured windows
 RESERVE_POOL_EXTRA_CLIPS = 2
 MIN_MULTI_SPAN_DURATION_SEC = 10.0
 MAX_SPANS_PER_CLIP = 2
+NATURAL_PAUSE_GAP_SEC = 0.45
+TIGHT_CONTINUATION_GAP_SEC = 0.35
+SENTENCE_END_PUNCT = (".", "!", "?", "…")
+CONTINUATION_STARTERS = frozenset({
+    "karena", "tapi", "tetapi", "jadi", "terus", "lalu", "dan", "atau", "yang",
+    "padahal", "makanya", "soalnya", "biar", "supaya", "kalau",
+    "and", "but", "so", "because", "or", "which", "that", "then", "however",
+})
+CONTINUATION_ENDERS = CONTINUATION_STARTERS | {
+    "di", "ke", "dari", "untuk", "to", "of", "in", "for", "with",
+}
+LEADING_CONTEXT_HEADER = "=== LEADING NEIGHBOR CONTEXT (optional for boundary-crossing highlights) ==="
+TRAILING_CONTEXT_HEADER = "=== TRAILING NEIGHBOR CONTEXT (optional for boundary-crossing highlights) ==="
 
 
 def compute_hard_ceiling_sec(max_clip_sec: float) -> float:
@@ -173,16 +186,21 @@ def build_system_prompt(
         else ""
     )
 
+    mixed_language_note = (
+        "Preserve natural mixed-language phrasing in `title` and `hook` without forcing translation."
+        if not output_language or output_language.lower() == "auto"
+        else "Keep the phrasing natural within the requested output language."
+    )
     mode_note = ""
     if transcript_provider == "visual_timeline":
         mode_note = (
-            "\n8. Non-Speech / Visual-Only Media Mode: This video has no spoken dialogue (silent, instrumental, or visual B-roll). "
+            "\n9. Non-Speech / Visual-Only Media Mode: This video has no spoken dialogue (silent, instrumental, or visual B-roll). "
             "Use the `[visual ...]` timeline segment IDs together with `heatmap_peaks`, `chapters`, title, and description to select the strongest moments; "
             "strongly prioritize `[visual audio_peak]` and `[visual hotspot]` segments and avoid `[visual quiet]` stretches."
         )
     elif transcript_provider == "caption_fallback":
         mode_note = (
-            "\n8. Music / Lyric Captions Mode: The transcript contains lyrics/captions from a music or performance video. "
+            "\n9. Music / Lyric Captions Mode: The transcript contains lyrics/captions from a music or performance video. "
             "Prioritize iconic chorus/bridge peaks, emotional highlights, and `heatmap_peaks`."
         )
 
@@ -196,7 +214,8 @@ Editorial Guidance (Story-First, Content-Agnostic, & 1-Span Default):
 4. Strong Opening: Start on a clear hook (bold claim, emotional peak, surprising fact, conflict, or intriguing setup).
 5. {lang_directive}
 6. Optional `suggested_framing`: set `"fit_blur"` when the moment relies on wide visual context (slides, charts, screen demos, wide stage/gameplay) or `"single_smart"` when focused on speaking faces.
-7. Include `reason`, `social_caption`, 3-5 `hashtags`, and 1-3 English `broll_queries` per clip.{mode_note}
+7. Include `reason`, `social_caption`, 3-5 `hashtags`, and 1-3 English `broll_queries` per clip.
+8. For mixed Indonesian and English speech, open on a clean hook at a sentence boundary, speech pause, or speaker turn. Close complete clauses even when STT punctuation is sparse. {mixed_language_note}{mode_note}
 
 {angle_note}{brief_block}
 
@@ -299,6 +318,11 @@ def format_metadata_context(
     return "\n\n".join(parts)
 
 
+def _format_transcript_segment(seg: TranscriptSegment) -> str:
+    speaker = f" [{seg.speaker}]" if seg.speaker else ""
+    return f"[{seg.id}] ({seg.start:.1f}s-{seg.end:.1f}s){speaker}: {seg.text}"
+
+
 def format_compact_transcript(
     transcript: TranscriptArtifact,
     *,
@@ -350,13 +374,96 @@ def format_compact_transcript(
                 lines.append(header)
                 total += len(header) + 1
 
-        spk = f" [{seg.speaker}]" if seg.speaker else ""
-        line = f"[{seg.id}] ({seg.start:.1f}s-{seg.end:.1f}s){spk}: {seg.text}"
+        line = _format_transcript_segment(seg)
         if lines and total + len(line) + 1 > max_chars:
             break
         lines.append(line)
         total += len(line) + 1
     return "\n".join(lines)
+
+
+def build_overlapping_transcript_chunks(
+    segments: list[TranscriptSegment],
+    *,
+    max_chunk_chars: int,
+    overlap_sec: float,
+    overlap_max_chars: int,
+) -> list[str]:
+    """Render bounded primary chunks with optional context from their immediate neighbors."""
+    if not segments:
+        return []
+
+    lines = [_format_transcript_segment(seg) for seg in segments]
+    line_costs = [len(line) + 1 for line in lines]
+    digits = len(str(len(segments)))
+    primary_header_cost = len(f"=== PRIMARY CHUNK {'9' * digits}/{'9' * digits} ===\n")
+    # Reserve at most 20% of the text budget for both sets of neighbor rows.
+    side_budget = min(max(0, overlap_max_chars), max_chunk_chars // 10)
+    context_header_cost = len(LEADING_CONTEXT_HEADER) + len(TRAILING_CONTEXT_HEADER) + 2
+    primary_budget = max_chunk_chars - primary_header_cost
+    if (
+        overlap_sec > 0
+        and side_budget >= min(line_costs)
+        and primary_budget - context_header_cost - 2 * side_budget >= min(line_costs)
+    ):
+        primary_budget -= context_header_cost + 2 * side_budget
+    else:
+        side_budget = 0
+
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    used = 0
+    for index, cost in enumerate(line_costs):
+        if index > start and used + cost > primary_budget:
+            ranges.append((start, index))
+            start, used = index, 0
+        used += cost
+    ranges.append((start, len(lines)))
+
+    def collect_context(indices: range, *, edge: float, leading: bool) -> list[str]:
+        context: list[str] = []
+        remaining = side_budget
+        for index in indices:
+            segment = segments[index]
+            distance = edge - segment.start if leading else segment.end - edge
+            if distance > overlap_sec or line_costs[index] > remaining:
+                break
+            context.append(lines[index])
+            remaining -= line_costs[index]
+        if leading:
+            context.reverse()
+        return context
+
+    prompts: list[str] = []
+    for index, (start, end) in enumerate(ranges):
+        header = f"=== PRIMARY CHUNK {index + 1}/{len(ranges)} ==="
+        if len(header) + 1 + len(f"[{segments[start].id}]") > max_chunk_chars:
+            # Spend very small budgets on the segment itself when the label will not fit.
+            prompts.append(lines[start][:max(0, max_chunk_chars)])
+            continue
+        leading_context = (
+            collect_context(
+                range(start - 1, ranges[index - 1][0] - 1, -1),
+                edge=segments[start].start,
+                leading=True,
+            )
+            if index else []
+        )
+        trailing_context = (
+            collect_context(
+                range(end, ranges[index + 1][1]),
+                edge=segments[end - 1].end,
+                leading=False,
+            )
+            if index + 1 < len(ranges) else []
+        )
+        leading_parts = [LEADING_CONTEXT_HEADER, *leading_context] if leading_context else []
+        trailing_parts = [TRAILING_CONTEXT_HEADER, *trailing_context] if trailing_context else []
+        # A single oversized segment still gets a primary slot and keeps its ID.
+        overhead = sum(len(part) + 1 for part in [*leading_parts, header, *trailing_parts])
+        primary = "\n".join(lines[start:end])[:max_chunk_chars - overhead]
+        prompts.append("\n".join([*leading_parts, header, primary, *trailing_parts]))
+    return prompts
 
 
 _extract_json_dict = extract_json_dict
@@ -527,14 +634,155 @@ def _rebuild_span_from_ids(
     return ClipSpan(start=s_sec, end=e_sec, segment_ids=[s.id for s in matched])
 
 
-def _normalize_candidate_spans(
+def _ends_sentence(segment: TranscriptSegment) -> bool:
+    return segment.text.rstrip().rstrip("\"'”’)]}").endswith(SENTENCE_END_PUNCT)
+
+
+def _speech_gap(before: TranscriptSegment, after: TranscriptSegment) -> float:
+    return round(after.start - before.end, 6)
+
+
+def _is_clean_boundary(segments: list[TranscriptSegment], after_index: int) -> bool:
+    """Test the boundary immediately before the given segment index."""
+    if after_index == 0 or after_index == len(segments):
+        return True
+    before, after = segments[after_index - 1], segments[after_index]
+    return (
+        _ends_sentence(before)
+        or _speech_gap(before, after) >= NATURAL_PAUSE_GAP_SEC
+        or bool(before.speaker and after.speaker and before.speaker != after.speaker)
+    )
+
+
+def _trim_spans_to_ceiling(
     spans: list[ClipSpan],
+    segments: list[TranscriptSegment],
     seg_by_id: dict[str, tuple[int, TranscriptSegment]],
     *,
+    min_acceptable: float,
+    hard_ceiling: float,
+) -> list[ClipSpan]:
+    working = spans.copy()
+    while working:
+        last = working[-1]
+        earlier = working[:-1]
+        earlier_duration = total_spans_duration(earlier)
+        first_index = seg_by_id[last.segment_ids[0]][0]
+        last_index = seg_by_id[last.segment_ids[-1]][0]
+        latest_fit = None
+        for index in range(last_index, first_index - 1, -1):
+            end = round(max(last.start + 0.5, segments[index].end), 3)
+            duration = end - last.start
+            if earlier_duration + duration > hard_ceiling:
+                continue
+            if earlier and duration < MIN_MULTI_SPAN_DURATION_SEC:
+                break
+            if index == last_index:
+                return working
+            if latest_fit is None:
+                latest_fit = index
+            if earlier_duration + duration < min_acceptable:
+                break
+            if _is_clean_boundary(segments, index + 1):
+                latest_fit = index
+                break
+        if latest_fit is not None:
+            trimmed = _rebuild_span_from_ids(
+                [seg.id for seg in segments[first_index : latest_fit + 1]], seg_by_id
+            )
+            if trimmed is not None:
+                return [*earlier, trimmed]
+        working.pop()
+    return working
+
+
+def align_span_boundaries(
+    spans: list[ClipSpan],
+    transcript_segments: list[TranscriptSegment],
+    seg_by_id: dict[str, tuple[int, TranscriptSegment]],
+    *,
+    min_acceptable: float,
     hard_ceiling: float | None,
 ) -> list[ClipSpan]:
-    """Apply conservative multi-span editorial guardrails and segment-boundary `hard_ceiling` trimming."""
-    working = [sp.model_copy(deep=True) for sp in spans]
+    """Align incomplete speech boundaries within the clip's duration and jump-cut limits."""
+    segments = transcript_segments
+    working = spans.copy()
+    if hard_ceiling is not None and total_spans_duration(working) > hard_ceiling:
+        working = _trim_spans_to_ceiling(
+            working, segments, seg_by_id,
+            min_acceptable=min_acceptable, hard_ceiling=hard_ceiling,
+        )
+
+    def try_boundary(span_index: int, first: int, last: int, *, forward_start: bool = False) -> bool:
+        matched = segments[first : last + 1]
+        start = round(matched[0].start, 3)
+        end = round(max(start + 0.5, matched[-1].end), 3)
+        if span_index > 0 and start <= working[span_index - 1].end:
+            return False
+        if span_index + 1 < len(working) and end >= working[span_index + 1].start:
+            return False
+        if len(working) > 1 and end - start < MIN_MULTI_SPAN_DURATION_SEC:
+            return False
+        adjusted = ClipSpan(start=start, end=end, segment_ids=[seg.id for seg in matched])
+        candidate = [*working[:span_index], adjusted, *working[span_index + 1:]]
+        duration = total_spans_duration(candidate)
+        if hard_ceiling is not None and duration > hard_ceiling:
+            return False
+        if duration < min_acceptable and (
+            forward_start or total_spans_duration(working) >= min_acceptable
+        ):
+            return False
+        working[span_index] = adjusted
+        return True
+
+    for span_index, span in enumerate(working):
+        first = seg_by_id[span.segment_ids[0]][0]
+        last = seg_by_id[span.segment_ids[-1]][0]
+        if not _is_clean_boundary(segments, last + 1):
+            before, after = segments[last], segments[last + 1]
+            gap = _speech_gap(before, after)
+            tail = before.text.rstrip().rstrip("\"'”’)]}")
+            last_word = tail.rsplit(maxsplit=1)[-1].lower() if tail else ""
+            dangling = tail.endswith((",", ";", ":", "—", "-")) or last_word in CONTINUATION_ENDERS
+            if 0 <= gap < NATURAL_PAUSE_GAP_SEC and (before.speaker == after.speaker or dangling):
+                for index in range(last + 1, min(last + 3, len(segments))):
+                    if _speech_gap(segments[index - 1], segments[index]) < 0:
+                        break
+                    if _is_clean_boundary(segments, index + 1):
+                        if try_boundary(span_index, first, index):
+                            last = index
+                        break
+
+        if _is_clean_boundary(segments, first):
+            continue
+        before, after = segments[first - 1], segments[first]
+        gap = _speech_gap(before, after)
+        head = after.text.lstrip().lstrip("\"'“‘([{")
+        first_word = head.split(maxsplit=1)[0].strip(",;:—-").lower() if head else ""
+        if not (
+            0 <= gap < TIGHT_CONTINUATION_GAP_SEC and before.speaker == after.speaker
+            or 0 <= gap < NATURAL_PAUSE_GAP_SEC and first_word in CONTINUATION_STARTERS
+        ):
+            continue
+        if first < last and _is_clean_boundary(segments, first + 1):
+            if try_boundary(span_index, first + 1, last, forward_start=True):
+                continue
+        if _is_clean_boundary(segments, first - 1):
+            try_boundary(span_index, first - 1, last)
+
+    return working
+
+
+def _normalize_candidate_spans(
+    spans: list[ClipSpan],
+    segments: list[TranscriptSegment],
+    seg_by_id: dict[str, tuple[int, TranscriptSegment]],
+    *,
+    min_acceptable: float,
+    hard_ceiling: float | None,
+) -> list[ClipSpan]:
+    """Apply multi-span editorial guardrails and align segment boundaries."""
+    working = spans
     if len(working) > 1:
         working = [
             sp for sp in working if (sp.end - sp.start) >= MIN_MULTI_SPAN_DURATION_SEC
@@ -544,27 +792,10 @@ def _normalize_candidate_spans(
         if len(working) > MAX_SPANS_PER_CLIP:
             working = working[:MAX_SPANS_PER_CLIP]
 
-    if hard_ceiling is not None:
-        while working and total_spans_duration(working) > hard_ceiling:
-            last_sp = working[-1]
-            if len(last_sp.segment_ids) > 1:
-                rebuilt = _rebuild_span_from_ids(last_sp.segment_ids[:-1], seg_by_id)
-                if rebuilt is None:
-                    working.pop()
-                else:
-                    working[-1] = rebuilt
-            elif len(working) > 1:
-                working.pop()
-            else:
-                break
-
-        if (
-            len(working) > 1
-            and (working[-1].end - working[-1].start) < MIN_MULTI_SPAN_DURATION_SEC
-        ):
-            working.pop()
-
-    return working
+    return align_span_boundaries(
+        working, segments, seg_by_id,
+        min_acceptable=min_acceptable, hard_ceiling=hard_ceiling,
+    )
 
 
 def _flatten_span_segment_ids(spans: list[ClipSpan]) -> list[str]:
@@ -683,7 +914,8 @@ def _classify_llm_candidates(
             hard_ceiling is not None and total_spans_duration(spans) > hard_ceiling
         )
         norm_spans = _normalize_candidate_spans(
-            spans, seg_by_id, hard_ceiling=hard_ceiling
+            spans, transcript.segments, seg_by_id,
+            min_acceptable=min_acceptable, hard_ceiling=hard_ceiling,
         )
         if not norm_spans:
             continue
@@ -1036,19 +1268,19 @@ class LiveCuratorAdapter(BlockAdapter):
         sticky_target: LLMTarget | None = None
 
         # Single-Call Structured Time-Window Prompting
-        if len(full_transcript_text) + len(meta_context) <= cfg.curator_max_prompt_chars:
-            context_prefix = f"{meta_context}\n\n" if meta_context else ""
-            reserve_note = (
-                f" plus up to {eff_request_max - max_clips} ranked backup(s) (up to {eff_request_max} total)"
-                if eff_request_max > max_clips
-                else ""
-            )
-            user_prompt = (
-                f"{context_prefix}"
-                f"Curate between {min_clips} and {max_clips} primary highlight clips{reserve_note} "
-                f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each, prioritizing complete 1-span story arcs) "
-                f"from the transcript below.\n{pacing_line}\n=== TRANSCRIPT ===\n{full_transcript_text}"
-            )
+        context_prefix = f"{meta_context}\n\n" if meta_context else ""
+        reserve_note = (
+            f" plus up to {eff_request_max - max_clips} ranked backup(s) (up to {eff_request_max} total)"
+            if eff_request_max > max_clips
+            else ""
+        )
+        user_prompt = (
+            f"{context_prefix}"
+            f"Curate between {min_clips} and {max_clips} primary highlight clips{reserve_note} "
+            f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each, prioritizing complete 1-span story arcs) "
+            f"from the transcript below.\n{pacing_line}\n=== TRANSCRIPT ===\n{full_transcript_text}"
+        )
+        if len(user_prompt) <= cfg.curator_max_prompt_chars:
             resp = self.llm_router.generate_json(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
@@ -1132,45 +1364,39 @@ class LiveCuratorAdapter(BlockAdapter):
                     pass
             return initial_plan
 
-        # Fallback chunking ONLY when transcript exceeds `curator_max_prompt_chars`
-        chunk_budget = max(2000, cfg.curator_max_prompt_chars - len(meta_context) - 1000)
-        chunks: list[list[TranscriptSegment]] = []
-        cur_chunk: list[TranscriptSegment] = []
-        cur_chars = 0
-        for seg in transcript.segments:
-            seg_len = len(seg.text) + 40
-            if cur_chunk and cur_chars + seg_len > chunk_budget:
-                chunks.append(cur_chunk)
-                cur_chunk = [seg]
-                cur_chars = seg_len
-            else:
-                cur_chunk.append(seg)
-                cur_chars += seg_len
-        if cur_chunk:
-            chunks.append(cur_chunk)
+        if not transcript.segments:
+            raise ValueError("Cannot curate an empty transcript within the prompt budget")
+        chunk_instruction = (
+            "Curate up to {count} highlight clips "
+            f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each). "
+            "Select highlights from the primary chunk and use neighbor context to include the full story "
+            f"when a highlight crosses a chunk boundary.\n{pacing_line}\n"
+        )
+        max_chars = cfg.curator_max_prompt_chars
+        instruction_cost = len(chunk_instruction.format(count=max(2, eff_request_max)))
+        if instruction_cost >= max_chars:
+            chunk_instruction = ""
+            instruction_cost = 0
+        # Leave room for transcript rows when source metadata or captions are large.
+        metadata_budget = max(0, max_chars - instruction_cost - 1000)
+        context_prefix = (
+            f"{meta_context[:metadata_budget - 2].rstrip()}\n\n"
+            if meta_context and metadata_budget > 2 else ""
+        )
+        chunk_budget = max_chars - instruction_cost - len(context_prefix)
+        chunks = build_overlapping_transcript_chunks(
+            transcript.segments,
+            max_chunk_chars=chunk_budget,
+            overlap_sec=min(max_clip_sec, 60.0),
+            overlap_max_chars=chunk_budget // 10,
+        )
 
         merged_raw_clips: list[dict[str, Any]] = []
         used_provider = "llm"
         used_model = "unknown"
         per_chunk_max = max(2, math.ceil(eff_request_max / len(chunks)))
-        for idx, seg_slice in enumerate(chunks, start=1):
-            sub_tx = TranscriptArtifact(
-                provider=transcript.provider,
-                language=transcript.language,
-                stage=transcript.stage,
-                segments=seg_slice,
-            )
-            sub_text = format_compact_transcript(
-                sub_tx, max_chars=cfg.curator_max_prompt_chars, meta=meta
-            )
-            sub_hint = compute_segment_density_hint(sub_tx, min_clip_sec, max_clip_sec)
-            sub_hint_line = f"{sub_hint}\n" if sub_hint else ""
-            context_prefix = f"{meta_context}\n\n" if meta_context else ""
-            user_prompt = (
-                f"{context_prefix}"
-                f"Part {idx}/{len(chunks)}: Curate up to {per_chunk_max} highlight clips "
-                f"(target ~{min_clip_sec:.0f}-{max_clip_sec:.0f}s each):\n{sub_hint_line}\n{sub_text}"
-            )
+        for chunk_text in chunks:
+            user_prompt = f"{context_prefix}{chunk_instruction.format(count=per_chunk_max)}{chunk_text}"
             chunk_resp = self.llm_router.generate_json(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,

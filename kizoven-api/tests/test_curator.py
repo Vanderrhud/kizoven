@@ -10,6 +10,7 @@ from app.blocks.base import BlockContext
 from app.blocks.curator import (
     LiveCuratorAdapter,
     _inspect_duration_compliance,
+    build_overlapping_transcript_chunks,
     build_system_prompt,
     compute_dynamic_clip_ranges,
     compute_segment_density_hint,
@@ -713,12 +714,13 @@ def test_resolve_clips_mixed_short_and_valid_tops_up_to_min_clips() -> None:
 
 
 def test_curator_triggers_single_repair_retry_when_initial_clips_too_short(tmp_path: Path) -> None:
+    # The short picks already close a sentence, so alignment leaves them for repair.
     segs = [
-        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast 1"),
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast 1."),
         TranscriptSegment(id="S002", start=15.0, end=42.0, text="Arc 1 tail"),
-        TranscriptSegment(id="S003", start=50.0, end=66.0, text="Fast 2"),
+        TranscriptSegment(id="S003", start=50.0, end=66.0, text="Fast 2."),
         TranscriptSegment(id="S004", start=66.0, end=95.0, text="Arc 2 tail"),
-        TranscriptSegment(id="S005", start=110.0, end=124.0, text="Fast 3"),
+        TranscriptSegment(id="S005", start=110.0, end=124.0, text="Fast 3."),
         TranscriptSegment(id="S006", start=124.0, end=158.0, text="Arc 3 tail"),
     ]
     tx = TranscriptArtifact(provider="deepgram", language="en", stage="word_precise", segments=segs)
@@ -840,7 +842,7 @@ def test_curator_supports_openai_compat_provider_and_sticky_failover_on_repair(
     tmp_path: Path,
 ) -> None:
     segs = [
-        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast intro"),
+        TranscriptSegment(id="S001", start=0.0, end=15.0, text="Fast intro."),
         TranscriptSegment(id="S002", start=15.0, end=45.0, text="Complete story 1"),
         TranscriptSegment(id="S003", start=55.0, end=95.0, text="Complete story 2"),
     ]
@@ -1149,3 +1151,213 @@ def test_curator_dynamic_clip_range_survives_job_config_model_dump_roundtrip(
     assert "between 2 and 3" in seen_prompts[0]
 
 
+def _chunk_sections(prompt: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: list[str] = []
+    for line in prompt.splitlines():
+        for section in ("LEADING NEIGHBOR CONTEXT", "PRIMARY CHUNK", "TRAILING NEIGHBOR CONTEXT"):
+            if line.startswith(f"=== {section} "):
+                current = sections.setdefault(section, [])
+                break
+        if line.startswith("[S"):
+            current.append(line)
+    return sections
+
+
+def test_transcript_chunks_bound_overlap_and_use_only_adjacent_segments() -> None:
+    segments = [
+        TranscriptSegment(id=f"S{idx:03}", start=idx * 2, end=idx * 2 + 1, text="Cerita continues.")
+        for idx in range(1, 61)
+    ]
+    assert build_overlapping_transcript_chunks(
+        [], max_chunk_chars=900, overlap_sec=3, overlap_max_chars=900
+    ) == []
+    for overlap_sec in (3, 60):
+        chunks = build_overlapping_transcript_chunks(
+            segments, max_chunk_chars=900, overlap_sec=overlap_sec, overlap_max_chars=900,
+        )
+        sections = [_chunk_sections(chunk) for chunk in chunks]
+        assert len(chunks) >= 3
+        assert all(len(chunk) <= 900 for chunk in chunks)
+        assert [
+            row.split("]")[0][1:] for part in sections for row in part["PRIMARY CHUNK"]
+        ] == [segment.id for segment in segments]
+        assert "LEADING NEIGHBOR CONTEXT" not in sections[0]
+        assert "TRAILING NEIGHBOR CONTEXT" not in sections[-1]
+        for previous, current, following in zip(sections, sections[1:], sections[2:]):
+            leading = current["LEADING NEIGHBOR CONTEXT"]
+            trailing = current["TRAILING NEIGHBOR CONTEXT"]
+            assert leading == previous["PRIMARY CHUNK"][-len(leading):]
+            assert trailing == following["PRIMARY CHUNK"][:len(trailing)]
+            assert sum(len(row) + 1 for row in leading + trailing) <= 180
+            if overlap_sec == 3:
+                assert len(leading) == len(trailing) == 1
+
+
+@pytest.mark.parametrize("budget", [0, 1, 32, 80, 200])
+def test_transcript_chunks_advance_past_oversized_segments(budget: int) -> None:
+    segments = [
+        TranscriptSegment(id=f"S{idx:03}", start=idx * 2, end=idx * 2 + 1, text="x" * 5000)
+        for idx in range(1, 4)
+    ]
+    chunks = build_overlapping_transcript_chunks(
+        segments, max_chunk_chars=budget, overlap_sec=60, overlap_max_chars=500,
+    )
+    assert len(chunks) == len(segments)
+    assert all(len(chunk) <= budget for chunk in chunks)
+    if budget >= 6:
+        assert all(f"[{segment.id}]" in chunk for segment, chunk in zip(segments, chunks))
+
+
+def test_curator_fallback_resolves_seam_crossing_pick_once() -> None:
+    segments = [
+        TranscriptSegment(
+            id=f"S{idx:03}", start=idx * 6, end=idx * 6 + 5,
+            text=f"Bagian {idx} " + "still part of this story " * 3 + "done.",
+        )
+        for idx in range(1, 41)
+    ]
+    transcript = TranscriptArtifact(
+        provider="deepgram", language="id", stage="word_precise", segments=segments,
+    )
+    prompts: list[str] = []
+    seam_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+        prompts.append(prompt)
+        chunks = _chunk_sections(prompt)
+        primary = chunks["PRIMARY CHUNK"]
+        clips = []
+        if len(prompts) == 1:
+            seam_ids.extend(
+                row.split("]")[0][1:]
+                for row in (primary[-1], chunks["TRAILING NEIGHBOR CONTEXT"][0])
+            )
+        if len(prompts) == 2:
+            assert chunks["LEADING NEIGHBOR CONTEXT"][-1].startswith(f"[{seam_ids[0]}]")
+            assert primary[0].startswith(f"[{seam_ids[1]}]")
+        if len(prompts) <= 2:
+            clips.append({
+                "title": f"Seam pick {len(prompts)}",
+                "virality_score": 90 + len(prompts),
+                "spans": [{"start_segment_id": seam_ids[0], "end_segment_id": seam_ids[-1]}],
+            })
+        if len(prompts) == 2:
+            clips.append({
+                "title": "Partial seam pick",
+                "virality_score": 80,
+                "spans": [{"start_segment_id": seam_ids[1], "end_segment_id": seam_ids[1]}],
+            })
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": json.dumps({"clips": clips})}]}}],
+        })
+
+    adapter = LiveCuratorAdapter(
+        settings_provider=lambda: Settings(
+            _env_file=None, gemini_api_key="gem_key", curator_max_prompt_chars=2000,
+        ),
+        http_client_factory=_make_client_factory(handler),
+    )
+    plan = adapter.curate_transcript(transcript, min_clip_sec=10, max_clip_sec=30, max_clips=3)
+    assert len(prompts) >= 3
+    assert all(f"=== PRIMARY CHUNK {index}/{len(prompts)} ===" in prompt
+               for index, prompt in enumerate(prompts, start=1))
+    assert all(len(prompt) <= 2000 for prompt in prompts)
+    assert len(plan.clips) == 1
+    assert plan.clips[0].title == "Seam pick 2"
+    assert plan.clips[0].segment_ids == seam_ids
+    assert plan.clips[0].end - plan.clips[0].start == 11
+
+
+@pytest.mark.parametrize(
+    ("rows", "pick", "expected", "max_clip_sec"),
+    [
+        # Extend by two segments to a complete Indonesian/English sentence.
+        ([(0, 10, "Ini works karena"), (10.1, 12, "the model needs"),
+          (12.2, 16, "lebih banyak context!”")], (0, 0), (0, 2), 20),
+        # The next segment ends at a natural pause or a speaker turn.
+        ([(0, 10, "This works karena"), (10.1, 14, "kita test dulu"),
+          (14.45, 18, "The unrelated topic")], (0, 0), (0, 1), 20),
+        ([(0, 10, "This works karena"), (10.1, 14, "kita test dulu"),
+          (14.1, 18, "Other speaker", "speaker_1")], (0, 0), (0, 1), 20),
+        # A dangling ender can bridge uncertain speaker labels.
+        ([(0, 10, "We looked for"), (10.1, 15, "jawaban baru.", None)], (0, 0), (0, 1), 20),
+        # Do not take an extension beyond the ceiling or one that fails to close a clause.
+        ([(0, 10, "Ini works karena"), (10.1, 12.1, "kita test dulu.")], (0, 0), (0, 0), 10),
+        ([(0, 10, "Ini works karena"), (10.1, 12, "the first step"),
+          (12.1, 14, "dan then we"), (14.1, 16, "finally finish.")], (0, 0), (0, 0), 20),
+        # Prefer a forward step if the rest of the clip meets its floor.
+        ([(0, 4, "We picked that"), (4.4, 8, "karena it works."),
+          (8.1, 20, "Here is the demo.")], (1, 2), (2, 2), 20),
+        # Back up when stepping forward would leave less than eight seconds.
+        ([(0, 4, "Ini jalan"), (4.4, 8, "but the rollout took time."),
+          (8.1, 15, "Here's why.")], (1, 2), (0, 2), 20),
+        # If both directions break duration guardrails, retain the original pick.
+        ([(0, 4, "Ini jalan"), (4.4, 8, "so it took time."),
+          (8.1, 15, "Here's why.")], (1, 2), (1, 2), 12),
+        # Terminal punctuation, a pause, and a speaker turn override connectors.
+        ([(0, 4, "Ini jalan."), (4.1, 15, "Tapi the result was unexpected.")],
+         (1, 1), (1, 1), 20),
+        ([(0, 4, "Ini jalan"), (4.45, 15, "But the result was unexpected and"),
+          (15.45, 20, "Another topic")], (1, 1), (1, 1), 20),
+        ([(0, 4, "Ini jalan"), (4.1, 15, "But the result matters and", "speaker_1"),
+          (15.1, 20, "Another topic")], (1, 1), (1, 1), 20),
+        # An unfinished prior segment is enough to indicate a tight mid-clause start.
+        ([(0, 4, "I found"), (4.34, 9, "the answer here."), (9.1, 20, "Ini hasilnya.")],
+         (1, 2), (2, 2), 20),
+        # Trim to the latest clean boundary if the floor permits it.
+        ([(0, 8, "Here is the setup."), (8.1, 11, "Ini lanjut karena"),
+          (11.1, 16, "we need more context.")], (0, 2), (0, 0), 10),
+        ([(0, 7, "Here is the setup."), (7.1, 11, "Ini lanjut karena"),
+          (11.1, 16, "we need more context.")], (0, 2), (0, 1), 10),
+    ],
+)
+def test_resolve_mixed_language_boundaries(rows, pick, expected, max_clip_sec) -> None:
+    segments = [
+        TranscriptSegment(
+            id=f"S{idx:03}", start=start, end=end, text=text,
+            speaker=speaker[0] if speaker else "speaker_0",
+        )
+        for idx, (start, end, text, *speaker) in enumerate(rows)
+    ]
+    transcript = TranscriptArtifact(
+        provider="deepgram", language="id", stage="word_precise", segments=segments,
+    )
+    plan = resolve_clips_from_llm_json(
+        {"clips": [{"start_segment_id": segments[pick[0]].id, "end_segment_id": segments[pick[1]].id}]},
+        transcript, provider="gemini", model="gemini-test", min_clip_sec=10, max_clip_sec=max_clip_sec,
+    )
+    clip = plan.clips[0]
+    assert clip.segment_ids == [seg.id for seg in segments[expected[0]:expected[1] + 1]]
+    assert clip.start == segments[expected[0]].start
+    assert clip.end == segments[expected[1]].end
+
+
+def test_boundary_extension_respects_total_duration_of_jump_cut_clip() -> None:
+    segments = [
+        TranscriptSegment(id="S001", start=0, end=12, text="This works selama"),
+        TranscriptSegment(id="S002", start=12.1, end=18, text="kita test dulu."),
+        TranscriptSegment(id="S003", start=40, end=50, text="Here's the payoff."),
+    ]
+    transcript = TranscriptArtifact(
+        provider="deepgram", language="id", stage="word_precise", segments=segments,
+    )
+    plan = resolve_clips_from_llm_json(
+        {"clips": [{"spans": [
+            {"start_segment_id": "S001", "end_segment_id": "S001"},
+            {"start_segment_id": "S003", "end_segment_id": "S003"},
+        ]}]},
+        transcript, provider="gemini", model="gemini-test", min_clip_sec=20, max_clip_sec=20,
+    )
+    assert [span.segment_ids for span in plan.clips[0].spans] == [["S001"], ["S003"]]
+    assert sum(span.end - span.start for span in plan.clips[0].spans) == 22
+
+
+def test_system_prompt_guides_mixed_indonesian_and_english_edits() -> None:
+    prompt = build_system_prompt(transcript_language="id")
+    assert "mixed Indonesian and English speech" in prompt
+    assert "clean hook at a sentence boundary, speech pause, or speaker turn" in prompt
+    assert "Close complete clauses even when STT punctuation is sparse" in prompt
+    assert "Preserve natural mixed-language phrasing in `title` and `hook` without forcing translation" in prompt
+    assert "within the requested output language" in build_system_prompt(output_language="English")
