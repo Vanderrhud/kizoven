@@ -447,15 +447,21 @@ class LiveReframerAdapter(BlockAdapter):
             self.yunet_model_path = e2b_model
 
         self._yunet: Any | None = None
-        if self.yunet_model_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
-            self._yunet = cv2.FaceDetectorYN.create(
-                str(self.yunet_model_path),
-                "",
-                (320, 320),
-                score_threshold=0.65,
-                nms_threshold=0.3,
-                top_k=10,
-            )
+        self._yunet_loaded: bool = False
+
+    def _get_yunet(self) -> Any | None:
+        if not self._yunet_loaded:
+            self._yunet_loaded = True
+            if self.yunet_model_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
+                self._yunet = cv2.FaceDetectorYN.create(
+                    str(self.yunet_model_path),
+                    "",
+                    (320, 320),
+                    score_threshold=0.65,
+                    nms_threshold=0.3,
+                    top_k=10,
+                )
+        return self._yunet
 
     def run(self, ctx: BlockContext) -> CropPlanArtifact:
         cfg = self.settings_provider()
@@ -675,13 +681,14 @@ class LiveReframerAdapter(BlockAdapter):
         return cuts
 
     def _detect_faces_360p(self, small_frame: np.ndarray) -> Any:
-        if self._yunet is None:
+        yunet = self._get_yunet()
+        if yunet is None:
             return None
         h, w = small_frame.shape[:2]
         if w <= 0 or h <= 0:
             return None
-        self._yunet.setInputSize((w, h))
-        _ret, detections = self._yunet.detect(small_frame)
+        yunet.setInputSize((w, h))
+        _ret, detections = yunet.detect(small_frame)
         return detections
 
     def _sample_shot_focal_center(

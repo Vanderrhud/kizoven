@@ -157,12 +157,22 @@ class _PostgresConnectionPool:
     def connection(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
         if self._native_pool is not None:
             with self._native_pool.connection() as conn:
-                with conn:
+                try:
                     yield conn
+                    if self._is_usable(conn):
+                        conn.commit()
+                except BaseException:
+                    if self._is_usable(conn):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    raise
             return
 
         self._slots.acquire()
         conn: psycopg.Connection[dict[str, Any]] | None = None
+        discard = False
         try:
             while not self._idle.empty():
                 candidate = self._idle.get_nowait()
@@ -177,24 +187,36 @@ class _PostgresConnectionPool:
             if conn is None:
                 conn = self._open_conn()
 
-            with conn:
+            try:
                 yield conn
-
-            if not self._closed and self._is_usable(conn):
-                self._idle.put(conn)
-            else:
+                if self._is_usable(conn):
+                    conn.commit()
+            except BaseException:
+                if self._is_usable(conn):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        discard = True
+                else:
+                    discard = True
+                raise
+        except BaseException:
+            if conn is not None and (discard or self._closed or not self._is_usable(conn)):
                 try:
                     conn.close()
                 except Exception:
                     pass
-        except Exception:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                conn = None
             raise
         finally:
+            if conn is not None:
+                if not discard and not self._closed and self._is_usable(conn):
+                    self._idle.put(conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
             self._slots.release()
 
     def close(self) -> None:

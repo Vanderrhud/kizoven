@@ -105,6 +105,8 @@ DATABASE_URL="${TEST_DSN:?Set TEST_DSN to the local autoclipper_test DSN}" \
 
 The local test run requires no R2 or E2B credentials. Tests can clear database tables, so use the disposable database only.
 
+During iterative changes, run only the affected test file(s) for fast feedback; run the full test suite before completing a wave or merging.
+
 **Frontend unit tests**
 
 Run the TypeScript `node:test` suites through `tsx` using `npx`.
