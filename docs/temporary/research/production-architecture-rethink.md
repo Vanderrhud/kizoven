@@ -114,6 +114,23 @@ This map tracks architectural items from the Codex blueprints (excluding UI rede
 | **Remaining** | Curator discovery quality upgrades | Neighboring context across long transcript chunks and tighter sentence/pause boundary alignment for mixed Indonesian + English speech are not built. |
 | **Remaining** | Cursor/limit pagination on Assets Library API (`GET /jobs`, `GET /clips`) | Endpoints still return full lists without pagination. |
 
+#### Recommended Wave Order & Branch Decision (Backend-First)
+
+- **Branch Decision — Multi-Tool Modular Split (`platform/*` vs. `tools/clipper`)**: Decide whether to place this *before* Wave A (clean multi-tool folder boundary before building new workflows, at the cost of upfront import refactoring) or *after* Wave C / when adding a second tool (fastest path to completing the two-engine Auto Clipper core first).
+- **Wave A — Two-Engine Core & Execution Isolation (Highest Priority)**:
+  1. Two-engine / two-workflow split (independent per-clip export queue jobs with per-clip retry/state/billing receipts).
+  2. Separate entity state machines (immutable `Source`, frozen `Clip Revision` snapshot on export confirmation, per-clip `Export Receipt`).
+  3. Separate worker process entrypoint from HTTP API + cross-process durable SSE events (PostgreSQL event cursor or `LISTEN/NOTIFY`).
+- **Wave B — Media Preview Delivery & Discovery Quality**:
+  4. Playable draft preview pipeline (lightweight candidate video slices after Curator, before export payment).
+  5. Split media delivery (anonymous playback grants with verified HTTP `206 Range` + auto-renewal vs. attachment downloads).
+  6. Curator discovery quality upgrades (neighboring chunk context and tighter sentence/pause alignment for mixed Indonesian + English speech).
+- **Wave C — Scale Hardening & Media Engine Precision**:
+  7. Resumable/chunked upload pipeline with staging-to-immutable verification.
+  8. E2B worker direct manifest publication (`sandbox_worker.py`, replacing `mtime`/`size` scan).
+  9. Media engine precision (`90,000 ticks/s` integer timeline, pinned identical font binaries, sequential low-res Reframer proxy, crop-track reuse for text-only rerenders).
+  10. Cursor/limit pagination for `GET /jobs` and `GET /clips`.
+
 ## Conclusion
 
 All reconstruction decisions have been audited against founder rulings (`2026-12-20`): `D-012` is moved to Inactive, and `D-013` in [DECISIONS.md](../../static/DECISIONS.md) is the clean active baseline alongside `D-011` and [PRODUCT.md](../../living/PRODUCT.md). Rejected AI assumptions (strict `60m / 1 GiB / 1 active / 3 per day` intake caps, Auto-Export `3 of 5` cap, Quick-Fix `±3s` trim cap, and hard `max_clips = 5` default forcing) are explicitly struck from active scope, and deferred lifecycle/pricing policies (72-hour automatic deletion, `no_matches` free outcome, commercial rates, V1 exclusion removals, and auto-retry lease policy) are marked as parked. Active behavioral contracts for the core 6-block stabilization live in OpenSpec (`reconstruct-6block-core`).
