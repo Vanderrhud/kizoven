@@ -277,6 +277,9 @@ def test_health_blocks_and_job_lifecycle(tmp_path: Path) -> None:
         sse_res = client.get(f"/api/jobs/{job_id}/events?once=true")
         assert sse_res.status_code == 200
         assert "event: job_update" in sse_res.text
+        latest_event_id = app.state.repo.get_latest_job_event_id(job_id)
+        assert latest_event_id > 0
+        assert sse_res.text.startswith(f"id: {latest_event_id}\n")
 
         deleted = client.delete(f"/api/jobs/{job_id}")
         assert deleted.status_code == 200
@@ -783,6 +786,7 @@ def test_heatmap_peak_and_reason_persisted_in_job_clips(tmp_path: Path) -> None:
 
 def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
     import httpx
@@ -1156,26 +1160,23 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
                 rr2 = await client.post(f"/api/jobs/{job_id}/clips/clip_01/rerender")
                 assert rr2.status_code == 202
 
-                async def _release_soon():
-                    try:
-                        subs = getattr(app.state.runner, "_subscribers", None)
-                        if isinstance(subs, dict):
-                            for _ in range(100):
-                                if subs.get(job_id):
-                                    break
-                                await asyncio.sleep(0.01)
-                        await asyncio.sleep(0.05)
-                    finally:
-                        gate2.set()
+                orig_list_events = app.state.repo.list_job_events
+                loop = asyncio.get_running_loop()
 
-                releaser = asyncio.create_task(_release_soon())
+                def release_after_initial_frame(jid: str, after_id: int):
+                    rows = orig_list_events(jid, after_id)
+                    if not gate2.is_set():
+                        loop.call_soon_threadsafe(gate2.set)
+                    return rows
+
                 sse_events = []
-                async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream_res:
-                    assert stream_res.status_code == 200
-                    async for line in stream_res.aiter_lines():
-                        if line.startswith("data: "):
-                            sse_events.append(line[6:])
-                await releaser
+                with monkeypatch.context() as patch:
+                    patch.setattr(app.state.repo, "list_job_events", release_after_initial_frame)
+                    async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream_res:
+                        assert stream_res.status_code == 200
+                        async for line in stream_res.aiter_lines():
+                            if line.startswith("data: "):
+                                sse_events.append(line[6:])
                 assert len(sse_events) >= 2
                 assert _has_rendering_clips(__import__("json").loads(sse_events[0])) is True
                 assert _has_rendering_clips(__import__("json").loads(sse_events[-1])) is False

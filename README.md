@@ -88,6 +88,12 @@ Ensure PostgreSQL is available and the configured database exists. Run each comp
 | App | `npm run dev` | 3011 |
 | Web | `npm run dev` | 3012 |
 
+The API runs the queue worker by default. For a split deployment, start the API with
+`EMBEDDED_WORKER=false` and run `python -m app.worker` from `kizoven-api/` with the same
+PostgreSQL and storage settings. For local storage, use the same jobs directory in both
+processes. Use `python -m app.worker --once` to run recovery, dispatch one pass, and wait
+for the dispatched jobs to finish.
+
 Run `npm run build` from each of `kizoven-app/` and `kizoven-web/` to create its production build.
 
 ## Testing

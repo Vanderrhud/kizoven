@@ -38,7 +38,9 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 2. The backend creates a job and dispatches it through the PostgreSQL-leased processing queue. Active executions acquire a lease token with an expiration window, renew it via periodic heartbeats, and stage artifacts per attempt so stale or expired workers cannot publish over a newer attempt. Recovery fails and refunds only jobs whose lease has expired.
 3. The processing pipeline executes six modular blocks: Ingestor (sealing the selected audio track identity for downstream fetch), Transcriber, Curator, Clip Fetcher (honoring the locked audio track and reusing buffered raw clips on inward trims), Reframer, and Renderer (verifying audio streams and publishing each rendered clip independently into `06_render_manifest.json`).
 4. Auto Mode executes the complete pipeline by default. Review Mode pauses after curation for user selection and optional draft clip edits before rendering. Draft and rendered clip overrides persist in PostgreSQL with optimistic concurrency revision tokens (`expected_head_revision_id`), and editor word ranges share the same boundary-intersection logic as the renderer.
-5. The workspace receives job updates through Server-Sent Events and retrieves generated clips and artifacts through the API.
+5. The API streams authorized job snapshots from PostgreSQL `job_events`. SSE clients resume with `Last-Event-ID` or `after_event_id` and retrieve generated clips and artifacts through the API.
+
+With `EMBEDDED_WORKER=false`, the API enqueues background work and the standalone worker claims it, reconciles stale leases, and sweeps durable media cleanup. PostgreSQL `LISTEN/NOTIFY` wakes the worker and SSE readers through one shared listener per process, with polling during listener outages. [Split deployment commands](../../README.md#4-run)
 
 ### Assets Library
 

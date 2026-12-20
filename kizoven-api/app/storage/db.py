@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import queue
 import threading
@@ -10,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
+from weakref import WeakValueDictionary
 
 import psycopg
 from psycopg.rows import dict_row
@@ -119,6 +121,87 @@ def _parse_json_obj(raw: Any, default: Any) -> Any:
         except Exception:
             pass
     return default
+
+
+JOB_EVENTS_CHANNEL = "kizoven_job_events"
+JOB_QUEUE_CHANNEL = "kizoven_job_queue"
+
+
+class PostgresNotificationHub:
+    """Share one dedicated LISTEN connection among active waiters for this database."""
+
+    _hubs: WeakValueDictionary[str, PostgresNotificationHub] = WeakValueDictionary()
+    _hubs_lock = threading.Lock()
+
+    @classmethod
+    def for_database(cls, dsn: str) -> PostgresNotificationHub:
+        with cls._hubs_lock:
+            hub = cls._hubs.get(dsn)
+            if hub is None:
+                hub = cls(dsn)
+                cls._hubs[dsn] = hub
+            return hub
+
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._condition = threading.Condition()
+        self._waiters: dict[asyncio.Event, tuple[asyncio.AbstractEventLoop, str, str | None]] = {}
+        self._thread: threading.Thread | None = None
+
+    @contextmanager
+    def watch(self, channel: str, job_id: str | None = None) -> Iterator[asyncio.Event]:
+        wake = asyncio.Event()
+        with self._condition:
+            self._waiters[wake] = (asyncio.get_running_loop(), channel, job_id)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._listen, daemon=True)
+                self._thread.start()
+        try:
+            yield wake
+        finally:
+            with self._condition:
+                self._waiters.pop(wake)
+                self._condition.notify_all()
+
+    def _wake(self, channel: str | None = None, job_id: str | None = None) -> None:
+        with self._condition:
+            for wake, (loop, watched_channel, watched_job) in self._waiters.items():
+                if channel is not None and (
+                    watched_channel != channel or (watched_job is not None and watched_job != job_id)
+                ):
+                    continue
+                try:
+                    loop.call_soon_threadsafe(wake.set)
+                except RuntimeError:
+                    # The request's event loop may have closed during shutdown.
+                    pass
+
+    def _listen(self) -> None:
+        while True:
+            with self._condition:
+                if not self._waiters:
+                    self._thread = None
+                    return
+            try:
+                with psycopg.connect(self._dsn, autocommit=True, connect_timeout=3) as conn:
+                    conn.execute("LISTEN kizoven_job_events")
+                    conn.execute("LISTEN kizoven_job_queue")
+                    # Recheck committed data after connecting or reconnecting.
+                    self._wake()
+                    while True:
+                        with self._condition:
+                            if not self._waiters:
+                                break
+                        for notice in conn.notifies(timeout=0.5):
+                            job_id = notice.payload
+                            if notice.channel == JOB_EVENTS_CHANNEL:
+                                job_id = job_id.rpartition(":")[0]
+                            self._wake(notice.channel, job_id)
+            except psycopg.Error:
+                # Consumers poll independently while LISTEN is unavailable.
+                with self._condition:
+                    if self._waiters:
+                        self._condition.wait(timeout=0.5)
 
 
 class _PostgresConnectionPool:
@@ -260,6 +343,7 @@ class JobRepository:
             self.database_url, min_size=self.pool_min, max_size=self.pool_max
         )
         self.billing: BillingStore | None = None
+        self.notifications = PostgresNotificationHub.for_database(self.database_url)
         self.init_db()
 
     def close(self) -> None:
@@ -272,7 +356,7 @@ class JobRepository:
             yield conn
 
     def init_db(self) -> None:
-        """Create `jobs`, `job_blocks`, `job_queue`, `job_clips` tables and indexes if they do not exist."""
+        """Create and upgrade the job persistence schema."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -349,6 +433,20 @@ class JobRepository:
             )
             conn.execute(
                 "ALTER TABLE job_blocks ADD COLUMN IF NOT EXISTS duration_ms INTEGER;"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_events (
+                    event_id BIGSERIAL PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    event_type TEXT NOT NULL DEFAULT 'job_update',
+                    payload JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_events_job_id_event_id ON job_events (job_id, event_id)"
             )
             conn.execute(
                 """
@@ -1780,6 +1878,7 @@ class JobRepository:
         *,
         completed_charges: Callable[[str], set[str]] | None = None,
         batch_size: int = 200,
+        on_recovered: Callable[[str], object] | None = None,
     ) -> int:
         """Recover expired-lease and legacy unleased orphaned jobs without touching active leases."""
         now = _utc_now()
@@ -1890,7 +1989,10 @@ class JobRepository:
                     elif blocks.rowcount:
                         pass
                     self._settle_orphaned_billing(conn, job_id, completed_charges)
-            return len(recovered_ids)
+        if on_recovered is not None:
+            for job_id in sorted(recovered_ids):
+                on_recovered(job_id)
+        return len(recovered_ids)
 
     def reconcile_stale_jobs(
         self,
@@ -2031,6 +2133,47 @@ class JobRepository:
                         reconciled.append(jid)
         return reconciled
 
+    def append_job_event(
+        self, job_id: str, payload: dict[str, Any], *, event_type: str = "job_update"
+    ) -> int | None:
+        """Append and notify on commit, or return None if the job was deleted."""
+        with self._connect() as conn:
+            # Serialize allocation and commit per job so replay cannot skip an older ID.
+            job = conn.execute(
+                "SELECT job_id FROM jobs WHERE job_id = %s FOR NO KEY UPDATE", (job_id,)
+            ).fetchone()
+            if job is None:
+                return None
+            row = conn.execute(
+                """
+                INSERT INTO job_events (job_id, event_type, payload)
+                VALUES (%s, %s, %s) RETURNING event_id
+                """,
+                (job_id, event_type, Jsonb(payload)),
+            ).fetchone()
+            assert row is not None
+            event_id = row["event_id"]
+            conn.execute("SELECT pg_notify(%s, %s)", (JOB_EVENTS_CHANNEL, f"{job_id}:{event_id}"))
+            return event_id
+
+    def list_job_events(self, job_id: str, after_event_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT event_id, event_type, payload FROM job_events
+                WHERE job_id = %s AND event_id > %s ORDER BY event_id
+                """,
+                (job_id, after_event_id),
+            ).fetchall()
+
+    def get_latest_job_event_id(self, job_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(event_id) AS event_id FROM job_events WHERE job_id = %s", (job_id,)
+            ).fetchone()
+            assert row is not None
+            return row["event_id"] or 0
+
     def enqueue_job(
         self,
         job_id: str,
@@ -2098,6 +2241,7 @@ class JobRepository:
             """,
             (queue_id, job_id, action, now, now, now),
         )
+        conn.execute("SELECT pg_notify(%s, %s)", (JOB_QUEUE_CHANNEL, job_id))
         if not should_preserve:
             conn.execute(
                 "UPDATE jobs SET status = 'queued', updated_at = %s WHERE job_id = %s AND status != 'running'",

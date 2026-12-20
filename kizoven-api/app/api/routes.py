@@ -59,6 +59,7 @@ from app.orchestrator.runner import (
     WorkerBusyError,
 )
 from app.storage.db import (
+    JOB_EVENTS_CHANNEL,
     ClipRecordNotFoundError,
     JobActiveError,
     JobRecordNotFoundError,
@@ -542,52 +543,88 @@ async def job_events(
     request: Request,
     once: bool = Query(default=False),
     current_user: AuthenticatedUser = Depends(get_current_user),
+    after_event_id: str | None = None,
 ) -> StreamingResponse:
     """Stream real-time Server-Sent Events (`text/event-stream`) for `job_id`."""
     runner = _get_runner(request)
-    _require_owned_job(runner.repo, job_id, current_user)
+    repo = runner.repo
+    _require_owned_job(repo, job_id, current_user)
+    raw_cursor = after_event_id if after_event_id is not None else request.headers.get("Last-Event-ID", "")
+    try:
+        requested_cursor = min(int(raw_cursor), 2**63 - 1) if raw_cursor.isascii() and raw_cursor.isdecimal() else 0
+    except ValueError:
+        requested_cursor = 0
 
     def authorized() -> bool:
         try:
-            with runner.repo.locked_job(job_id, user_id=current_user.user_id) as (conn, _job):
+            with repo.locked_job(job_id, user_id=current_user.user_id) as (conn, _job):
                 return session_is_current(request, conn, current_user.user_id)
         except JobRecordNotFoundError:
             return False
 
+    def current_snapshot() -> tuple[int, dict[str, Any] | None]:
+        latest = repo.get_latest_job_event_id(job_id)
+        job = repo.get_job_for_user(job_id, current_user.user_id)
+        return latest, runner.enrich_job(job) if job is not None else None
+
+    def frame(event_id: int, event_type: str, payload: dict[str, Any]) -> str:
+        event_id_line = f"id: {event_id}\n" if event_id else ""
+        return f"{event_id_line}event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+
     async def event_generator() -> AsyncIterator[str]:
-        q = runner.subscribe(job_id)
-        try:
-            job = runner.repo.get_job_for_user(job_id, current_user.user_id)
-            if job is None:
-                return
-            initial = runner.enrich_job(job)
-            if not authorized():
-                return
-            yield f"event: job_update\ndata: {json.dumps(initial)}\n\n"
-            if once or (
-                initial.get("status") in TERMINAL_JOB_STATUSES
-                and not _has_rendering_clips(initial)
-            ):
-                return
+        cursor = requested_cursor
+        poll_interval = request.app.state.settings.sse_poll_interval_sec
+        loop = asyncio.get_running_loop()
+        heartbeat_at = loop.time() + 15.0
+        with repo.notifications.watch(JOB_EVENTS_CHANNEL, job_id) as wake:
+            if not cursor:
+                cursor, initial = await run_in_threadpool(current_snapshot)
+                if initial is None or not await run_in_threadpool(authorized):
+                    return
+                yield frame(cursor, "job_update", initial)
+                if once or (
+                    initial.get("status") in TERMINAL_JOB_STATUSES and not _has_rendering_clips(initial)
+                ):
+                    return
+
             while True:
                 if await request.is_disconnected():
-                    break
-                try:
-                    snapshot = await asyncio.wait_for(q.get(), timeout=15.0)
-                    if not authorized():
-                        break
-                    yield f"event: job_update\ndata: {json.dumps(snapshot)}\n\n"
-                    if (
-                        snapshot.get("status") in TERMINAL_JOB_STATUSES
-                        or snapshot.get("status") == "awaiting_selection"
-                    ) and not _has_rendering_clips(snapshot):
-                        break
-                except asyncio.TimeoutError:
-                    if not authorized():
-                        break
+                    return
+                # Clear before reading so a concurrent commit either appears in
+                # this query or leaves a wake-up pending for the next one.
+                wake.clear()
+                events = await run_in_threadpool(repo.list_job_events, job_id, cursor)
+                if events:
+                    for event in events:
+                        if not await run_in_threadpool(authorized):
+                            return
+                        cursor = event["event_id"]
+                        yield frame(cursor, event["event_type"], event["payload"])
+                    latest = events[-1]["payload"]
+                    if once or (
+                        (latest.get("status") in TERMINAL_JOB_STATUSES or latest.get("status") == "awaiting_selection")
+                        and not _has_rendering_clips(latest)
+                    ):
+                        return
+                    heartbeat_at = loop.time() + 15.0
+                    continue
+
+                if once:
+                    latest_id, snapshot = await run_in_threadpool(current_snapshot)
+                    if snapshot is not None and await run_in_threadpool(authorized):
+                        yield frame(latest_id, "job_update", snapshot)
+                    return
+
+                if not await run_in_threadpool(authorized):
+                    return
+                now = loop.time()
+                if now >= heartbeat_at:
                     yield ": heartbeat\n\n"
-        finally:
-            runner.unsubscribe(job_id, q)
+                    heartbeat_at = loop.time() + 15.0
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=min(poll_interval, heartbeat_at - now))
+                except TimeoutError:
+                    pass
 
     return StreamingResponse(
         event_generator(),

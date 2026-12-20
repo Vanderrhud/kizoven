@@ -14,8 +14,11 @@ from psycopg import sql
 from app.auth.store import AuthRepository
 from app.billing.store import BillingStore
 from app.blocks.stubs import create_default_registry
+from app.config import Settings
 from app.contracts.schemas import JobConfig
 from app.storage.db import (
+    JOB_EVENTS_CHANNEL,
+    JOB_QUEUE_CHANNEL,
     ClipRecordNotFoundError,
     JobActiveError,
     JobLeaseLostError,
@@ -31,6 +34,61 @@ TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autocli
 def test_repository_rejects_non_postgres_url() -> None:
     with pytest.raises(ValueError):
         JobRepository(database_url="sqlite:///legacy.db")
+
+
+def test_worker_and_sse_settings(monkeypatch):
+    for name in ("EMBEDDED_WORKER", "WORKER_POLL_INTERVAL_SEC", "SSE_POLL_INTERVAL_SEC"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None)
+    assert (defaults.embedded_worker, defaults.worker_poll_interval_sec, defaults.sse_poll_interval_sec) == (
+        True, 1.0, 0.5
+    )
+
+    monkeypatch.setenv("EMBEDDED_WORKER", "false")
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_SEC", "2.25")
+    monkeypatch.setenv("SSE_POLL_INTERVAL_SEC", "1.25")
+    settings = Settings(_env_file=None)
+    assert (settings.embedded_worker, settings.worker_poll_interval_sec, settings.sse_poll_interval_sec) == (
+        False, 2.25, 1.25
+    )
+
+
+def test_durable_events_order_notifications_and_cascade(atomic_job):
+    repo, job_id = atomic_job
+    other = f"job_{uuid4().hex}"
+    repo.create_job(
+        job_id=other, source_type="uploaded_media", source_uri="other.mp4",
+        title="Other Job", block_defaults=[],
+    )
+    try:
+        with psycopg.connect(TEST_POSTGRES_URL, autocommit=True) as listener:
+            listener.execute("LISTEN kizoven_job_queue")
+            listener.execute("LISTEN kizoven_job_events")
+            assert repo.get_latest_job_event_id(job_id) == 0
+            queued = repo.enqueue_job(job_id)
+            assert repo.enqueue_job(job_id) == queued
+            first_id = repo.append_job_event(job_id, {"status": "queued"})
+            other_id = repo.append_job_event(other, {"status": "created"})
+            second_id = repo.append_job_event(job_id, {"status": "running"})
+            assert first_id < other_id < second_id
+            notices = list(listener.notifies(timeout=2.0, stop_after=4))
+            assert [(n.channel, n.payload) for n in notices] == [
+                (JOB_QUEUE_CHANNEL, job_id),
+                (JOB_EVENTS_CHANNEL, f"{job_id}:{first_id}"),
+                (JOB_EVENTS_CHANNEL, f"{other}:{other_id}"),
+                (JOB_EVENTS_CHANNEL, f"{job_id}:{second_id}"),
+            ]
+        assert repo.get_latest_job_event_id(job_id) == second_id
+        assert [row["event_id"] for row in repo.list_job_events(job_id, 0)] == [first_id, second_id]
+        assert repo.list_job_events(job_id, first_id) == [
+            {"event_id": second_id, "event_type": "job_update", "payload": {"status": "running"}}
+        ]
+        assert repo.delete_job(job_id)
+        assert repo.list_job_events(job_id, 0) == []
+        assert repo.append_job_event(job_id, {}) is None
+        assert repo.get_latest_job_event_id(other) == other_id
+    finally:
+        repo.delete_job(other)
 
 
 def test_postgres_repository_pool_indexes_user_isolation_and_job_clips() -> None:

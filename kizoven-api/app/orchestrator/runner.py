@@ -89,12 +89,14 @@ class JobRunner:
         stale_after_sec: int = 1020,
         billing: BillingStore | None = None,
         settings: Settings | None = None,
+        embedded_worker: bool = True,
     ) -> None:
         self.repo = repo
         self.billing = billing
         if billing is not None:
             self.repo.billing = billing
         self.settings = settings
+        self.embedded_worker = embedded_worker
         self.registry = registry
         self.jobs_dir = Path(jobs_dir)
         self.storage = storage or LocalStorageAdapter(self.jobs_dir)
@@ -365,6 +367,8 @@ class JobRunner:
         if job is None:
             return None
         snapshot = self.enrich_job(job)
+        if self.repo.append_job_event(job_id, snapshot) is None:
+            return None
         with self._subscribers_lock:
             subscribers = list(self._subscribers.get(job_id, {}).items())
         try:
@@ -387,6 +391,7 @@ class JobRunner:
         return self.repo.recover_orphaned_jobs(
             "Interrupted by server restart",
             completed_charges=self._completed_charges if self.billing is not None else None,
+            on_recovered=self._broadcast,
         )
 
     def _check_credit_preflight(
@@ -733,6 +738,8 @@ class JobRunner:
         return job is not None and job.get("status") == "cancelled"
 
     def _ensure_dispatcher_awake(self) -> None:
+        if not self.embedded_worker:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -762,6 +769,11 @@ class JobRunner:
         return on_compute_enter, on_slot_release
 
     async def drain_queue_once(self) -> int:
+        if not self.embedded_worker:
+            return 0
+        return await self.worker_drain_once()
+
+    async def worker_drain_once(self, *, on_slot_available: Callable[[], None] | None = None) -> int:
         """Claim and execute queued items up to `compute.max_sandboxes` concurrency."""
         dispatched = 0
         while self._occupied_slots < self.compute.max_sandboxes:
@@ -787,8 +799,19 @@ class JobRunner:
             self._active_tasks.add(task)
             task.add_done_callback(self._active_tasks.discard)
             task.add_done_callback(on_slot_release)
+            if on_slot_available is not None:
+                task.add_done_callback(lambda _: on_slot_available())
             dispatched += 1
         return dispatched
+
+    async def wait_for_dispatched_tasks(self, *, grace_sec: float | None = None) -> None:
+        tasks = tuple(self._active_tasks)
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=grace_sec)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _process_queue_item(
         self,
@@ -860,6 +883,7 @@ class JobRunner:
                             if self.billing is not None and not action.startswith("rerender_clip:"):
                                 self.repo.cancel_job(job_id, completed_charges=self._completed_charges)
                             _complete_queue("cancelled")
+                            self._broadcast(job_id)
                         raise
                     except Exception as exc:
                         if self._is_lease_lost(job_id):

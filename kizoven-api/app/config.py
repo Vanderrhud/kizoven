@@ -1,9 +1,9 @@
 """Application configuration loaded from environment variables / .env."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import PositiveInt, field_validator
+from pydantic import Field, PositiveInt, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper"
@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     db_pool_max: int = 10
     job_lease_ttl_sec: int = 120
     job_lease_heartbeat_sec: int = 30
+    embedded_worker: bool = True
+    worker_poll_interval_sec: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    sse_poll_interval_sec: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 0.5
 
     # ComputeAdapter configuration (local host or E2B Sandbox 1 Job = 1 Sandbox)
     compute_backend: Literal["local", "e2b"] = "local"
