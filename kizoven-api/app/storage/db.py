@@ -44,6 +44,10 @@ class JobRecordNotFoundError(KeyError):
     """The job row no longer exists."""
 
 
+class UploadSessionNotFoundError(KeyError):
+    """The upload session does not belong to the job."""
+
+
 class ClipRecordNotFoundError(KeyError):
     """The clip has no persisted row."""
 
@@ -463,6 +467,35 @@ class JobRepository:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS upload_sessions (
+                    upload_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    staging_key TEXT NOT NULL,
+                    target_source_uri TEXT NOT NULL,
+                    r2_multipart_upload_id TEXT,
+                    expected_size_bytes BIGINT NOT NULL,
+                    expected_sha256 TEXT,
+                    chunk_size_bytes INTEGER NOT NULL,
+                    total_parts INTEGER NOT NULL,
+                    uploaded_parts JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    status TEXT NOT NULL,
+                    verified_size_bytes BIGINT,
+                    verified_sha256 TEXT,
+                    sealed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    size_overflow JSONB NOT NULL DEFAULT '{}'::jsonb
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_upload_sessions_job_status ON upload_sessions (job_id, status)"
+            )
+            conn.execute(
+                """
                 DO $$
                 BEGIN
                     ALTER TABLE jobs
@@ -677,6 +710,16 @@ class JobRepository:
 
             conn.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS r2_put_expires_at TIMESTAMPTZ")
             conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS r2_legacy_put_targets JSONB"
+            )
+            conn.execute(
+                """
+                UPDATE jobs SET r2_legacy_put_targets = '[null]'::jsonb
+                WHERE r2_legacy_put_targets IS NULL AND r2_put_expires_at IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM upload_sessions WHERE upload_sessions.job_id = jobs.job_id)
+                """
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS media_cleanup_rollout (
                     singleton BOOLEAN PRIMARY KEY CHECK (singleton),
@@ -723,15 +766,212 @@ class JobRepository:
             yield conn, self._lock_job(conn, job_id, user_id=user_id)
 
     @staticmethod
-    def record_put_grant(conn: Connection, job_id: str, expires_sec: int) -> None:
+    def record_put_grant(
+        conn: Connection, job_id: str, expires_sec: int, *, legacy_target: str | None = None
+    ) -> None:
         conn.execute(
             """
-            UPDATE jobs SET r2_put_expires_at = GREATEST(
-                r2_put_expires_at, clock_timestamp() + %s * INTERVAL '1 second'
-            ) WHERE job_id = %s
+            UPDATE jobs SET
+                r2_put_expires_at = GREATEST(r2_put_expires_at, put_grant.expires_at),
+                r2_legacy_put_targets = CASE
+                    WHEN %(target)s::text IS NULL OR r2_legacy_put_targets ? %(target)s::text
+                        THEN r2_legacy_put_targets
+                    ELSE COALESCE(r2_legacy_put_targets, '[]'::jsonb)
+                        || jsonb_build_array(%(target)s::text) END
+            FROM (SELECT clock_timestamp() + %(seconds)s * INTERVAL '1 second' AS expires_at) put_grant
+            WHERE job_id = %(job)s
             """,
-            (expires_sec, job_id),
+            {"target": legacy_target, "seconds": expires_sec, "job": job_id},
         )
+
+    @staticmethod
+    def try_lock_out_legacy_upload(conn: Connection, job_id: str) -> bool:
+        row = conn.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('legacy-upload:' || %s::text, 0)) AS acquired",
+            (job_id,),
+        ).fetchone()
+        return bool(row and row["acquired"])
+
+    @contextmanager
+    def legacy_local_upload(self, job_id: str, *, user_id: str) -> Iterator[tuple[Connection, dict[str, Any]]]:
+        """Keep legacy filesystem writes fenced across API processes without holding the job row."""
+        with self._connect() as conn:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended('legacy-upload:' || %s::text, 0))",
+                (job_id,),
+            )
+            job = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = %s AND user_id = %s", (job_id, user_id)
+            ).fetchone()
+            if job is None:
+                raise JobRecordNotFoundError(f"Job not found: {job_id}")
+            yield conn, job
+
+    @staticmethod
+    def _upload_receipt(row: dict[str, Any]) -> dict[str, Any]:
+        row = dict(row)
+        row.update(row.pop("size_overflow"))
+        parts = row["uploaded_parts"]
+        return {
+            **row,
+            "missing_parts": [
+                number for number in range(1, row["total_parts"] + 1) if str(number) not in parts
+            ],
+        }
+
+    def create_upload_session(
+        self, *, job_id: str, upload_id: str, user_id: str, filename: str, backend: str,
+        staging_key: str, target_source_uri: str, expected_size_bytes: int,
+        chunk_size_bytes: int, total_parts: int, expected_sha256: str | None = None,
+        r2_multipart_upload_id: str | None = None, conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        """Create one active session under the parent lock, which callers may already hold."""
+        scope = self.locked_job(job_id, user_id=user_id) if conn is None else nullcontext((conn, None))
+        with scope as (tx, _job):
+            if self.has_unsealed_upload_session(job_id, tx) or self.has_sealed_upload_session(job_id, tx):
+                raise JobStateConflictError("Job already has an active or sealed upload session")
+            if backend == "local" and not self.try_lock_out_legacy_upload(tx, job_id):
+                raise JobStateConflictError("A legacy local upload is in progress")
+            now = _utc_now()
+            # Keep the session columns' native integer types and retain larger client values exactly.
+            overflow = {}
+            if chunk_size_bytes > 2**31 - 1:
+                overflow["chunk_size_bytes"], chunk_size_bytes = chunk_size_bytes, 2**31 - 1
+            if expected_size_bytes > 2**63 - 1:
+                overflow["expected_size_bytes"], expected_size_bytes = expected_size_bytes, 2**63 - 1
+            row = tx.execute(
+                """
+                INSERT INTO upload_sessions (
+                    job_id, upload_id, user_id, filename, backend, staging_key, target_source_uri,
+                    r2_multipart_upload_id, expected_size_bytes, expected_sha256, chunk_size_bytes,
+                    total_parts, status, created_at, updated_at, size_overflow
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'uploading', %s, %s, %s)
+                RETURNING *
+                """,
+                (job_id, upload_id, user_id, filename, backend, staging_key, target_source_uri,
+                 r2_multipart_upload_id, expected_size_bytes, expected_sha256, chunk_size_bytes,
+                 total_parts, now, now, Jsonb(overflow)),
+            ).fetchone()
+            assert row is not None
+            return self._upload_receipt(row)
+
+    def get_upload_session(
+        self, job_id: str, upload_id: str, *, user_id: str | None = None,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        with (self._connect() if conn is None else nullcontext(conn)) as tx:
+            row = tx.execute(
+                """
+                SELECT * FROM upload_sessions WHERE job_id = %s AND upload_id = %s
+                    AND (%s::text IS NULL OR user_id = %s)
+                """,
+                (job_id, upload_id, user_id, user_id),
+            ).fetchone()
+            return self._upload_receipt(row) if row is not None else None
+
+    def record_upload_part(
+        self, conn: Connection, job_id: str, upload_id: str, *,
+        part_number: int, size_bytes: int, etag: str, sha256: str | None = None,
+    ) -> dict[str, Any]:
+        return self.record_upload_parts(conn, job_id, upload_id, {
+            str(part_number): {"size_bytes": size_bytes, "etag": etag, "sha256": sha256}
+        })
+
+    def record_upload_parts(
+        self, conn: Connection, job_id: str, upload_id: str, parts: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            """
+            UPDATE upload_sessions SET uploaded_parts = uploaded_parts || %(parts)s,
+                updated_at = CASE WHEN uploaded_parts @> %(parts)s THEN updated_at ELSE %(now)s END
+            WHERE job_id = %(job)s AND upload_id = %(id)s AND status = 'uploading' RETURNING *
+            """,
+            {"parts": Jsonb(parts), "now": _utc_now(), "job": job_id, "id": upload_id},
+        ).fetchone()
+        if row is None:
+            raise JobStateConflictError("Upload session is not uploading")
+        return self._upload_receipt(row)
+
+    def seal_upload_session(
+        self, conn: Connection, job_id: str, upload_id: str, *,
+        verified_size_bytes: int, verified_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        overflow = {}
+        if verified_size_bytes > 2**63 - 1:
+            overflow["verified_size_bytes"], verified_size_bytes = verified_size_bytes, 2**63 - 1
+        session = conn.execute(
+            """
+            UPDATE upload_sessions SET status = 'sealed', sealed_at = %(now)s, updated_at = %(now)s,
+                verified_size_bytes = %(size)s, verified_sha256 = %(sha)s,
+                size_overflow = size_overflow || %(overflow)s
+            WHERE job_id = %(job)s AND upload_id = %(id)s AND status = 'uploading' RETURNING *
+            """,
+            {"now": now, "size": verified_size_bytes, "sha": verified_sha256,
+             "overflow": Jsonb(overflow), "job": job_id, "id": upload_id},
+        ).fetchone()
+        if session is None:
+            raise JobStateConflictError("Upload session is not uploading")
+        conn.execute(
+            """
+            UPDATE jobs SET source_uri = %(uri)s, updated_at = %(now)s,
+                upload_fingerprint = CASE WHEN %(sha)s::text IS NOT NULL THEN
+                    COALESCE(NULLIF(upload_fingerprint, ''), %(sha)s) ELSE upload_fingerprint END
+            WHERE job_id = %(job)s
+            """,
+            {"uri": session["target_source_uri"], "now": now, "sha": verified_sha256, "job": job_id},
+        )
+        return self._upload_receipt(session)
+
+    def abort_upload_session(self, conn: Connection, job_id: str, upload_id: str) -> dict[str, Any]:
+        row = conn.execute(
+            """
+            UPDATE upload_sessions SET status = 'aborted', updated_at = %s
+            WHERE job_id = %s AND upload_id = %s AND status = 'uploading' RETURNING *
+            """,
+            (_utc_now(), job_id, upload_id),
+        ).fetchone()
+        if row is not None:
+            return self._upload_receipt(row)
+        session = self.get_upload_session(job_id, upload_id, conn=conn)
+        if session is None:
+            raise UploadSessionNotFoundError(f"Upload session not found: {upload_id}")
+        if session["status"] != "aborted":
+            raise JobStateConflictError("Sealed upload sessions cannot be aborted")
+        return session
+
+    def has_unsealed_upload_session(self, job_id: str, conn: Connection | None = None) -> bool:
+        with (self._connect() if conn is None else nullcontext(conn)) as tx:
+            return tx.execute(
+                """
+                SELECT 1 FROM upload_sessions WHERE job_id = %s AND status = 'uploading'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM upload_sessions WHERE job_id = %s AND status = 'sealed'
+                  )
+                LIMIT 1
+                """,
+                (job_id, job_id),
+            ).fetchone() is not None
+
+    def has_sealed_upload_session(self, job_id: str, conn: Connection | None = None) -> bool:
+        with (self._connect() if conn is None else nullcontext(conn)) as tx:
+            return tx.execute(
+                "SELECT 1 FROM upload_sessions WHERE job_id = %s AND status = 'sealed' LIMIT 1",
+                (job_id,),
+            ).fetchone() is not None
+
+    def list_active_upload_sessions(
+        self, job_id: str, conn: Connection | None = None
+    ) -> list[dict[str, Any]]:
+        with (self._connect() if conn is None else nullcontext(conn)) as tx:
+            rows = tx.execute(
+                "SELECT * FROM upload_sessions WHERE job_id = %s AND status = 'uploading'", (job_id,)
+            ).fetchall()
+            return [self._upload_receipt(row) for row in rows]
+
+    def require_upload_ready(self, job: dict[str, Any], conn: Connection | None = None) -> None:
+        if job["source_type"] == "uploaded_media" and self.has_unsealed_upload_session(job["job_id"], conn):
+            raise JobStateConflictError("Upload session must be completed or aborted before processing can start")
 
     def set_erasure_guard(
         self, job_id: str, guard_id: str, writer: str, *, lifetime_sec: int | None = None
@@ -808,6 +1048,7 @@ class JobRepository:
                 """,
                 {"id": job_id},
             ).fetchone() is not None
+            or not JobRepository.try_lock_out_legacy_upload(conn, job_id)
         ):
             raise JobActiveError("Cannot delete an active (queued or running) job; cancel it first.")
 
@@ -979,17 +1220,20 @@ class JobRepository:
         *,
         user_id: str | None = None,
         lease_ttl_sec: int | None = None,
+        require_upload_ready: bool = False,
     ) -> str | None:
         """Atomically acquire an execution lease on `job_id` for synchronous runs."""
         ttl = max(1, int(lease_ttl_sec if lease_ttl_sec is not None else self.default_lease_ttl_sec))
         token = str(uuid.uuid4())
         with self._connect() as conn:
             job = conn.execute(
-                "SELECT job_id, user_id, status FROM jobs WHERE job_id = %s FOR UPDATE",
+                "SELECT job_id, user_id, status, source_type FROM jobs WHERE job_id = %s FOR UPDATE",
                 (job_id,),
             ).fetchone()
-            if job is None:
+            if job is None or (user_id is not None and job["user_id"] != user_id):
                 return None
+            if require_upload_ready:
+                self.require_upload_ready(job, conn)
             row = conn.execute(
                 """
                 UPDATE jobs AS j
@@ -2209,6 +2453,7 @@ class JobRepository:
         user_id: str | None = None,
         cleanup_location: str | None = None,
         r2: bool = False,
+        before_delete: Callable[[Connection, str], None] | None = None,
     ) -> bool:
         """Check activity, settle billing and hand off media under the parent lock."""
         if user_id is not None:
@@ -2221,6 +2466,8 @@ class JobRepository:
                 self._settle_billing_in_tx(conn, row, scopes=set(row["billing_pending"].values()))
                 if cleanup_location is not None:
                     self._enqueue_media_cleanup(conn, row, cleanup_location, r2=r2)
+                if before_delete is not None:
+                    before_delete(conn, job_id)
                 conn.execute("DELETE FROM jobs WHERE job_id = %s", (job_id,))
                 return True
         except JobRecordNotFoundError:
@@ -2615,10 +2862,11 @@ class JobRepository:
         """Enqueue a job action into `job_queue`, marking `jobs.status='queued'` unless preserved."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT job_id, status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+                "SELECT job_id, status, source_type FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
             ).fetchone()
             if row is None:
                 raise JobRecordNotFoundError(f"Job not found: {job_id}")
+            self.require_upload_ready(row, conn)
             return self._enqueue_in_tx(
                 conn,
                 job_id=job_id,
@@ -3100,6 +3348,7 @@ class JobRepository:
     ) -> dict[str, Any]:
         job_dict = dict(row)
         job_dict.pop("r2_put_expires_at", None)
+        job_dict.pop("r2_legacy_put_targets", None)
         if job_dict.get("lease_token") is not None:
             job_dict["lease_token"] = str(job_dict["lease_token"])
         if isinstance(job_dict.get("lease_expires_at"), datetime):

@@ -1,7 +1,7 @@
 """Typed Pydantic v2 JSON contracts for all six Auto-Clipper Lego blocks."""
 
-from typing import Literal
-from pydantic import BaseModel, Field, model_validator
+from typing import Annotated, Literal
+from pydantic import AfterValidator, AliasChoices, BaseModel, Field, StringConstraints, model_validator
 
 BLOCK_ORDER: tuple[str, ...] = (
     "ingestor",
@@ -34,6 +34,75 @@ AnglePreset = Literal["auto_viral", "controversy", "education", "comedy"]
 FramingMode = Literal["single_smart", "fit_blur"]
 SubtitlePreset = Literal["viral_pop", "clean_karaoke", "boxed_highlight", "none"]
 OutputResolution = Literal["720p", "1080p"]
+
+UploadBackend = Literal["local", "r2"]
+UploadStatus = Literal["uploading", "sealed", "aborted"]
+UploadSHA256 = Annotated[
+    str, StringConstraints(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$"),
+    AfterValidator(str.lower),
+]
+UploadETag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+MAX_UPLOAD_PARTS = 10_000
+
+
+class CreateUploadSessionRequest(BaseModel):
+    filename: str
+    total_size_bytes: int = Field(ge=1)
+    chunk_size_bytes: int = Field(default=DEFAULT_UPLOAD_CHUNK_SIZE, ge=1)
+    expected_sha256: UploadSHA256 | None = Field(
+        default=None, validation_alias=AliasChoices("expected_sha256", "sha256")
+    )
+
+
+class AcknowledgeUploadPartRequest(BaseModel):
+    etag: UploadETag
+    size_bytes: int
+
+
+class CompleteUploadPart(BaseModel):
+    part_number: int = Field(validation_alias=AliasChoices("part_number", "PartNumber"))
+    etag: UploadETag = Field(validation_alias=AliasChoices("etag", "ETag"))
+    size_bytes: int | None = None
+
+
+class CompleteUploadSessionRequest(BaseModel):
+    parts: list[CompleteUploadPart] | None = None
+    sha256: UploadSHA256 | None = None
+
+
+class UploadPartReceipt(BaseModel):
+    size_bytes: int
+    etag: str
+    sha256: str | None = None
+
+
+class UploadSessionReceipt(BaseModel):
+    upload_id: str
+    job_id: str
+    filename: str
+    backend: UploadBackend
+    target_source_uri: str
+    expected_size_bytes: int
+    expected_sha256: str | None
+    chunk_size_bytes: int
+    total_parts: int
+    uploaded_parts: dict[str, UploadPartReceipt]
+    missing_parts: list[int]
+    status: UploadStatus
+    verified_size_bytes: int | None
+    verified_sha256: str | None
+    sealed_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class UploadPartGrant(BaseModel):
+    backend: UploadBackend
+    part_number: int
+    size_bytes: int
+    upload_url: str
+    expires_sec: int
 
 
 class JobConfig(BaseModel):

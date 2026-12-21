@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import threading
@@ -66,6 +67,7 @@ EXPORT_MANIFESTS = {
     "reframer": ("04_crop_plan.json", "plans", CropPlanArtifact),
     "renderer": ("06_render_manifest.json", "outputs", RenderManifestArtifact),
 }
+logger = logging.getLogger(__name__)
 
 
 class AttemptStorage:
@@ -718,6 +720,8 @@ class JobRunner:
         with self.job_activity(job_id, user_id=user_id):
             job = self.repo.get_job(job_id)
             assert job is not None
+            if isinstance(self.repo, JobRepository):
+                self.repo.require_upload_ready(job)
             if action == "run_all" and job.get("analysis_status") == "completed" and (
                 job["status"] in ("completed", "awaiting_selection", "running", "cancelled")
             ):
@@ -734,6 +738,28 @@ class JobRunner:
                 raise JobNotFoundError(f"Job not found: {job_id}")
             self._ensure_dispatcher_awake()
             return snapshot
+
+    def delete_job(self, job_id: str, *, user_id: str) -> bool:
+        storage = self.storage
+
+        def abort_active_uploads(conn: Connection, locked_job_id: str) -> None:
+            if not isinstance(storage, R2StorageAdapter):
+                return
+            for session in self.repo.list_active_upload_sessions(locked_job_id, conn):
+                if session["backend"] != "r2" or not session["r2_multipart_upload_id"]:
+                    continue
+                try:
+                    storage.abort_multipart_upload(
+                        locked_job_id, session["staging_key"], session["r2_multipart_upload_id"]
+                    )
+                except Exception:
+                    logger.warning("Tracked multipart abort failed for job %s", locked_job_id)
+
+        return self.repo.delete_job_if_inactive(
+            job_id, user_id=user_id, is_live=self.is_job_live,
+            cleanup_location=storage.cleanup_location(self.jobs_dir),
+            r2=storage.backend_name == "r2", before_delete=abort_active_uploads,
+        )
 
     def enqueue_clip_rerender(
         self, job_id: str, clip_id: str, start_block: str
@@ -1127,12 +1153,15 @@ class JobRunner:
             error_message=error,
         )
 
-    def _acquire_sync_lease(self, job_id: str, *, user_id: str | None = None) -> str | None:
+    def _acquire_sync_lease(
+        self, job_id: str, *, user_id: str | None = None, require_upload_ready: bool = False
+    ) -> str | None:
         """Acquire a DB job lease for synchronous execution, raising `WorkerBusyError` on conflict."""
         if not isinstance(self.repo, JobRepository):
             return None
         token = self.repo.acquire_job_lease(
-            job_id, user_id=user_id, lease_ttl_sec=self._lease_ttl_sec
+            job_id, user_id=user_id, lease_ttl_sec=self._lease_ttl_sec,
+            require_upload_ready=require_upload_ready,
         )
         if token is None:
             raise WorkerBusyError(
@@ -1147,13 +1176,17 @@ class JobRunner:
 
         try:
             with self.job_activity(job_id, user_id=user_id) as job:
+                if block_name == "ingestor" and isinstance(self.repo, JobRepository):
+                    self.repo.require_upload_ready(job)
                 if job.get("analysis_status") != "completed":
                     self._check_credit_preflight(job)
                 self._enforce_user_active_limit(job)
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
                 async with self._lock:
-                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
+                    lease_token = self._acquire_sync_lease(
+                        job_id, user_id=user_id, require_upload_ready=block_name == "ingestor"
+                    )
                     try:
                         async with self._lease_heartbeat(job_id, lease_token):
                             return await self._run_block_internal(job_id, block_name)
@@ -1169,13 +1202,15 @@ class JobRunner:
         """Run all 6 Lego blocks synchronously under the worker lock and PostgreSQL job lease."""
         try:
             with self.job_activity(job_id, user_id=user_id) as job:
+                if isinstance(self.repo, JobRepository):
+                    self.repo.require_upload_ready(job)
                 if job.get("analysis_status") != "completed":
                     self._check_credit_preflight(job)
                 self._enforce_user_active_limit(job)
                 if self.is_busy:
                     raise WorkerBusyError("Worker is currently busy running another block")
                 async with self._lock:
-                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id)
+                    lease_token = self._acquire_sync_lease(job_id, user_id=user_id, require_upload_ready=True)
                     try:
                         async with self._lease_heartbeat(job_id, lease_token):
                             return await self._run_pipeline_internal(job_id, start_from=start_from, inline=True)

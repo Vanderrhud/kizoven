@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     r2_force_ipv4: bool = True
     r2_connect_timeout_sec: int = 5
     r2_read_timeout_sec: int = 60
+    r2_min_part_size_bytes: int = 5 * 1024 * 1024
     media_playback_grant_ttl_sec: PositiveInt = 900
     media_download_grant_ttl_sec: PositiveInt = 300
     media_grant_secret: str = ""

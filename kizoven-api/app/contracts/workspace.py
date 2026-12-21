@@ -11,6 +11,7 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 JOB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+UPLOAD_STAGING_PREFIX = "uploads/.staging"
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -146,6 +147,31 @@ class JobWorkspace:
     def attempts_dir(self) -> Path:
         return self.job_dir / "attempts"
 
+    @property
+    def upload_staging_root(self) -> Path:
+        return self.job_dir / UPLOAD_STAGING_PREFIX
+
+    def upload_staging_dir(self, upload_id: str) -> Path:
+        safe_id = validate_attempt_token(upload_id)
+        root = self.upload_staging_root
+        candidate = root / safe_id
+        if any(path.is_symlink() for path in (self.job_dir, self.uploads_dir, root, candidate)):
+            raise InvalidArtifactPathError("Upload staging directory must stay in its own namespace")
+        if (root.exists() and not root.is_dir()) or (candidate.exists() and not candidate.is_dir()):
+            raise InvalidArtifactPathError("Upload staging path must be a directory")
+        return candidate
+
+    def resolve_upload_part_path(self, upload_id: str, part_number: int) -> Path:
+        if not 1 <= part_number <= 10_000:
+            raise InvalidArtifactPathError("Upload part number is out of range")
+        candidate = self.upload_staging_dir(upload_id) / f"part_{part_number:05d}.bin"
+        if candidate.is_symlink():
+            raise InvalidArtifactPathError("Upload part path must stay in its own namespace")
+        return candidate
+
+    def cleanup_upload_staging_dir(self, upload_id: str) -> None:
+        remove_workspace_path(self.upload_staging_dir(upload_id))
+
     def attempt_dir(self, attempt_token: str) -> Path:
         """Resolve and return the attempt-scoped staging directory `jobs/<job_id>/attempts/<attempt_token>`."""
         safe_token = validate_attempt_token(attempt_token)
@@ -239,16 +265,31 @@ class JobWorkspace:
         if not self.job_dir.exists():
             return []
         files: list[str] = []
-        for path in sorted(self.job_dir.rglob("*")):
-            rel = path.relative_to(self.job_dir)
-            if (
-                path.is_file()
-                and not any(part.startswith(".tmp_") for part in rel.parts)
-                and (not rel.parts or rel.parts[0] != "attempts")
-            ):
-                files.append(rel.as_posix())
-        return files
+        for root, dirs, names in os.walk(self.job_dir):
+            directory = Path(root)
+            rel = directory.relative_to(self.job_dir)
+            dirs[:] = [
+                name for name in dirs
+                if not name.startswith(".tmp_")
+                and not is_private_job_path((rel / name).as_posix())
+            ]
+            for name in names:
+                candidate = directory / name
+                if name.startswith(".tmp_") or is_private_job_path((rel / name).as_posix()):
+                    continue
+                if candidate.is_symlink() and candidate.resolve().is_relative_to(self.upload_staging_root):
+                    continue
+                if candidate.is_file():
+                    files.append((rel / name).as_posix())
+        return sorted(files)
 
     def cleanup(self) -> None:
         """Remove the entire job workspace directory from disk."""
         cleanup_job_workspace(self.jobs_root, self.job_id)
+
+
+def is_private_job_path(relative_name: str) -> bool:
+    return (
+        relative_name == UPLOAD_STAGING_PREFIX
+        or relative_name.startswith((f"{UPLOAD_STAGING_PREFIX}/", "attempts/"))
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import mimetypes
@@ -13,11 +14,12 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable, Iterator
 from urllib.parse import quote
 
 import boto3
 import urllib3.util.connection as _urllib3_connection
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from pydantic import BaseModel
@@ -25,7 +27,9 @@ from pydantic import BaseModel
 from app.config import Settings, get_settings
 from app.contracts.workspace import (
     JobWorkspace,
+    UPLOAD_STAGING_PREFIX,
     cleanup_job_workspace,
+    is_private_job_path,
     validate_artifact_rel_path,
     validate_attempt_token,
     validate_job_id,
@@ -35,6 +39,24 @@ from app.contracts.workspace import (
 
 class StorageConfigurationError(RuntimeError):
     """Raised when an active storage backend is missing required configuration."""
+
+
+UPLOAD_BUFFER_SIZE = 1024 * 1024
+R2_MULTIPART_COPY_THRESHOLD = 4 * 1024**3
+
+
+@contextlib.contextmanager
+def _atomic_upload_file(target: Path) -> Iterator[BinaryIO]:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".tmp_", delete=False) as handle:
+        tmp_path = Path(handle.name)
+        try:
+            yield handle
+            handle.close()
+            os.replace(tmp_path, target)
+        finally:
+            handle.close()
+            tmp_path.unlink(missing_ok=True)
 
 
 _EXPLICIT_CONTENT_TYPES: dict[str, str] = {
@@ -244,6 +266,69 @@ class LocalStorageAdapter(StorageAdapter):
 
     def list_files(self, job_id: str) -> list[str]:
         return self._ws(job_id).list_artifacts()
+
+    def write_upload_part(
+        self,
+        job_id: str,
+        upload_id: str,
+        part_number: int,
+        source: BinaryIO,
+        expected_size_bytes: int,
+    ) -> tuple[int, str]:
+        target = self._ws(job_id).resolve_upload_part_path(upload_id, part_number)
+        count = 0
+        digest = hashlib.sha256()
+        with _atomic_upload_file(target) as tmp:
+            while data := source.read(UPLOAD_BUFFER_SIZE):
+                count += len(data)
+                if count > expected_size_bytes:
+                    raise ValueError("Upload part size does not match expected size")
+                tmp.write(data)
+                digest.update(data)
+            if count != expected_size_bytes:
+                raise ValueError("Upload part size does not match expected size")
+        return count, digest.hexdigest()
+
+    def assemble_and_promote_upload(
+        self,
+        job_id: str,
+        upload_id: str,
+        filename: str,
+        total_parts: int,
+        expected_size_bytes: int,
+        expected_sha256: str | None = None,
+        *,
+        cleanup_staging: bool = True,
+    ) -> tuple[int, str]:
+        ws = self._ws(job_id)
+        target = ws.resolve_upload_path(filename)
+        if target != ws.uploads_dir / filename or is_private_job_path(f"uploads/{filename}"):
+            raise ValueError("Upload target must be a canonical file in uploads")
+        count = 0
+        digest = hashlib.sha256()
+        with _atomic_upload_file(target) as tmp:
+            for number in range(1, total_parts + 1):
+                part = ws.resolve_upload_part_path(upload_id, number)
+                if not part.is_file():
+                    raise ValueError(f"Upload part {number} is missing")
+                with part.open("rb") as handle:
+                    while data := handle.read(UPLOAD_BUFFER_SIZE):
+                        count += len(data)
+                        if count > expected_size_bytes:
+                            raise ValueError("Upload size does not match expected size")
+                        tmp.write(data)
+                        digest.update(data)
+            sha256 = digest.hexdigest()
+            if count != expected_size_bytes:
+                raise ValueError("Upload size does not match expected size")
+            if expected_sha256 is not None and sha256 != expected_sha256.lower():
+                raise ValueError("Upload SHA-256 does not match expected checksum")
+        if cleanup_staging:
+            ws.cleanup_upload_staging_dir(upload_id)
+        return count, sha256
+
+    def cleanup_upload_staging(self, job_id: str, upload_id: str) -> None:
+        self._ws(job_id).cleanup_upload_staging_dir(upload_id)
 
     def get_presigned_upload_url(
         self, job_id: str, filename: str = "input.mp4", expires_sec: int = 3600
@@ -515,7 +600,7 @@ class R2StorageAdapter(StorageAdapter):
         with self._cache_lock:
             cached = self._artifact_cache.get(job_id)
             if cached is not None:
-                return sorted(f for f in cached if not f.startswith("attempts/"))
+                return sorted(f for f in cached if not is_private_job_path(f))
             self._listing_tokens[job_id] = token
 
         files: set[str] = set()
@@ -525,7 +610,7 @@ class R2StorageAdapter(StorageAdapter):
                     key = str(obj.get("Key") or "")
                     if key.startswith(prefix) and key != prefix:
                         rel = key[len(prefix):]
-                        if not rel.startswith("attempts/"):
+                        if not is_private_job_path(rel):
                             files.add(rel)
             with self._cache_lock:
                 # A listing started before erasure cannot repopulate an invalidated cache.
@@ -572,6 +657,128 @@ class R2StorageAdapter(StorageAdapter):
                 ExpiresIn=expires_sec,
             )
         )
+
+    @staticmethod
+    def _upload_staging_key(job_id: str, staging_rel: str) -> str:
+        clean_rel = validate_artifact_rel_path(staging_rel)
+        if not clean_rel.startswith(f"{UPLOAD_STAGING_PREFIX}/"):
+            raise ValueError("Multipart upload must use the upload staging namespace")
+        return build_object_key(job_id, clean_rel)
+
+    def create_multipart_upload(
+        self, job_id: str, staging_rel: str, content_type: str | None = None
+    ) -> str:
+        key = self._upload_staging_key(job_id, staging_rel)
+        params = {"Bucket": self.bucket_name, "Key": key}
+        if mime_type := content_type or _infer_content_type(staging_rel):
+            params["ContentType"] = mime_type
+        return str(self.s3.create_multipart_upload(**params)["UploadId"])
+
+    def get_presigned_upload_part_url(
+        self, job_id: str, staging_rel: str, r2_upload_id: str, part_number: int,
+        expires_sec: int = 3600,
+    ) -> str:
+        return str(self.s3.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": self.bucket_name,
+                "Key": self._upload_staging_key(job_id, staging_rel),
+                "UploadId": r2_upload_id,
+                "PartNumber": part_number,
+            },
+            ExpiresIn=expires_sec,
+        ))
+
+    def complete_multipart_upload(
+        self, job_id: str, staging_rel: str, r2_upload_id: str, parts: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        key = self._upload_staging_key(job_id, staging_rel)
+        try:
+            return self.s3.complete_multipart_upload(
+                Bucket=self.bucket_name, Key=key, UploadId=r2_upload_id,
+                MultipartUpload={"Parts": parts},
+            )
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            if code == "NoSuchUpload":
+                # A previous completion can be retried only with the ETags of its actual parts.
+                try:
+                    head = self.s3.head_object(Bucket=self.bucket_name, Key=key)
+                except ClientError as head_error:
+                    if head_error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                        raise ValueError("R2 multipart upload no longer exists") from exc
+                    raise
+                try:
+                    part_digests = b"".join(bytes.fromhex(part["ETag"].strip('"')) for part in parts)
+                except ValueError:
+                    raise ValueError("R2 multipart ETags do not match the staged object") from exc
+                checksum = hashlib.md5(part_digests, usedforsecurity=False).hexdigest()
+                if str(head.get("ETag", "")).strip('"') != f"{checksum}-{len(parts)}":
+                    raise ValueError("R2 multipart ETags do not match the staged object") from exc
+                return {}
+            if code in {"InvalidPart", "InvalidPartOrder", "EntityTooSmall", "EntityTooLarge"}:
+                raise ValueError("R2 could not complete the supplied upload parts") from exc
+            raise
+
+    def _abort_multipart_key(self, key: str, upload_id: str) -> None:
+        try:
+            self.s3.abort_multipart_upload(Bucket=self.bucket_name, Key=key, UploadId=upload_id)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+                raise
+
+    def abort_multipart_upload(self, job_id: str, staging_rel: str, r2_upload_id: str) -> None:
+        self._abort_multipart_key(self._upload_staging_key(job_id, staging_rel), r2_upload_id)
+
+    def cleanup_upload_staging(self, job_id: str, staging_rel: str) -> None:
+        key = self._upload_staging_key(job_id, staging_rel)
+        self.s3.delete_object(Bucket=self.bucket_name, Key=key)
+        with self._cache_lock:
+            self._artifact_cache.get(job_id, set()).discard(staging_rel)
+            self._uploaded_signatures.pop((job_id, staging_rel), None)
+
+    def verify_and_promote_upload(
+        self, job_id: str, staging_rel: str, target_rel: str, expected_size_bytes: int, *,
+        expected_sha256: str | None = None, cleanup_staging: bool = True,
+    ) -> int:
+        source_key = self._upload_staging_key(job_id, staging_rel)
+        target_rel = validate_artifact_rel_path(target_rel)
+        directory, _, filename = target_rel.rpartition("/")
+        if directory != "uploads" or is_private_job_path(target_rel):
+            raise ValueError("Upload target must be a canonical file in uploads")
+        validate_upload_filename(filename)
+        target_key = build_object_key(job_id, target_rel)
+        source = {"Bucket": self.bucket_name, "Key": source_key}
+        head = self.s3.head_object(**source)
+        size = head["ContentLength"]
+        if size != expected_size_bytes:
+            raise ValueError("Upload size does not match expected size")
+        if expected_sha256 is not None:
+            digest = hashlib.sha256()
+            with contextlib.closing(self.s3.get_object(**source)["Body"]) as body:
+                while data := body.read(UPLOAD_BUFFER_SIZE):
+                    digest.update(data)
+            if digest.hexdigest() != expected_sha256.lower():
+                raise ValueError("Upload SHA-256 does not match expected checksum")
+
+        if size < R2_MULTIPART_COPY_THRESHOLD:
+            self.s3.copy_object(Bucket=self.bucket_name, Key=target_key, CopySource=source)
+        else:
+            mime_type = head.get("ContentType")
+            self.s3.copy(
+                source, self.bucket_name, target_key,
+                ExtraArgs={"ContentType": mime_type} if mime_type else None,
+                Config=TransferConfig(
+                    multipart_threshold=R2_MULTIPART_COPY_THRESHOLD,
+                    multipart_chunksize=1024**3,
+                ),
+            )
+        if cleanup_staging:
+            self.cleanup_upload_staging(job_id, staging_rel)
+        with self._cache_lock:
+            self._artifact_cache.setdefault(job_id, set()).add(target_rel)
+            self._uploaded_signatures.pop((job_id, target_rel), None)
+        return size
 
     def cleanup_temp_artifacts(
         self, job_id: str, *, preserve_raw_clips: bool = True
@@ -626,6 +833,7 @@ class R2StorageAdapter(StorageAdapter):
         if self.jobs_dir is not None:
             cleanup_job_workspace(self.jobs_dir, job_id)
         prefixes = (f"temp/jobs/{job_id}/", f"outputs/jobs/{job_id}/")
+        self._abort_job_multipart_uploads(prefixes[0])
         for prefix in prefixes:
             for obj in self._list_s3_prefix(prefix):
                 key = obj.get("Key")
@@ -636,6 +844,36 @@ class R2StorageAdapter(StorageAdapter):
                     raise StorageCleanupError("Object deletion failed")
         if any(self._list_s3_prefix(prefix) for prefix in prefixes):
             raise StorageCleanupError("Objects still exist after cleanup")
+
+    def _abort_job_multipart_uploads(self, prefix: str) -> None:
+        if not all(callable(getattr(self.s3, name, None)) for name in (
+            "list_multipart_uploads", "abort_multipart_upload"
+        )):
+            return
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
+        if callable(getattr(self.s3, "get_paginator", None)):
+            pages = self.s3.get_paginator("list_multipart_uploads").paginate(**params)
+        else:
+            pages = self._multipart_upload_pages(params)
+        for page in pages:
+            for upload in page.get("Uploads") or []:
+                key, upload_id = upload["Key"], upload["UploadId"]
+                if not key.startswith(prefix):
+                    raise StorageCleanupError("Multipart upload listing escaped the job namespace")
+                self._abort_multipart_key(key, upload_id)
+
+    def _multipart_upload_pages(self, params: dict[str, str]) -> Iterable[dict[str, Any]]:
+        seen: set[tuple[str, str]] = set()
+        while True:
+            page = self.s3.list_multipart_uploads(**params)
+            yield page
+            if not page.get("IsTruncated"):
+                return
+            marker = (page.get("NextKeyMarker"), page.get("NextUploadIdMarker"))
+            if not all(marker) or marker in seen:
+                raise StorageCleanupError("Incomplete multipart upload listing")
+            seen.add(marker)
+            params.update(KeyMarker=marker[0], UploadIdMarker=marker[1])
 
     def publish_attempt_artifact(
         self, job_id: str, attempt_token: str, rel_path: str

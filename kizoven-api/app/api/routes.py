@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
 import subprocess
+import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Literal
+from pathlib import Path
+from typing import Any, AsyncIterator, Iterator, Literal
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -41,14 +46,20 @@ from app.blocks.ingestor import (
 from app.contracts.errors import classify_probe_error
 from app.contracts.schemas import (
     BLOCK_ORDER,
+    MAX_UPLOAD_PARTS,
+    AcknowledgeUploadPartRequest,
     ClipOverrides,
     ClipOverridesPatch,
     ClipsPlanArtifact,
+    CompleteUploadSessionRequest,
+    CreateUploadSessionRequest,
     JobConfig,
     MetaArtifact,
     RawClipsArtifact,
     SourceType,
     TranscriptArtifact,
+    UploadPartGrant,
+    UploadSessionReceipt,
     apply_clip_trim_overrides,
     compute_clip_trim_bounds,
     map_global_interval_to_clip_spans,
@@ -58,7 +69,9 @@ from app.contracts.workspace import (
     InvalidArtifactPathError,
     InvalidJobIdError,
     JobWorkspace,
+    UPLOAD_STAGING_PREFIX,
     extract_upload_filename,
+    is_private_job_path,
     validate_artifact_rel_path,
     validate_job_id,
     validate_upload_filename,
@@ -70,6 +83,7 @@ from app.orchestrator.runner import (
     UserActiveJobLimitError,
     WorkerBusyError,
 )
+from app.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
 from app.storage.db import (
     JOB_EVENTS_CHANNEL,
     ClipRecordNotFoundError,
@@ -82,6 +96,7 @@ from app.storage.db import (
 )
 
 router = APIRouter(prefix="/api", tags=["autoclipper"])
+logger = logging.getLogger(__name__)
 
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 PlaybackVariant = Literal["rendered", "clean", "poster"]
@@ -437,7 +452,7 @@ async def enqueue_job(
         await runner.drain_queue_once()
         refreshed = runner.repo.get_job_for_user(job_id, current_user.user_id)
         return runner.enrich_job(refreshed) if refreshed else snapshot
-    except UserActiveJobLimitError as exc:
+    except (UserActiveJobLimitError, JobStateConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (JobNotFoundError, UnknownBlockError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -495,6 +510,310 @@ def _validate_upload_job(job: dict[str, Any]) -> None:
         raise HTTPException(status_code=400, detail="Uploads are only available for uploaded_media jobs")
 
 
+def _guard_legacy_upload(repo: JobRepository, job_id: str, conn: Connection | None = None) -> None:
+    if repo.has_unsealed_upload_session(job_id, conn) or repo.has_sealed_upload_session(job_id, conn):
+        raise HTTPException(status_code=409, detail="Job already has an active or sealed upload session")
+
+
+@contextmanager
+def _locked_upload_job(
+    runner: JobRunner, request: Request, job_id: str, user_id: str
+) -> Iterator[tuple[Connection, dict[str, Any]]]:
+    try:
+        with runner.repo.locked_job(job_id, user_id=user_id) as (conn, job):
+            if not session_is_current(request, conn, user_id):
+                raise HTTPException(status_code=401, detail="Authentication required.")
+            if job["source_type"] != "uploaded_media":
+                raise HTTPException(status_code=400, detail="Uploads are only available for uploaded_media jobs")
+            yield conn, job
+    except JobRecordNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+    except JobStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning("Upload storage request failed for job %s", job_id)
+        raise HTTPException(status_code=502, detail="Upload storage request failed") from exc
+
+
+def _get_upload(
+    repo: JobRepository, conn: Connection, job: dict[str, Any], upload_id: str, *,
+    allow_sealed: bool = False,
+) -> dict[str, Any]:
+    upload = repo.get_upload_session(job["job_id"], upload_id, user_id=job["user_id"], conn=conn)
+    if upload is None:
+        raise HTTPException(status_code=404, detail=f"Upload session not found: {upload_id}")
+    if not (allow_sealed and upload["status"] == "sealed"):
+        _validate_upload_job(job)
+    return upload
+
+
+def _require_uploading(upload: dict[str, Any]) -> None:
+    if upload["status"] != "uploading":
+        raise JobStateConflictError("Upload session is not uploading")
+
+
+def _expected_upload_part_size(upload: dict[str, Any], part_number: int) -> int:
+    if not 1 <= part_number <= upload["total_parts"]:
+        raise ValueError("Upload part number is out of range")
+    chunk_size = upload["chunk_size_bytes"]
+    return min(chunk_size, upload["expected_size_bytes"] - (part_number - 1) * chunk_size)
+
+
+def _session_storage(runner: JobRunner, upload: dict[str, Any]) -> LocalStorageAdapter | R2StorageAdapter:
+    storage = runner.storage
+    if not isinstance(storage, (LocalStorageAdapter, R2StorageAdapter)) or storage.backend_name != upload["backend"]:
+        raise JobStateConflictError("Upload session storage backend is unavailable")
+    return storage
+
+
+@router.post("/jobs/{job_id}/uploads", status_code=201, response_model=UploadSessionReceipt)
+def create_upload_session(
+    job_id: str, payload: CreateUploadSessionRequest, request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    storage = runner.storage
+    upload_id = uuid.uuid4().hex
+    r2_upload_id = None
+    try:
+        with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+            _validate_upload_job(job)
+            _guard_legacy_upload(runner.repo, job_id, conn)
+            if job.get("lease_token") is not None:
+                raise JobStateConflictError("Upload is locked once job processing has started")
+
+            filename = validate_upload_filename(payload.filename)
+            target_rel = f"uploads/{filename}"
+            if is_private_job_path(target_rel):
+                raise ValueError("Upload filename is reserved")
+            total_parts = (payload.total_size_bytes - 1) // payload.chunk_size_bytes + 1
+            if total_parts > MAX_UPLOAD_PARTS:
+                raise ValueError(f"Upload exceeds the {MAX_UPLOAD_PARTS:,}-part limit")
+            staging_key = f"{UPLOAD_STAGING_PREFIX}/{upload_id}"
+            target_source_uri = target_rel
+            if isinstance(storage, R2StorageAdapter):
+                if total_parts > 1 and payload.chunk_size_bytes < request.app.state.settings.r2_min_part_size_bytes:
+                    raise ValueError("Upload chunk size is below the R2 minimum part size")
+                staging_key = f"{staging_key}/{filename}"
+                target_source_uri = build_object_key(job_id, target_rel)
+                r2_upload_id = storage.create_multipart_upload(job_id, staging_key)
+            else:
+                ws = JobWorkspace(runner.jobs_dir, job_id)
+                ws.upload_staging_dir(upload_id)
+                if ws.resolve_upload_path(filename) != ws.uploads_dir / filename:
+                    raise ValueError("Upload target must be a canonical file in uploads")
+
+            return runner.repo.create_upload_session(
+                job_id=job_id, upload_id=upload_id, user_id=current_user.user_id,
+                filename=filename, backend=storage.backend_name, staging_key=staging_key,
+                target_source_uri=target_source_uri, r2_multipart_upload_id=r2_upload_id,
+                expected_size_bytes=payload.total_size_bytes, expected_sha256=payload.expected_sha256,
+                chunk_size_bytes=payload.chunk_size_bytes, total_parts=total_parts, conn=conn,
+            )
+    except Exception:
+        if isinstance(storage, R2StorageAdapter) and r2_upload_id is not None:
+            # A commit error may occur after the server commits. Preserve any recorded upload.
+            try:
+                if runner.repo.get_upload_session(job_id, upload_id) is None:
+                    storage.abort_multipart_upload(job_id, staging_key, r2_upload_id)
+            except Exception:
+                logger.warning("Could not clean up multipart initialization for job %s", job_id)
+        raise
+
+
+@router.get("/jobs/{job_id}/uploads/{upload_id}", response_model=UploadSessionReceipt)
+def get_upload_session(
+    job_id: str, upload_id: str, request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+        return _get_upload(runner.repo, conn, job, upload_id, allow_sealed=True)
+
+
+@router.post("/jobs/{job_id}/uploads/{upload_id}/parts/{part_number}/url", response_model=UploadPartGrant)
+def create_upload_part_url(
+    job_id: str, upload_id: str, part_number: int, request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+        upload = _get_upload(runner.repo, conn, job, upload_id)
+        _require_uploading(upload)
+        size = _expected_upload_part_size(upload, part_number)
+        storage = _session_storage(runner, upload)
+        expires_sec = 3600
+        url = f"/api/jobs/{job_id}/uploads/{upload_id}/parts/{part_number}"
+        if isinstance(storage, R2StorageAdapter):
+            url = storage.get_presigned_upload_part_url(
+                job_id, upload["staging_key"], upload["r2_multipart_upload_id"], part_number, expires_sec
+            )
+            runner.repo.record_put_grant(conn, job_id, expires_sec)
+        return {
+            "backend": upload["backend"], "part_number": part_number, "size_bytes": size,
+            "upload_url": url, "expires_sec": expires_sec,
+        }
+
+
+@router.put("/jobs/{job_id}/uploads/{upload_id}/parts/{part_number}", response_model=UploadSessionReceipt)
+async def put_local_upload_part(
+    job_id: str, upload_id: str, part_number: int, request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+
+    def validate_part(conn: Connection, job: dict[str, Any]) -> tuple[LocalStorageAdapter, int]:
+        upload = _get_upload(runner.repo, conn, job, upload_id)
+        _require_uploading(upload)
+        storage = _session_storage(runner, upload)
+        if not isinstance(storage, LocalStorageAdapter):
+            raise ValueError("Direct part upload is only available for local upload sessions")
+        return storage, _expected_upload_part_size(upload, part_number)
+
+    def expected_size() -> int:
+        with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+            _, size = validate_part(conn, job)
+            return size
+
+    expected = await run_in_threadpool(expected_size)
+    received = 0
+    with tempfile.TemporaryFile() as body:
+        async for data in request.stream():
+            received += len(data)
+            if received > expected:
+                raise HTTPException(status_code=400, detail="Upload part size does not match expected size")
+            if data:
+                await run_in_threadpool(body.write, data)
+        if received != expected:
+            raise HTTPException(status_code=400, detail="Upload part size does not match expected size")
+
+        def save_part() -> dict[str, Any]:
+            with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+                storage, size = validate_part(conn, job)
+                body.seek(0)
+                count, digest = storage.write_upload_part(job_id, upload_id, part_number, body, size)
+                return runner.repo.record_upload_part(
+                    conn, job_id, upload_id, part_number=part_number, size_bytes=count, etag=digest, sha256=digest,
+                )
+
+        return await run_in_threadpool(save_part)
+
+
+@router.post("/jobs/{job_id}/uploads/{upload_id}/parts/{part_number}/ack", response_model=UploadSessionReceipt)
+def acknowledge_upload_part(
+    job_id: str, upload_id: str, part_number: int, payload: AcknowledgeUploadPartRequest,
+    request: Request, current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+        upload = _get_upload(runner.repo, conn, job, upload_id)
+        _require_uploading(upload)
+        if not isinstance(_session_storage(runner, upload), R2StorageAdapter):
+            raise ValueError("Part acknowledgements are only available for R2 upload sessions")
+        if payload.size_bytes != _expected_upload_part_size(upload, part_number):
+            raise ValueError("Upload part size does not match expected size")
+        return runner.repo.record_upload_part(
+            conn, job_id, upload_id, part_number=part_number, size_bytes=payload.size_bytes, etag=payload.etag
+        )
+
+
+def _complete_r2_upload(
+    repo: JobRepository, conn: Connection, storage: R2StorageAdapter, upload: dict[str, Any],
+    payload: CompleteUploadSessionRequest, checksum: str | None,
+) -> int:
+    job_id = upload["job_id"]
+    provided: dict[str, dict[str, Any]] = {}
+    for part in payload.parts or []:
+        number = str(part.part_number)
+        expected = _expected_upload_part_size(upload, part.part_number)
+        if number in provided:
+            raise ValueError("Upload part numbers must be unique")
+        if part.size_bytes is not None and part.size_bytes != expected:
+            raise ValueError("Upload part size does not match expected size")
+        provided[number] = {"etag": part.etag, "size_bytes": expected, "sha256": None}
+    all_parts = {**upload["uploaded_parts"], **provided}
+    if len(all_parts) != upload["total_parts"]:
+        raise ValueError("Upload is missing parts")
+    parts = [
+        {"PartNumber": number, "ETag": all_parts[str(number)]["etag"]}
+        for number in range(1, upload["total_parts"] + 1)
+    ]
+    if provided:
+        repo.record_upload_parts(conn, job_id, upload["upload_id"], provided)
+    storage.complete_multipart_upload(job_id, upload["staging_key"], upload["r2_multipart_upload_id"], parts)
+    return storage.verify_and_promote_upload(
+        job_id, upload["staging_key"], f"uploads/{upload['filename']}", upload["expected_size_bytes"],
+        expected_sha256=checksum, cleanup_staging=False,
+    )
+
+
+@router.post("/jobs/{job_id}/uploads/{upload_id}/complete", response_model=UploadSessionReceipt)
+def complete_upload_session(
+    job_id: str, upload_id: str, request: Request, payload: CompleteUploadSessionRequest | None = None,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+        upload = _get_upload(runner.repo, conn, job, upload_id, allow_sealed=True)
+        if upload["status"] == "sealed":
+            receipt = upload
+        else:
+            _require_uploading(upload)
+            storage = _session_storage(runner, upload)
+            payload = payload or CompleteUploadSessionRequest()
+            expected = upload["expected_sha256"]
+            if expected and payload.sha256 and expected != payload.sha256:
+                raise ValueError("Upload SHA-256 does not match expected checksum")
+            checksum = expected or payload.sha256
+            if isinstance(storage, LocalStorageAdapter):
+                if upload["missing_parts"]:
+                    raise ValueError("Upload is missing parts")
+                size, checksum = storage.assemble_and_promote_upload(
+                    job_id, upload_id, upload["filename"], upload["total_parts"],
+                    upload["expected_size_bytes"], checksum, cleanup_staging=False,
+                )
+            else:
+                legacy_targets = job["r2_legacy_put_targets"] or []
+                # R2 can finish a legacy PUT that started before the presigned URL expired.
+                if None in legacy_targets or upload["target_source_uri"] in legacy_targets:
+                    raise JobStateConflictError("A legacy R2 upload URL was issued for this job's target")
+                size = _complete_r2_upload(runner.repo, conn, storage, upload, payload, checksum)
+            receipt = runner.repo.seal_upload_session(
+                conn, job_id, upload_id, verified_size_bytes=size, verified_sha256=checksum
+            )
+
+    # Keep staging available until the receipt commits so promotion can be retried after a rollback.
+    try:
+        storage = _session_storage(runner, upload)
+        location = upload_id if isinstance(storage, LocalStorageAdapter) else upload["staging_key"]
+        storage.cleanup_upload_staging(job_id, location)
+    except (OSError, ValueError, JobStateConflictError, BotoCoreError, ClientError):
+        logger.warning("Could not clean up sealed upload staging for job %s", job_id)
+    return receipt
+
+
+@router.delete("/jobs/{job_id}/uploads/{upload_id}", response_model=UploadSessionReceipt)
+def abort_upload_session(
+    job_id: str, upload_id: str, request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    runner = _get_runner(request)
+    with _locked_upload_job(runner, request, job_id, current_user.user_id) as (conn, job):
+        upload = _get_upload(runner.repo, conn, job, upload_id)
+        if upload["status"] == "aborted":
+            return upload
+        _require_uploading(upload)
+        storage = _session_storage(runner, upload)
+        if isinstance(storage, LocalStorageAdapter):
+            storage.cleanup_upload_staging(job_id, upload_id)
+        else:
+            storage.abort_multipart_upload(job_id, upload["staging_key"], upload["r2_multipart_upload_id"])
+            storage.cleanup_upload_staging(job_id, upload["staging_key"])
+        return runner.repo.abort_upload_session(conn, job_id, upload_id)
+
+
 @router.post("/jobs/{job_id}/upload-url")
 def create_upload_url(
     job_id: str,
@@ -509,12 +828,13 @@ def create_upload_url(
             if not session_is_current(request, conn, current_user.user_id):
                 raise HTTPException(status_code=401, detail="Authentication required.")
             _validate_upload_job(job)
+            _guard_legacy_upload(runner.repo, job_id, conn)
             safe_name = validate_upload_filename(payload.filename)
             grant = runner.storage.get_presigned_upload_url(
                 job_id, filename=safe_name, expires_sec=payload.expires_sec
             )
             if runner.storage.backend_name == "r2":
-                runner.repo.record_put_grant(conn, job_id, payload.expires_sec)
+                runner.repo.record_put_grant(conn, job_id, payload.expires_sec, legacy_target=grant["object_key"])
             return grant
     except JobRecordNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -532,6 +852,7 @@ async def upload_local_file(
     """Accept binary upload, registering the writer after body receipt."""
     runner = _get_runner(request)
     _validate_upload_job(_require_owned_job(runner.repo, job_id, current_user))
+    _guard_legacy_upload(runner.repo, job_id)
     if runner.storage.backend_name != "local":
         raise HTTPException(
             status_code=400,
@@ -545,16 +866,19 @@ async def upload_local_file(
             if not session_is_current(request, conn, current_user.user_id):
                 raise HTTPException(status_code=401, detail="Authentication required.")
             _validate_upload_job(job)
+            _guard_legacy_upload(runner.repo, job_id, conn)
 
         def write_upload() -> None:
             with runner.job_activity(job_id, user_id=current_user.user_id, validate=validate_writer):
-                ws = JobWorkspace(runner.jobs_dir, job_id)
-                ws.resolve_upload_path(safe_name)
-                ws.ensure_dirs()
-                ws.resolve_upload_path(safe_name).write_bytes(body)
+                with runner.repo.legacy_local_upload(job_id, user_id=current_user.user_id) as (conn, job):
+                    validate_writer(conn, job)
+                    ws = JobWorkspace(runner.jobs_dir, job_id)
+                    ws.resolve_upload_path(safe_name)
+                    ws.ensure_dirs()
+                    ws.resolve_upload_path(safe_name).write_bytes(body)
 
         await run_in_threadpool(write_upload)
-    except JobNotFoundError as exc:
+    except (JobNotFoundError, JobRecordNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (InvalidArtifactPathError, InvalidJobIdError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -733,7 +1057,7 @@ def get_artifact(
         clean_rel = validate_artifact_rel_path(artifact_name)
     except (InvalidJobIdError, InvalidArtifactPathError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if clean_rel.startswith("attempts/"):
+    if is_private_job_path(clean_rel):
         raise HTTPException(status_code=404, detail="Artifact not found")
 
     try:
@@ -757,7 +1081,11 @@ def get_artifact(
 
             ws = JobWorkspace(runner.jobs_dir, job_id)
             target = ws.resolve_artifact_path(clean_rel)
-            if not target.is_file():
+            if (
+                is_private_job_path(target.relative_to(ws.job_dir).as_posix())
+                or target.name.startswith(".tmp_")
+                or not target.is_file()
+            ):
                 raise HTTPException(
                     status_code=404, detail=f"Artifact not found: {artifact_name}"
                 )
@@ -789,7 +1117,17 @@ def _clip_media_path(
             if not matched:
                 raise InvalidArtifactPathError("Invalid media object key for job")
             break
-    return validate_media_path(rel)
+    rel = validate_media_path(rel)
+    if is_private_job_path(rel):
+        raise InvalidArtifactPathError("Invalid media path")
+    return rel
+
+
+def _resolve_public_local_media(runner: JobRunner, job_id: str, path: str) -> Path:
+    target = resolve_local_media(runner.jobs_dir, job_id, path)
+    if is_private_job_path(target.relative_to(runner.jobs_dir.resolve() / job_id).as_posix()):
+        raise InvalidArtifactPathError("Invalid media path")
+    return target
 
 
 def _issue_clip_media_grant(
@@ -818,7 +1156,7 @@ def _issue_clip_media_grant(
             rel = _clip_media_path(job_id, clip_id, clip, variant)
             content_type = media_content_type(rel, poster=variant == "poster")
             if runner.storage.backend_name == "local":
-                exists = resolve_local_media(runner.jobs_dir, job_id, rel).is_file()
+                exists = _resolve_public_local_media(runner, job_id, rel).is_file()
             else:
                 exists = runner.storage.exists(job_id, rel, fresh=True)
             if not exists:
@@ -900,7 +1238,7 @@ def stream_local_media(token: str, request: Request) -> Response:
         raise HTTPException(status_code=404, detail="Clip media not found")
 
     try:
-        target = resolve_local_media(runner.jobs_dir, grant.j, grant.p)
+        target = _resolve_public_local_media(runner, grant.j, grant.p)
         ranges = request.headers.getlist("range")
         return local_media_response(
             runner.jobs_dir, target, grant, request.method, ",".join(ranges) if ranges else None,
@@ -1281,12 +1619,9 @@ async def delete_job(
     runner = _get_runner(request)
     try:
         deleted = await run_in_threadpool(
-            runner.repo.delete_job_if_inactive,
+            runner.delete_job,
             job_id,
-            is_live=runner.is_job_live,
             user_id=current_user.user_id,
-            cleanup_location=runner.storage.cleanup_location(runner.jobs_dir),
-            r2=runner.storage.backend_name == "r2",
         )
     except JobActiveError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
