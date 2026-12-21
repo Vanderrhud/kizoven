@@ -73,7 +73,7 @@ def build_app_code_bundle(app_dir: Path | None = None) -> bytes:
             rel_parts = path.relative_to(root).parts
             if "__pycache__" in rel_parts or "e2b_template" in rel_parts:
                 continue
-            if path.suffix in (".pyc", ".pyo", ".onnx"):
+            if path.suffix in (".pyc", ".pyo", ".onnx", ".ttf"):
                 continue
             tar.add(path, arcname=str(Path("app") / path.relative_to(root)))
     return buf.getvalue()

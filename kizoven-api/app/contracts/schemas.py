@@ -44,6 +44,19 @@ UploadSHA256 = Annotated[
 UploadETag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
 MAX_UPLOAD_PARTS = 10_000
+TIMELINE_TICKS_PER_SEC = 90_000
+
+
+def seconds_to_ticks(sec: float) -> int:
+    return int(round(float(sec) * TIMELINE_TICKS_PER_SEC))
+
+
+def ticks_to_seconds(ticks: int) -> float:
+    return ticks / TIMELINE_TICKS_PER_SEC
+
+
+def ticks_to_ass_centiseconds(ticks: int) -> int:
+    return (max(0, int(ticks)) + 450) // 900
 
 
 class CreateUploadSessionRequest(BaseModel):
@@ -323,12 +336,13 @@ def map_global_to_clip_time(
 
     Returns `None` when `t_global` falls outside all spans (including skipped jump-cut gaps).
     """
-    offset = 0.0
+    target = seconds_to_ticks(t_global)
+    offset = 0
     for sp in spans:
-        span_dur = max(0.0, sp.end - sp.start)
-        if sp.start <= t_global <= sp.end:
-            return round(offset + (t_global - sp.start), 3)
-        offset += span_dur
+        start, end = seconds_to_ticks(sp.start), seconds_to_ticks(sp.end)
+        if start <= target <= end:
+            return ticks_to_seconds(offset + target - start)
+        offset += max(0, end - start)
     return None
 
 
@@ -349,12 +363,19 @@ def map_global_interval_to_clip_spans(
     """
     if end_global < start_global:
         return []
-    max_dur = total_spans_duration(spans) if clip_dur is None else max(0.0, float(clip_dur))
-    pieces: list[tuple[int, float, float]] = []
-    offset = 0.0
+    start_global_ticks = seconds_to_ticks(start_global)
+    end_global_ticks = seconds_to_ticks(end_global)
+    span_ticks = [(seconds_to_ticks(sp.start), seconds_to_ticks(sp.end)) for sp in spans]
+    max_dur = (
+        sum(max(0, end - start) for start, end in span_ticks)
+        if clip_dur is None
+        else max(0, seconds_to_ticks(clip_dur))
+    )
+    pieces: list[tuple[int, int, int]] = []
+    offset = 0
 
-    for idx, sp in enumerate(spans):
-        span_dur = max(0.0, sp.end - sp.start)
+    for idx, (start, end) in enumerate(span_ticks):
+        span_dur = max(0, end - start)
         span_local_start = offset
         span_local_end = min(max_dur, offset + span_dur)
         offset += span_dur
@@ -363,20 +384,20 @@ def map_global_interval_to_clip_spans(
             continue
 
         if end_global == start_global:
-            if allow_point and sp.start <= start_global < sp.end:
-                loc_s = round(span_local_start + (start_global - sp.start), 3)
-                loc_e = round(min(span_local_end, loc_s + 0.05), 3)
+            if allow_point and start <= start_global_ticks < end:
+                loc_s = span_local_start + start_global_ticks - start
+                loc_e = min(span_local_end, loc_s + seconds_to_ticks(0.05))
                 if loc_e > loc_s:
                     pieces.append((idx, loc_s, loc_e))
             continue
 
-        inter_s = max(start_global, sp.start)
-        inter_e = min(end_global, sp.end)
+        inter_s = max(start_global_ticks, start)
+        inter_e = min(end_global_ticks, end)
         if inter_e <= inter_s:
             continue
 
-        loc_s = round(max(span_local_start, span_local_start + (inter_s - sp.start)), 3)
-        loc_e = round(min(span_local_end, span_local_start + (inter_e - sp.start)), 3)
+        loc_s = span_local_start + inter_s - start
+        loc_e = min(span_local_end, span_local_start + inter_e - start)
         if loc_e > loc_s:
             pieces.append((idx, loc_s, loc_e))
 
@@ -384,25 +405,28 @@ def map_global_interval_to_clip_spans(
         return []
 
     if coalesce_contiguous and len(pieces) > 1:
-        merged: list[tuple[int, float, float]] = [pieces[0]]
+        tolerance = seconds_to_ticks(0.001)
+        merged = [pieces[0]]
         for idx, loc_s, loc_e in pieces[1:]:
             prev_idx, prev_s, prev_e = merged[-1]
             if (
                 idx == prev_idx + 1
-                and abs(spans[idx].start - spans[prev_idx].end) <= 1e-3
-                and abs(loc_s - prev_e) <= 1e-3
+                and abs(span_ticks[idx][0] - span_ticks[prev_idx][1]) <= tolerance
+                and abs(loc_s - prev_e) <= tolerance
             ):
                 merged[-1] = (idx, prev_s, loc_e)
             else:
                 merged.append((idx, loc_s, loc_e))
         pieces = merged
 
-    return [(loc_s, loc_e) for _, loc_s, loc_e in pieces]
+    return [(ticks_to_seconds(loc_s), ticks_to_seconds(loc_e)) for _, loc_s, loc_e in pieces]
 
 
 def total_spans_duration(spans: list[ClipSpan]) -> float:
     """Return total stitched duration across ordered `ClipSpan` items."""
-    return round(sum(max(0.0, sp.end - sp.start) for sp in spans), 3)
+    return ticks_to_seconds(
+        sum(max(0, seconds_to_ticks(sp.end) - seconds_to_ticks(sp.start)) for sp in spans)
+    )
 
 
 def compute_clip_trim_bounds(
@@ -416,24 +440,20 @@ def compute_clip_trim_bounds(
         raise ValueError("Clip must contain at least one span")
     first = spans[0]
     last = spans[-1]
-    if len(spans) == 1:
-        max_start = round(max(0.0, last.end - min_span_sec), 3)
-        min_end = round(first.start + min_span_sec, 3)
-    else:
-        max_start = round(max(0.0, first.end - min_span_sec), 3)
-        min_end = round(last.start + min_span_sec, 3)
-    max_end = round(
-        source_duration_sec if source_duration_sec > 0.0 else max(last.end + 60.0, min_end + 1.0),
-        3,
+    min_span = seconds_to_ticks(min_span_sec)
+    source_duration = max(0, seconds_to_ticks(source_duration_sec))
+    max_start = max(0, seconds_to_ticks(first.end) - min_span)
+    min_end = seconds_to_ticks(last.start) + min_span
+    max_end = (
+        source_duration if source_duration_sec > 0.0
+        else max(seconds_to_ticks(last.end) + seconds_to_ticks(60.0), min_end + TIMELINE_TICKS_PER_SEC)
     )
-    if max_end < min_end:
-        max_end = min_end
     return {
-        "source_duration_sec": round(max(0.0, source_duration_sec), 3),
+        "source_duration_sec": ticks_to_seconds(source_duration),
         "min_trim_start_sec": 0.0,
-        "max_trim_start_sec": max_start,
-        "min_trim_end_sec": min_end,
-        "max_trim_end_sec": max_end,
+        "max_trim_start_sec": ticks_to_seconds(max_start),
+        "min_trim_end_sec": ticks_to_seconds(min_end),
+        "max_trim_end_sec": ticks_to_seconds(max(max_end, min_end)),
     }
 
 
@@ -451,35 +471,42 @@ def apply_clip_trim_overrides(
     if overrides is None:
         return cloned
 
-    new_start = cloned[0].start if overrides.trim_start_sec is None else round(float(overrides.trim_start_sec), 3)
-    new_end = cloned[-1].end if overrides.trim_end_sec is None else round(float(overrides.trim_end_sec), 3)
+    new_start = seconds_to_ticks(
+        cloned[0].start if overrides.trim_start_sec is None else overrides.trim_start_sec
+    )
+    new_end = seconds_to_ticks(
+        cloned[-1].end if overrides.trim_end_sec is None else overrides.trim_end_sec
+    )
+    min_span = seconds_to_ticks(min_span_sec)
+    first_end = seconds_to_ticks(cloned[0].end)
+    last_start = seconds_to_ticks(cloned[-1].start)
 
-    if new_start < 0.0:
+    if new_start < 0:
         raise ValueError("trim_start_sec must be >= 0.0")
-    if source_duration_sec > 0.0 and new_end > round(source_duration_sec, 3):
+    if source_duration_sec > 0.0 and new_end > seconds_to_ticks(source_duration_sec):
         raise ValueError(
-            f"trim_end_sec ({new_end:.3f}s) exceeds source duration ({source_duration_sec:.3f}s)"
+            f"trim_end_sec ({ticks_to_seconds(new_end):.3f}s) exceeds source duration ({source_duration_sec:.3f}s)"
         )
 
     if len(cloned) == 1:
-        if new_end - new_start < min_span_sec:
+        if new_end - new_start < min_span:
             raise ValueError(
-                f"Trimmed span duration ({new_end - new_start:.3f}s) must be at least {min_span_sec:.1f}s"
+                f"Trimmed span duration ({ticks_to_seconds(new_end - new_start):.3f}s) must be at least {min_span_sec:.1f}s"
             )
-        cloned[0].start = new_start
-        cloned[0].end = new_end
-        return cloned
-
-    if cloned[0].end - new_start < min_span_sec:
+    elif first_end - new_start < min_span:
         raise ValueError(
-            f"trim_start_sec ({new_start:.3f}s) must be <= spans[0].end - {min_span_sec:.1f}s ({cloned[0].end - min_span_sec:.3f}s)"
+            f"trim_start_sec ({ticks_to_seconds(new_start):.3f}s) must be <= spans[0].end - "
+            f"{min_span_sec:.1f}s ({ticks_to_seconds(first_end - min_span):.3f}s)"
         )
-    if new_end - cloned[-1].start < min_span_sec:
+    elif new_end - last_start < min_span:
         raise ValueError(
-            f"trim_end_sec ({new_end:.3f}s) must be >= spans[-1].start + {min_span_sec:.1f}s ({cloned[-1].start + min_span_sec:.3f}s)"
+            f"trim_end_sec ({ticks_to_seconds(new_end):.3f}s) must be >= spans[-1].start + "
+            f"{min_span_sec:.1f}s ({ticks_to_seconds(last_start + min_span):.3f}s)"
         )
-    cloned[0].start = new_start
-    cloned[-1].end = new_end
+    if overrides.trim_start_sec is not None:
+        cloned[0].start = ticks_to_seconds(new_start)
+    if overrides.trim_end_sec is not None:
+        cloned[-1].end = ticks_to_seconds(new_end)
     return cloned
 
 

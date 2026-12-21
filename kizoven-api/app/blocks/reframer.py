@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import subprocess
 from pathlib import Path
+from threading import Timer
 from typing import Any, Callable
 
 import cv2
@@ -165,6 +167,17 @@ def _downscale_to_360p(frame: np.ndarray) -> np.ndarray:
     scale = 360.0 / float(h)
     new_w = max(2, int(round(w * scale)))
     return cv2.resize(frame, (new_w, 360), interpolation=cv2.INTER_AREA)
+
+
+def _scene_histogram(frame: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
+    return cv2.normalize(hist, hist)
+
+
+def _is_scene_cut(previous: np.ndarray, current: np.ndarray, threshold: float) -> bool:
+    correlation = cv2.compareHist(previous, current, cv2.HISTCMP_CORREL)
+    return 1.0 - max(0.0, min(1.0, correlation)) >= threshold
 
 
 def _extract_clip_local_speaker_boundaries(
@@ -435,8 +448,12 @@ class LiveReframerAdapter(BlockAdapter):
         *,
         settings_provider: Callable[[], Settings] = get_settings,
         yunet_model_path: Path | None = None,
+        ffmpeg_bin: str = "ffmpeg",
+        ffprobe_bin: str = "ffprobe",
     ) -> None:
         self.settings_provider = settings_provider
+        self.ffmpeg_bin = ffmpeg_bin
+        self.ffprobe_bin = ffprobe_bin
         default_model = Path(__file__).resolve().parent.parent / "models" / "face_detection_yunet_2023mar.onnx"
         e2b_model = Path("/opt/autoclipper/models/face_detection_yunet_2023mar.onnx")
         if yunet_model_path is not None:
@@ -542,13 +559,18 @@ class LiveReframerAdapter(BlockAdapter):
         *,
         framing_mode: FramingMode = "single_smart",
     ) -> ClipCropPlan:
-        cap = cv2.VideoCapture(str(video_path))
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open raw clip video: {video_path}")
-
+        dimensions = self._probe_dimensions(video_path)
+        cap = None
         try:
-            src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
-            src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
+            if dimensions is None:
+                cap = cv2.VideoCapture(str(video_path))
+                if not cap.isOpened():
+                    raise RuntimeError(f"Could not open raw clip video: {video_path}")
+                dimensions = (
+                    int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920,
+                    int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080,
+                )
+            src_w, src_h = dimensions
             spans = item.spans or [
                 ClipSpan(
                     start=item.trim_start_sec,
@@ -593,12 +615,25 @@ class LiveReframerAdapter(BlockAdapter):
                 )
 
             ss_offset = max(0.0, item.trim_start_sec - item.buffer_start_sec)
-            scene_cuts = self._detect_scene_cuts(
-                cap,
+            proxy = self._decode_sequential_proxy(
+                video_path,
+                src_w=src_w,
+                src_h=src_h,
                 ss_offset=ss_offset,
                 clip_dur=clip_dur,
                 threshold=cfg.reframer_scene_threshold,
             )
+            if proxy is None:
+                if cap is None:
+                    cap = cv2.VideoCapture(str(video_path))
+                    if not cap.isOpened():
+                        raise RuntimeError(f"Could not open raw clip video: {video_path}")
+                scene_cuts = self._detect_scene_cuts(
+                    cap, ss_offset=ss_offset, clip_dur=clip_dur,
+                    threshold=cfg.reframer_scene_threshold,
+                )
+            else:
+                scene_cuts, frames = proxy
             speaker_cuts, speaker_spans = _extract_clip_local_speaker_boundaries(
                 transcript, spans, clip_dur
             )
@@ -615,14 +650,16 @@ class LiveReframerAdapter(BlockAdapter):
             raw_shots: list[CropShot] = []
             for s_start, s_end in intervals:
                 active_spk = _dominant_speaker(s_start, s_end, speaker_spans)
-                focal_xs = self._sample_shot_focal_center(
-                    cap,
-                    ss_offset=ss_offset,
+                sample_options = dict(
                     shot_start=s_start,
                     shot_end=s_end,
                     active_speaker=active_spk,
                     speaker_x_memory=speaker_x_memory,
                 )
+                if proxy is None:
+                    focal_xs = self._sample_shot_focal_center(cap, ss_offset=ss_offset, **sample_options)
+                else:
+                    focal_xs = self._sample_shot_focal_center_from_proxy(frames, **sample_options)
                 raw_shots.append(
                     build_shot_from_faces(
                         start=s_start,
@@ -645,7 +682,88 @@ class LiveReframerAdapter(BlockAdapter):
                 shots=stabilized,
             )
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
+
+    def _probe_dimensions(self, video_path: Path) -> tuple[int, int] | None:
+        try:
+            result = subprocess.run(
+                [
+                    self.ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                    str(video_path),
+                ],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            width, height = map(int, result.stdout.strip().split(","))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        return (width, height) if width > 0 and height > 0 else None
+
+    def _decode_sequential_proxy(
+        self,
+        video_path: Path,
+        *,
+        src_w: int,
+        src_h: int,
+        ss_offset: float,
+        clip_dur: float,
+        threshold: float,
+    ) -> tuple[list[float], dict[int, bytes]] | None:
+        """Decode once at 10 fps and keep only the 2 fps anchors and their companions."""
+        proxy_h = min(360, max(2, src_h // 2 * 2))
+        proxy_w = max(2, round(src_w * proxy_h / src_h) // 2 * 2)
+        frame_size = proxy_w * proxy_h * 3
+        cmd = [
+            self.ffmpeg_bin, "-v", "error", "-ss", f"{ss_offset:.3f}", "-t", f"{clip_dur:.3f}",
+            "-i", str(video_path), "-an", "-sn", "-dn",
+            "-vf", f"fps=10,scale={proxy_w}:{proxy_h}:flags=area",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+        assert proc.stdout is not None
+        # Kill a hung decoder to unblock the pipe read and let OpenCV take over.
+        timer = Timer(max(30.0, 2 * clip_dur), proc.kill)
+        try:
+            timer.start()
+            cuts: list[float] = []
+            frames: dict[int, bytes] = {}
+            previous = None
+            idx = 0
+            while data := proc.stdout.read(frame_size):
+                if len(data) != frame_size:
+                    return None
+                if idx % 5 in (0, 1):
+                    frame = np.frombuffer(data, dtype=np.uint8).reshape(proxy_h, proxy_w, 3)
+                    if idx % 5 == 0:
+                        hist = _scene_histogram(frame)
+                        if previous is not None and _is_scene_cut(previous, hist, threshold):
+                            cuts.append(idx / 10)
+                        previous = hist
+                    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    if ok:
+                        frames[idx] = jpeg.tobytes()
+                    del frame
+                idx += 1
+            if proc.wait(timeout=5) == 0 and frames:
+                return cuts, frames
+            return None
+        except (OSError, subprocess.TimeoutExpired, cv2.error):
+            return None
+        finally:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdout.close()
+            proc.wait()
 
     def _detect_scene_cuts(
         self,
@@ -666,16 +784,9 @@ class LiveReframerAdapter(BlockAdapter):
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
-            small = _downscale_to_360p(frame)
-            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-            hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
-            cv2.normalize(hist, hist)
-
-            if prev_hist is not None:
-                corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
-                diff = 1.0 - max(0.0, min(1.0, corr))
-                if diff >= threshold:
-                    cuts.append(round(t_local, 3))
+            hist = _scene_histogram(_downscale_to_360p(frame))
+            if prev_hist is not None and _is_scene_cut(prev_hist, hist, threshold):
+                cuts.append(round(t_local, 3))
             prev_hist = hist
             t_local += step_sec
         return cuts
@@ -702,21 +813,64 @@ class LiveReframerAdapter(BlockAdapter):
         speaker_x_memory: dict[str, float],
     ) -> list[float]:
         """Sample adjacent `(t, t + 100ms)` 360p frame pairs for YuNet Mouth ROI or Motion/Saliency fallback."""
+        def read_pair(t_loc: float) -> tuple[np.ndarray | None, np.ndarray | None]:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (ss_offset + t_loc) * 1000.0)
+            ok1, frame1 = cap.read()
+            if not ok1 or frame1 is None:
+                return None, None
+            cap.set(cv2.CAP_PROP_POS_MSEC, (ss_offset + t_loc + 0.1) * 1000.0)
+            ok2, frame2 = cap.read()
+            small2 = _downscale_to_360p(frame2) if ok2 and frame2 is not None else None
+            return _downscale_to_360p(frame1), small2
+
+        return self._sample_focal_centers(
+            read_pair, shot_start, shot_end, active_speaker, speaker_x_memory
+        )
+
+    def _sample_shot_focal_center_from_proxy(
+        self,
+        frames: dict[int, bytes],
+        *,
+        shot_start: float,
+        shot_end: float,
+        active_speaker: str | None,
+        speaker_x_memory: dict[str, float],
+    ) -> list[float]:
+        anchors = [
+            k for k in range(math.ceil(shot_start * 2) * 5, math.floor(shot_end * 2) * 5 + 1, 5)
+            if k in frames and k + 1 in frames
+        ]
+        if not anchors:
+            return []
+
+        def read_pair(t_loc: float) -> tuple[np.ndarray | None, np.ndarray | None]:
+            target = round(t_loc * 2) * 5
+            k = min(anchors, key=lambda anchor: abs(anchor - target))
+            first = cv2.imdecode(np.frombuffer(frames[k], dtype=np.uint8), cv2.IMREAD_COLOR)
+            second = cv2.imdecode(np.frombuffer(frames[k + 1], dtype=np.uint8), cv2.IMREAD_COLOR)
+            return first, second
+
+        return self._sample_focal_centers(
+            read_pair, shot_start, shot_end, active_speaker, speaker_x_memory
+        )
+
+    def _sample_focal_centers(
+        self,
+        read_pair: Callable[[float], tuple[np.ndarray | None, np.ndarray | None]],
+        shot_start: float,
+        shot_end: float,
+        active_speaker: str | None,
+        speaker_x_memory: dict[str, float],
+    ) -> list[float]:
         dur = max(0.1, shot_end - shot_start)
         sample_points = [shot_start + dur * frac for frac in (0.25, 0.5, 0.75)]
         face_centers: list[float] = []
         motion_centers: list[float] = []
 
         for t_loc in sample_points:
-            cap.set(cv2.CAP_PROP_POS_MSEC, (ss_offset + t_loc) * 1000.0)
-            ok1, frame1 = cap.read()
-            if not ok1 or frame1 is None:
+            small1, small2 = read_pair(t_loc)
+            if small1 is None:
                 continue
-            small1 = _downscale_to_360p(frame1)
-
-            cap.set(cv2.CAP_PROP_POS_MSEC, (ss_offset + t_loc + 0.1) * 1000.0)
-            ok2, frame2 = cap.read()
-            small2 = _downscale_to_360p(frame2) if (ok2 and frame2 is not None) else None
 
             det1 = self._detect_faces_360p(small1)
             det2 = self._detect_faces_360p(small2) if small2 is not None else None

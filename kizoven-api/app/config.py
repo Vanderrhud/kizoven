@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     renderer_preset: str = "veryfast"
     renderer_threads: int = 2
     renderer_words_per_caption: int = 4
+    renderer_fonts_dir: str = ""
     renderer_timeout_sec: int = 600
 
     # External AI / Cloud API keys

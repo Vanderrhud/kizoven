@@ -1,0 +1,30 @@
+{
+  "fonts": [
+    {
+      "filename": "Lato-Black.ttf",
+      "family": "Lato Black",
+      "style": "Black",
+      "sha256": "808c62839c62dbce7de689af7603666fc7f8b81e0df537d8a5212c87580d4337",
+      "license": "OFL.txt"
+    },
+    {
+      "filename": "NotoSans-Bold.ttf",
+      "family": "Noto Sans",
+      "style": "Bold",
+      "sha256": "53b53721b1910c7e058c4f012126b41273d493b04d69c1ac50924f7eff8e8039",
+      "license": "OFL.txt"
+    },
+    {
+      "filename": "NotoSans-Regular.ttf",
+      "family": "Noto Sans",
+      "style": "Regular",
+      "sha256": "97eaf07030b89da4eceace86b12f4d7debb3cb212082c3938803eac7111221c9",
+      "license": "OFL.txt"
+    }
+  ],
+  "presets": {
+    "viral_pop": "Lato Black",
+    "boxed_highlight": "Lato Black",
+    "clean_karaoke": "Noto Sans"
+  }
+}

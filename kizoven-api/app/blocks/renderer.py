@@ -30,6 +30,8 @@ from app.contracts.schemas import (
     WordEdit,
     WordTimestamp,
     map_global_interval_to_clip_spans,
+    seconds_to_ticks,
+    ticks_to_ass_centiseconds,
     total_spans_duration,
 )
 
@@ -48,8 +50,10 @@ _NOISE_TOKEN_RE = re.compile(
 
 def format_ass_timestamp(sec: float) -> str:
     """Format seconds as ASS timestamp `H:MM:SS.cc`."""
-    clamped = max(0.0, float(sec))
-    total_cs = int(round(clamped * 100.0))
+    return _format_ass_centiseconds(ticks_to_ass_centiseconds(seconds_to_ticks(sec)))
+
+
+def _format_ass_centiseconds(total_cs: int) -> str:
     cs = total_cs % 100
     total_sec = total_cs // 100
     s = total_sec % 60
@@ -145,6 +149,7 @@ def generate_ass_subtitles(
         ClipSpan(start=trim_start_sec, end=trim_end_sec, segment_ids=["S001"])
     ]
     clip_dur = max(0.5, total_spans_duration(eff_spans))
+    clip_ticks = seconds_to_ticks(clip_dur)
     words: list[WordTimestamp] = []
 
     if subtitle_preset != "none":
@@ -186,7 +191,9 @@ def generate_ass_subtitles(
                 )
                 if not mapped:
                     continue
-                s, e = max(mapped, key=lambda iv: iv[1] - iv[0])
+                s, e = max(
+                    mapped, key=lambda iv: seconds_to_ticks(iv[1]) - seconds_to_ticks(iv[0])
+                )
                 words.append(
                     WordTimestamp(
                         word=clean_tok.upper() if subtitle_style and subtitle_style.uppercase else clean_tok,
@@ -241,15 +248,16 @@ def generate_ass_subtitles(
     chunks: list[list[WordTimestamp]] = []
     cur: list[WordTimestamp] = []
     cap_size = max(1, words_per_caption)
+    silence_gap_ticks = seconds_to_ticks(silence_gap_sec)
 
     for w in words:
         if cur:
-            gap = w.start - cur[-1].end
+            gap = seconds_to_ticks(w.start) - seconds_to_ticks(cur[-1].end)
             speaker_changed = bool(
                 w.speaker and cur[-1].speaker and w.speaker != cur[-1].speaker
             )
             projected_chars = sum(len(cw.word) for cw in cur) + len(cur) + len(w.word)
-            if gap > silence_gap_sec or speaker_changed or projected_chars > max_chars_per_line:
+            if gap > silence_gap_ticks or speaker_changed or projected_chars > max_chars_per_line:
                 chunks.append(cur)
                 cur = []
 
@@ -263,17 +271,20 @@ def generate_ass_subtitles(
         chunks.append(cur)
 
     events: list[str] = []
+    tail_ticks = seconds_to_ticks(0.15)
     for chunk in chunks:
-        line_start = chunk[0].start
-        raw_last_end = chunk[-1].end
-        line_end = round(min(clip_dur, max(line_start + 0.15, raw_last_end + 0.15)), 3)
+        line_start = seconds_to_ticks(chunk[0].start)
+        raw_last_end = seconds_to_ticks(chunk[-1].end)
+        line_end = min(clip_ticks, max(line_start, raw_last_end) + tail_ticks)
 
         # Cumulative centisecond locking from `line_start` + space-anchored `{\k<gap_cs>} `
         pieces: list[str] = []
         cursor_cs = 0
         for idx, w in enumerate(chunk):
-            w_start_cs = max(cursor_cs, int(round((w.start - line_start) * 100.0)))
-            w_end_cs = max(w_start_cs + 5, int(round((w.end - line_start) * 100.0)))
+            w_start_cs = ticks_to_ass_centiseconds(seconds_to_ticks(w.start) - line_start)
+            w_end_cs = ticks_to_ass_centiseconds(seconds_to_ticks(w.end) - line_start)
+            w_start_cs = max(cursor_cs, w_start_cs)
+            w_end_cs = max(w_start_cs + 5, w_end_cs)
             word_cs = w_end_cs - w_start_cs
 
             if idx > 0:
@@ -289,8 +300,8 @@ def generate_ass_subtitles(
             continue
         dialogue = "".join(pieces)
         events.append(
-            f"Dialogue: 0,{format_ass_timestamp(line_start)},"
-            f"{format_ass_timestamp(line_end)},Karaoke,,0,0,0,,{dialogue}"
+            f"Dialogue: 0,{_format_ass_centiseconds(ticks_to_ass_centiseconds(line_start))},"
+            f"{_format_ass_centiseconds(ticks_to_ass_centiseconds(line_end))},Karaoke,,0,0,0,,{dialogue}"
         )
 
     return header + "\n".join(events) + ("\n" if events else "")
@@ -327,9 +338,30 @@ def _crop_box_for_aspect(
 
     crop_x = int(round(center_x - crop_w / 2.0))
     crop_y = int(round(center_y - crop_h / 2.0))
-    crop_x = max(0, min(src_w - crop_w, crop_x))
-    crop_y = max(0, min(src_h - crop_h, crop_y))
+    crop_x = _even(max(0, min(src_w - crop_w, crop_x)), minimum=0)
+    crop_y = _even(max(0, min(src_h - crop_h, crop_y)), minimum=0)
     return crop_w, crop_h, crop_x, crop_y
+
+
+def resolve_pinned_fonts_dir(configured: str = "") -> Path | None:
+    """Find the bundled subtitle fonts, the E2B template fonts, or the configured directory."""
+    if configured:
+        candidates = (Path(configured).expanduser(),)
+    else:
+        candidates = (
+            Path(__file__).resolve().parents[1] / "assets" / "fonts",
+            Path("/opt/autoclipper/fonts"),
+        )
+    for path in candidates:
+        if path.is_dir() and any(font.is_file() for font in path.glob("*.ttf")):
+            return path.resolve()
+    return None
+
+
+def _escape_ffmpeg_filter_value(value: Path | str) -> str:
+    # FFmpeg parses filtergraph separators before parsing individual option values.
+    option = re.sub(r"([\\:'])", r"\\\1", str(value))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", option)
 
 
 def build_ffmpeg_filtergraph(
@@ -341,11 +373,14 @@ def build_ffmpeg_filtergraph(
     trim_start_sec: float | None = None,
     trim_end_sec: float | None = None,
     clip_dur_sec: float | None = None,
+    fonts_dir: Path | str | None = None,
 ) -> tuple[str, bool]:
     """Build single-shot, True Multi-Shot (`trim`+`crop`+`concat`), or `fit_blur` FFmpeg filtergraph."""
     src_w = max(2, plan.source_width)
     src_h = max(2, plan.source_height)
-    ass_suffix = f",ass={ass_rel_path}" if ass_rel_path else ""
+    ass_suffix = f",ass={_escape_ffmpeg_filter_value(ass_rel_path)}" if ass_rel_path else ""
+    if ass_rel_path and fonts_dir is not None:
+        ass_suffix += f":fontsdir={_escape_ffmpeg_filter_value(fonts_dir)}"
     target_aspect = float(out_w) / float(out_h)
 
     first_shot = plan.shots[0]
@@ -698,6 +733,7 @@ class LiveRendererAdapter(BlockAdapter):
         ss_offset = max(0.0, round(item.trim_start_sec - item.buffer_start_sec, 3))
         clip_dur = max(0.5, total_spans_duration(spans))
 
+        fonts_dir = resolve_pinned_fonts_dir(cfg.renderer_fonts_dir)
         filter_spec, is_complex = build_ffmpeg_filtergraph(
             plan,
             out_w=out_w,
@@ -706,6 +742,7 @@ class LiveRendererAdapter(BlockAdapter):
             trim_start_sec=item.trim_start_sec,
             trim_end_sec=item.trim_end_sec,
             clip_dur_sec=clip_dur,
+            fonts_dir=fonts_dir,
         )
 
         prefix: list[str] = []
