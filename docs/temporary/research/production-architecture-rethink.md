@@ -112,7 +112,7 @@ This map tracks architectural items from the Codex blueprints (excluding UI rede
 | **Remaining** | E2B worker direct manifest publication (`sandbox_worker.py`) | Remote worker output sync still relies on file `mtime`/`size` scanning rather than direct per-attempt manifest publication. |
 | **Remaining** | Media engine precision & Reframer optimization | Integer `90,000 ticks/s` timeline, pinned identical font binaries between browser and worker, sequential low-res proxy decoding in `Reframer`, and crop-track reuse for text-only rerenders are not built. |
 | **Implemented** | Curator discovery quality upgrades *(Wave B2, archived `2026-12-21-curator-context-and-boundary-alignment`)* | Bounded leading/trailing neighbor chunk overlap (`build_overlapping_transcript_chunks`), deterministic sentence/pause boundary alignment (`align_span_boundaries`) for mixed Indonesian + English speech, and mixed-language curation prompt guidance live in `curator.py`. |
-| **Remaining** | Cursor/limit pagination on Assets Library API (`GET /jobs`, `GET /clips`) | Endpoints still return full lists without pagination. |
+| **Implemented** | Cursor/limit pagination on Assets Library API (`GET /jobs`, `GET /clips`) *(Wave C1, archived `2026-12-22-assets-library-pagination`)* | Keyset cursor pagination (`limit` 1..100 default 50, opaque `cursor`, `has_more`, `next_cursor`), deterministic tie-breaker ordering, composite indexes, and page-only enrichment live in `db.py` and `routes.py`. |
 
 #### Recommended Wave Order & Branch Decision (Backend-First)
 
@@ -123,11 +123,11 @@ This map tracks architectural items from the Codex blueprints (excluding UI rede
 - **Wave B — Media Delivery & Discovery Quality *(Completed; `#6` Playable Draft Preview parked 2026-12-21 until founder self-testing)***:
   1. *(Done — Wave B1)* Split media delivery (`#7`: anonymous/signed playback grants with verified HTTP `206 Range` + auto-renewal for rendered and clean raw clips vs. attachment download grants, archived `2026-12-21-split-media-delivery`).
   2. *(Done — Wave B2)* Curator discovery quality upgrades (`#10`: neighboring chunk context and tighter sentence/pause alignment for mixed Indonesian + English speech, archived `2026-12-21-curator-context-and-boundary-alignment`).
-- **Wave C — Scale Hardening & Media Engine Precision**:
-  7. Resumable/chunked upload pipeline with staging-to-immutable verification.
-  8. E2B worker direct manifest publication (`sandbox_worker.py`, replacing `mtime`/`size` scan).
-  9. Media engine precision (`90,000 ticks/s` integer timeline, pinned identical font binaries, sequential low-res Reframer proxy, crop-track reuse for text-only rerenders).
-  10. Cursor/limit pagination for `GET /jobs` and `GET /clips`.
+- **Wave C — Scale Hardening & Media Engine Precision *(In Progress)***:
+  1. *(Done — Wave C1)* Cursor/limit pagination for `GET /api/jobs` and `GET /api/clips` (archived `2026-12-22-assets-library-pagination`).
+  2. Resumable/chunked upload pipeline with staging-to-immutable verification.
+  3. Media engine precision (`90,000 ticks/s` integer timeline, pinned identical font binaries, sequential low-res Reframer proxy, crop-track reuse for text-only rerenders).
+  4. E2B worker direct manifest publication (`sandbox_worker.py`, replacing `mtime`/`size` scan).
 
 ## Conclusion
 

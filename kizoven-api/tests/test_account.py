@@ -414,7 +414,12 @@ def test_account_erases_owned_workspace_and_releases_identities(
         assert client.get("/api/auth/me").json()["auth_providers"] == ["email", "google"]
         assert client.get("/api/auth/me").json()["user_id"] == signup.json()["user_id"]
     assert client.get("/api/auth/me").json()["user_id"] != user_id
-    assert client.get("/api/jobs").json() == {"jobs": []}
+    assert client.get("/api/jobs").json() == {
+        "jobs": [],
+        "limit": 50,
+        "has_more": False,
+        "next_cursor": None,
+    }
     assert client.get("/api/billing/balance").json()["balance"] == 0
 
 

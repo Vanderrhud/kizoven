@@ -48,6 +48,8 @@ With `EMBEDDED_WORKER=false`, the API enqueues background work and the standalon
 
 The workspace retrieves video job data from the backend and reads saved browser-local images for owner-scoped preview, download, and deletion. The local image section appears only when the current user has saved items.
 
+`GET /api/jobs` and `GET /api/clips` return owner-scoped pages in the `jobs` and `clips` arrays. Both accept a `limit` from 1 to 100 (default 50) and return `limit`, `has_more`, and `next_cursor`. Omit `cursor` for the first page. When `has_more` is true, pass the opaque `next_cursor` as `cursor` with the same endpoint and `job_id` filter, if present. The final page returns `next_cursor: null`. Jobs and user-wide clips are ordered newest first with ID tie-breakers. Clips filtered by `job_id` are ordered by ascending clip ID.
+
 ## Data Storage
 
 - PostgreSQL stores users and their account preferences, auth identities, sessions, OAuth PKCE states, credit accounts and ledger entries, video jobs, processing block states, leased queue entries (`lease_token`, `lease_expires_at`), and draft clip heads in `job_clips`, frozen `clip_revisions`, and `clip_exports` receipts. The account API reads and writes preferences directly in PostgreSQL.

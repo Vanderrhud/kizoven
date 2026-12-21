@@ -73,6 +73,7 @@ from app.orchestrator.runner import (
 from app.storage.db import (
     JOB_EVENTS_CHANNEL,
     ClipRecordNotFoundError,
+    InvalidPaginationCursorError,
     JobActiveError,
     JobRecordNotFoundError,
     JobRepository,
@@ -364,16 +365,23 @@ def create_job(
 def list_jobs(
     request: Request,
     user_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """List jobs owned by the authenticated user, ordered newest first."""
+    """List a page of jobs owned by the authenticated user, newest first."""
     del user_id
     runner = _get_runner(request)
-    jobs = [
-        runner.enrich_job(j)
-        for j in runner.repo.list_jobs(user_id=current_user.user_id)
-    ]
-    return {"jobs": jobs}
+    try:
+        page = runner.repo.list_jobs_page(user_id=current_user.user_id, limit=limit, cursor=cursor)
+    except InvalidPaginationCursorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Invalid pagination cursor.") from exc
+    return {
+        "jobs": [runner.enrich_job(job) for job in page["jobs"]],
+        "limit": page["limit"],
+        "has_more": page["has_more"],
+        "next_cursor": page["next_cursor"],
+    }
 
 
 @router.get("/clips")
@@ -381,15 +389,24 @@ def list_clips(
     request: Request,
     user_id: str | None = Query(default=None),
     job_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Fast-history endpoint querying `job_clips` owned by the authenticated user."""
+    """List a page of clips owned by the authenticated user."""
     del user_id
     runner = _get_runner(request)
-    return {
-        "clips": runner.repo.list_job_clips(
-            job_id=job_id, user_id=current_user.user_id
+    try:
+        page = runner.repo.list_job_clips_page(
+            job_id=job_id, user_id=current_user.user_id, limit=limit, cursor=cursor
         )
+    except InvalidPaginationCursorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Invalid pagination cursor.") from exc
+    return {
+        "clips": page["clips"],
+        "limit": page["limit"],
+        "has_more": page["has_more"],
+        "next_cursor": page["next_cursor"],
     }
 
 

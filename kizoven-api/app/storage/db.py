@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import queue
 import threading
@@ -61,6 +62,71 @@ class RevisionConflictError(RuntimeError):
 
 class JobLeaseLostError(RuntimeError):
     """The worker no longer holds the active PostgreSQL lease for this job."""
+
+
+class InvalidPaginationCursorError(ValueError):
+    """The cursor is malformed or belongs to a different listing."""
+
+
+_PAGINATION_CURSOR_FIELDS = {
+    "jobs": ("created_at", "job_id"),
+    "clips": ("created_at", "job_id", "clip_id"),
+    "job_clips": ("job_id", "clip_id"),
+}
+
+
+def _validate_pagination_cursor(
+    payload: Any, expected_kind: str, job_id: str | None
+) -> None:
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("v")) is not int
+        or payload["v"] != 1
+        or expected_kind not in _PAGINATION_CURSOR_FIELDS
+        or payload.get("kind") != expected_kind
+    ):
+        raise InvalidPaginationCursorError("Invalid pagination cursor.")
+
+    for field in _PAGINATION_CURSOR_FIELDS[expected_kind]:
+        value = payload.get(field)
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise InvalidPaginationCursorError("Invalid pagination cursor.")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise InvalidPaginationCursorError("Invalid pagination cursor.") from exc
+
+    if expected_kind == "job_clips" and payload["job_id"] != job_id:
+        raise InvalidPaginationCursorError("Invalid pagination cursor.")
+
+
+def encode_pagination_cursor(
+    kind: str, *, job_id: str, created_at: str | None = None, clip_id: str | None = None
+) -> str:
+    """Encode the sort keys of the last item on a page."""
+    fields = {"created_at": created_at, "job_id": job_id, "clip_id": clip_id}
+    payload = {"v": 1, "kind": kind}
+    payload.update({field: fields[field] for field in _PAGINATION_CURSOR_FIELDS.get(kind, ())})
+    _validate_pagination_cursor(payload, kind, job_id)
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_pagination_cursor(
+    cursor: str, *, expected_kind: str, job_id: str | None = None
+) -> dict[str, Any]:
+    """Decode and validate a cursor before using its keys in a query."""
+    if not isinstance(cursor, str) or not cursor:
+        raise InvalidPaginationCursorError("Invalid pagination cursor.")
+    try:
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
+            raise ValueError("Non-canonical cursor encoding.")
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise InvalidPaginationCursorError("Invalid pagination cursor.") from exc
+    _validate_pagination_cursor(payload, expected_kind, job_id)
+    return payload
 
 
 def _parse_uuid_str(value: str | uuid.UUID | None) -> str | None:
@@ -577,7 +643,7 @@ class JobRepository:
                 );
                 """
             )
-            # 5 Required PostgreSQL indexes for fast SaaS history & queue polling
+            # PostgreSQL indexes for history listings and queue polling
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs (user_id, created_at DESC);"
             )
@@ -592,6 +658,14 @@ class JobRepository:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_job_clips_user_created ON job_clips (user_id, created_at DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_user_created_id "
+                "ON jobs (user_id, created_at DESC, job_id DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_clips_user_created_id "
+                "ON job_clips (user_id, created_at DESC, job_id DESC, clip_id DESC);"
             )
 
             conn.execute(
@@ -1406,14 +1480,44 @@ class JobRepository:
         with self._connect() as conn:
             if user_id is not None and user_id.strip():
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE user_id = %s ORDER BY created_at DESC",
+                    "SELECT * FROM jobs WHERE user_id = %s ORDER BY created_at DESC, job_id DESC",
                     (user_id.strip(),),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC"
+                    "SELECT * FROM jobs ORDER BY created_at DESC, job_id DESC"
                 ).fetchall()
             return [self._hydrate_job(conn, row) for row in rows]
+
+    def list_jobs_page(
+        self, *, user_id: str | None = None, limit: int = 50, cursor: str | None = None
+    ) -> dict[str, Any]:
+        """Return one page of jobs in descending creation order."""
+        filters = []
+        params: list[str | int] = []
+        if user_id is not None:
+            filters.append("user_id = %s")
+            params.append(user_id)
+        if cursor is not None:
+            anchor = decode_pagination_cursor(cursor, expected_kind="jobs")
+            filters.append("(created_at, job_id) < (%s, %s)")
+            params.extend((anchor["created_at"], anchor["job_id"]))
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM jobs{where} ORDER BY created_at DESC, job_id DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            jobs = [self._hydrate_job(conn, row) for row in rows[:limit]]
+
+        has_more = len(rows) > limit
+        next_cursor = None
+        if has_more:
+            last = rows[limit - 1]
+            next_cursor = encode_pagination_cursor(
+                "jobs", created_at=last["created_at"], job_id=last["job_id"]
+            )
+        return {"jobs": jobs, "limit": limit, "has_more": has_more, "next_cursor": next_cursor}
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         """Fetch a single job, its 6 ordered block states, and any persisted `job_clips`."""
@@ -2026,14 +2130,67 @@ class JobRepository:
                 ).fetchall()
             elif user_id:
                 rows = conn.execute(
-                    "SELECT * FROM job_clips WHERE user_id = %s ORDER BY created_at DESC",
+                    "SELECT * FROM job_clips WHERE user_id = %s "
+                    "ORDER BY created_at DESC, job_id DESC, clip_id DESC",
                     (user_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM job_clips ORDER BY created_at DESC"
+                    "SELECT * FROM job_clips ORDER BY created_at DESC, job_id DESC, clip_id DESC"
                 ).fetchall()
             return self._attach_clip_exports(conn, [self._normalize_clip_row(dict(r)) for r in rows])
+
+    def list_job_clips_page(
+        self,
+        *,
+        job_id: str | None = None,
+        user_id: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Return one page of user-wide or job-scoped clip history."""
+        filters = []
+        params: list[str | int] = []
+        if user_id is not None:
+            filters.append("user_id = %s")
+            params.append(user_id)
+
+        kind = "job_clips" if job_id is not None else "clips"
+        anchor = (
+            decode_pagination_cursor(cursor, expected_kind=kind, job_id=job_id)
+            if cursor is not None else None
+        )
+        if job_id is not None:
+            order = "clip_id ASC"
+            filters.append("job_id = %s")
+            params.append(job_id)
+            if anchor is not None:
+                filters.append("clip_id > %s")
+                params.append(anchor["clip_id"])
+        else:
+            order = "created_at DESC, job_id DESC, clip_id DESC"
+            if anchor is not None:
+                filters.append("(created_at, job_id, clip_id) < (%s, %s, %s)")
+                params.extend((anchor["created_at"], anchor["job_id"], anchor["clip_id"]))
+
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM job_clips{where} ORDER BY {order} LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            clips = self._attach_clip_exports(
+                conn, [self._normalize_clip_row(dict(row)) for row in rows[:limit]]
+            )
+
+        has_more = len(rows) > limit
+        next_cursor = None
+        if has_more:
+            last = rows[limit - 1]
+            next_cursor = encode_pagination_cursor(
+                kind, created_at=last["created_at"], job_id=last["job_id"], clip_id=last["clip_id"]
+            )
+        return {"clips": clips, "limit": limit, "has_more": has_more, "next_cursor": next_cursor}
 
     def delete_job(self, job_id: str) -> bool:
         """Delete a job and cascade its block, queue, and clip rows. Returns True if deleted."""
