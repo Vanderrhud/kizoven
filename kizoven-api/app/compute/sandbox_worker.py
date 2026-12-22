@@ -16,31 +16,40 @@ from app.config import Settings, get_settings
 from app.contracts.schemas import (
     ClipOverrides,
     ClipsPlanArtifact,
+    CropPlanArtifact,
     JobConfig,
     MetaArtifact,
     RawClipsArtifact,
     RenderManifestArtifact,
     TranscriptArtifact,
 )
-from app.contracts.workspace import JobWorkspace, extract_upload_filename
-from app.storage.adapter import R2StorageAdapter, StorageAdapter, create_storage_adapter
+from app.contracts.workspace import (
+    InvalidArtifactPathError,
+    JobWorkspace,
+    extract_upload_filename,
+    is_private_job_path,
+    validate_artifact_rel_path,
+    validate_attempt_token,
+    validate_upload_filename,
+)
+from app.storage.adapter import (
+    R2StorageAdapter,
+    StorageAdapter,
+    build_attempt_rel_path,
+    create_storage_adapter,
+)
 
 RESULT_MARKER = "__AUTOCLIPPER_RESULT__:"
 
 
-def _load_sync_manifest(path: Path) -> dict[str, list[int]]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_sync_manifest(path: Path, manifest: dict[str, list[int]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+BLOCK_OUTPUT_MANIFESTS = {
+    "ingestor": ("01_meta.json", MetaArtifact),
+    "transcriber": ("02_transcript.json", TranscriptArtifact),
+    "curator": ("03_clips_plan.json", ClipsPlanArtifact),
+    "clip_fetcher": ("04_clips_raw.json", RawClipsArtifact),
+    "reframer": ("04_crop_plan.json", CropPlanArtifact),
+    "renderer": ("06_render_manifest.json", RenderManifestArtifact),
+}
 
 
 def _pull_missing_prerequisites(
@@ -53,10 +62,23 @@ def _pull_missing_prerequisites(
     workspace: JobWorkspace,
     storage: StorageAdapter,
     target_clip_id: str | None = None,
+    attempt_token: str | None = None,
 ) -> None:
-    """Pull missing required artifacts from R2 into the E2B `/tmp/workspace/<job_id>/`."""
-    if storage.backend_name != "r2":
+    """Hydrate missing prerequisites from attempt staging or canonical storage."""
+    already_staged = hasattr(storage, "staged_files")
+    if storage.backend_name != "r2" and attempt_token is None and not already_staged:
         return
+
+    def fetch_missing(rel: str) -> None:
+        if workspace.has_artifact(rel):
+            return
+        if attempt_token is not None and not already_staged:
+            staged_rel = build_attempt_rel_path(attempt_token, rel)
+            if storage.exists(job_id, staged_rel):
+                storage.fetch_file(job_id, staged_rel, workspace.resolve_artifact_path(rel))
+                return
+        if storage.exists(job_id, rel):
+            storage.fetch_file(job_id, rel, workspace.resolve_artifact_path(rel))
 
     # Ensure uploaded_media source file is present inside E2B workspace for ingestor/clip_fetcher
     if source_type == "uploaded_media" and block_name in ("ingestor", "clip_fetcher"):
@@ -77,86 +99,140 @@ def _pull_missing_prerequisites(
                 storage.fetch_file(job_id, rel_path, dest)
 
     for req in required_artifacts:
-        if not workspace.has_artifact(req) and storage.exists(job_id, req):
-            storage.fetch_file(job_id, req, workspace.resolve_artifact_path(req))
+        fetch_missing(req)
 
     # For single-clip merge-in-place re-renders, pull existing downstream manifests if present
     if target_clip_id and block_name in ("clip_fetcher", "reframer", "renderer"):
         for manifest_rel in ("04_clips_raw.json", "04_crop_plan.json", "06_render_manifest.json"):
-            if not workspace.has_artifact(manifest_rel) and storage.exists(job_id, manifest_rel):
-                storage.fetch_file(
-                    job_id, manifest_rel, workspace.resolve_artifact_path(manifest_rel)
-                )
+            fetch_missing(manifest_rel)
 
     if block_name in ("transcriber", "clip_fetcher") and workspace.has_artifact("01_meta.json"):
         meta = workspace.read_json_artifact("01_meta.json", MetaArtifact)
         for optional_rel in (meta.audio_path, meta.caption_path):
-            if (
-                optional_rel
-                and not workspace.has_artifact(optional_rel)
-                and storage.exists(job_id, optional_rel)
-            ):
-                storage.fetch_file(
-                    job_id, optional_rel, workspace.resolve_artifact_path(optional_rel)
-                )
+            if optional_rel:
+                fetch_missing(optional_rel)
 
     if block_name in ("reframer", "renderer") and workspace.has_artifact("04_clips_raw.json"):
         raw = workspace.read_json_artifact("04_clips_raw.json", RawClipsArtifact)
         for item in raw.clips:
             if target_clip_id and item.clip_id != target_clip_id:
                 continue
-            if not workspace.has_artifact(item.raw_path) and storage.exists(job_id, item.raw_path):
-                storage.fetch_file(
-                    job_id, item.raw_path, workspace.resolve_artifact_path(item.raw_path)
-                )
+            fetch_missing(item.raw_path)
 
 
-def _dirty_sync_to_storage(
+def _without_symlinks(workspace: JobWorkspace, rel: str) -> Path:
+    path = workspace.job_dir
+    for part in rel.split("/"):
+        path = path / part
+        if path.is_symlink():
+            raise InvalidArtifactPathError(f"Artifact uses a symlink: {rel}")
+    return path
+
+
+def collect_block_output_artifacts(
+    block_name: str,
+    workspace: JobWorkspace,
+    *,
+    target_clip_id: str | None = None,
+    skip_files: set[str] | None = None,
+) -> tuple[list[str], str]:
+    """Validate one block's entire publication set and put its manifest last."""
+    manifest_rel, manifest_model = BLOCK_OUTPUT_MANIFESTS[block_name]
+    skipped = skip_files or set()
+
+    def validate_file(path: str, *, optional: bool = False) -> str | None:
+        rel = validate_artifact_rel_path(path)
+        if is_private_job_path(rel) or rel.startswith(("uploads/", "_raw_audio.")):
+            raise InvalidArtifactPathError(f"Artifact cannot be published: {rel}")
+        if rel in skipped:
+            if optional:
+                return None
+            raise InvalidArtifactPathError(f"Required artifact is excluded: {rel}")
+        if not _without_symlinks(workspace, rel).is_file():
+            raise FileNotFoundError(f"Output artifact not found: {rel}")
+        return rel
+
+    validate_file(manifest_rel)
+    manifest = workspace.read_json_artifact(manifest_rel, manifest_model)
+    media_paths: list[str] = []
+    if isinstance(manifest, MetaArtifact):
+        media_paths = [path for path in (manifest.audio_path, manifest.caption_path) if path]
+    elif isinstance(manifest, RawClipsArtifact):
+        media_paths = [
+            item.raw_path for item in manifest.clips
+            if target_clip_id is None or item.clip_id == target_clip_id
+        ]
+    elif isinstance(manifest, RenderManifestArtifact):
+        for item in manifest.outputs:
+            if target_clip_id is None or item.clip_id == target_clip_id:
+                media_paths.extend((item.output_path, item.subtitle_path))
+                if item.poster_path is not None:
+                    media_paths.append(item.poster_path)
+
+    if (
+        target_clip_id is not None
+        and block_name in ("clip_fetcher", "renderer")
+        and not media_paths
+    ):
+        raise ValueError(f"{manifest_rel} has no output for {target_clip_id}")
+    ordered: dict[str, None] = {}
+    for path in media_paths:
+        rel = validate_file(path, optional=block_name == "ingestor")
+        if rel == manifest_rel:
+            raise InvalidArtifactPathError(f"Manifest references itself as media: {rel}")
+        if rel is not None:
+            ordered[rel] = None
+    return [*ordered, manifest_rel], manifest_rel
+
+
+def publish_block_outputs(
     *,
     job_id: str,
     block_name: str,
     workspace: JobWorkspace,
     storage: StorageAdapter,
-    manifest_path: Path,
+    target_clip_id: str | None = None,
     skip_files: set[str] | None = None,
-) -> list[str]:
-    """Upload only new or modified workspace artifacts to R2 and clean up rendered raw slices."""
-    manifest = _load_sync_manifest(manifest_path)
-    synced_artifacts: list[str] = []
-    skipped = skip_files or set()
-
-    for rel in sorted(workspace.list_artifacts(), key=lambda rel: (rel.endswith(".json"), rel)):
-        if rel.startswith("_raw_audio.") or rel in skipped:
-            continue
-        local_file = workspace.resolve_artifact_path(rel)
-        if not local_file.is_file():
-            continue
-        synced_artifacts.append(rel)
-        if storage.backend_name != "r2":
-            continue
-        stat = local_file.stat()
-        sig = [int(stat.st_size), int(stat.st_mtime_ns)]
-        if manifest.get(rel) == sig:
-            continue
-        storage.save_file(job_id, rel, local_file)
-        manifest[rel] = sig
-
-    # After Block 6 uploads output/clip_XX.mp4, remove clips_raw/clip_XX.mp4 inside E2B disk
-    if block_name == "renderer" and workspace.has_artifact("06_render_manifest.json"):
-        render_manifest = workspace.read_json_artifact(
-            "06_render_manifest.json", RenderManifestArtifact
-        )
+    attempt_token: str | None = None,
+) -> dict[str, Any]:
+    """Publish validated outputs and release rendered raw slices from sandbox disk."""
+    if attempt_token is not None:
+        validate_attempt_token(attempt_token)
+    ordered, manifest_rel = collect_block_output_artifacts(
+        block_name, workspace, target_clip_id=target_clip_id, skip_files=skip_files
+    )
+    raw_paths: list[Path] = []
+    if block_name == "renderer":
+        render_manifest = workspace.read_json_artifact(manifest_rel, RenderManifestArtifact)
         for item in render_manifest.outputs:
-            raw_rel = f"clips_raw/{item.clip_id}.mp4"
-            raw_path = workspace.resolve_artifact_path(raw_rel)
-            if raw_path.is_file():
-                raw_path.unlink(missing_ok=True)
-                manifest.pop(raw_rel, None)
-                if raw_rel in synced_artifacts:
-                    synced_artifacts.remove(raw_rel)
+            if target_clip_id is None or item.clip_id == target_clip_id:
+                clip_id = validate_upload_filename(item.clip_id)
+                raw_paths.append(_without_symlinks(workspace, f"clips_raw/{clip_id}.mp4"))
 
-    _save_sync_manifest(manifest_path, manifest)
-    return synced_artifacts
+    already_staged = hasattr(storage, "staged_files")
+    token = getattr(storage, "token", None) if already_staged else attempt_token
+    backing_storage = getattr(storage, "storage", None) if already_staged else storage
+    for rel in ordered:
+        local_file = workspace.resolve_artifact_path(rel)
+        if isinstance(backing_storage, R2StorageAdapter):
+            # Direct publication must upload even when size and mtime match a prior write.
+            storage_rel = build_attempt_rel_path(token, rel) if token else rel
+            backing_storage._uploaded_signatures.pop((job_id, storage_rel), None)
+        if attempt_token is not None and not already_staged:
+            storage.stage_attempt_file(job_id, attempt_token, rel, local_file)
+        elif already_staged or storage.backend_name == "r2":
+            storage.save_file(job_id, rel, local_file)
+
+    for raw_path in raw_paths:
+        if raw_path.is_file():
+            raw_path.unlink(missing_ok=True)
+
+    return {
+        "manifest_artifact": manifest_rel,
+        "published_artifacts": ordered,
+        "staged": bool(attempt_token or already_staged),
+        "attempt_token": attempt_token or getattr(storage, "token", None),
+    }
 
 
 def execute_sandbox_block(
@@ -177,8 +253,11 @@ def execute_sandbox_block(
     settings: Settings | None = None,
     storage: StorageAdapter | None = None,
     registry: Any | None = None,
+    attempt_token: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one Lego block inside the E2B Sandbox workspace and dirty-sync outputs to R2."""
+    """Execute one Lego block inside E2B and publish its declared outputs."""
+    if attempt_token is not None:
+        validate_attempt_token(attempt_token)
     cfg = settings or get_settings()
     workspace = JobWorkspace(workspace_root, job_id)
     workspace.ensure_dirs()
@@ -200,6 +279,7 @@ def execute_sandbox_block(
         workspace=workspace,
         storage=active_storage,
         target_clip_id=target_clip_id,
+        attempt_token=attempt_token,
     )
     adapter.check_prerequisites(workspace)
 
@@ -222,21 +302,22 @@ def execute_sandbox_block(
     adapter.run(ctx)
     duration_ms = int(round((time.monotonic() - t0) * 1000))
 
-    manifest_path = workspace_root / f".sync_{job_id}.json"
-    artifacts = _dirty_sync_to_storage(
+    publication = publish_block_outputs(
         job_id=job_id,
         block_name=block_name,
         workspace=workspace,
         storage=active_storage,
-        manifest_path=manifest_path,
+        target_clip_id=target_clip_id,
         skip_files=skip_files,
+        attempt_token=attempt_token,
     )
 
     result: dict[str, Any] = {
         "job_id": job_id,
         "block_name": block_name,
         "duration_ms": duration_ms,
-        "artifacts": artifacts,
+        "artifacts": publication["published_artifacts"],
+        **publication,
     }
     if block_name == "ingestor" and workspace.has_artifact("01_meta.json"):
         meta = workspace.read_json_artifact("01_meta.json", MetaArtifact)
@@ -286,6 +367,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="E2B Sandbox block executor for Auto-Clipper")
     parser.add_argument("--job-id", default=None)
     parser.add_argument("--block", default=None)
+    parser.add_argument(
+        "--attempt-token", default=os.environ.get("AUTOCLIPPER_ATTEMPT_TOKEN", "").strip() or None
+    )
     parser.add_argument("--probe", action="store_true")
     parser.add_argument(
         "--workspace-root",
@@ -327,6 +411,7 @@ def main() -> None:
         clip_overrides=clip_overrides,
         allow_source_cache=allow_source_cache,
         billing_keys=json.loads(os.environ.get("AUTOCLIPPER_BILLING_KEYS_JSON", "{}")),
+        attempt_token=args.attempt_token,
     )
     print(f"{RESULT_MARKER}{json.dumps(result)}", flush=True)
 

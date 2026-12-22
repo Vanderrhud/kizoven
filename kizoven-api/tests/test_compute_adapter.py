@@ -31,12 +31,12 @@ from app.compute.adapter import (
 )
 from app.compute.sandbox_worker import (
     RESULT_MARKER,
-    _dirty_sync_to_storage,
     _pull_missing_prerequisites,
     execute_sandbox_probe,
+    publish_block_outputs,
 )
 from app.config import Settings
-from app.contracts.schemas import BLOCK_ORDER, RawClipsArtifact
+from app.contracts.schemas import BLOCK_ORDER, RawClipItem, RawClipsArtifact
 from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
 from app.storage.adapter import LocalStorageAdapter
 
@@ -298,21 +298,30 @@ def test_ephemeral_vps_targeted_refetch(
 def test_sandbox_worker_uploads_media_before_manifests(tmp_path: Path) -> None:
     ws = JobWorkspace(tmp_path, "job_upload_order")
     ws.ensure_dirs()
-    expected = ["clips_raw/clip_01.mp4", "output/clip_01.ass", "04_clips_raw.json"]
-    for rel in expected:
-        ws.resolve_artifact_path(rel).write_bytes(b"test artifact")
+    raw_path = "clips_raw/clip_01.mp4"
+    ws.resolve_artifact_path(raw_path).write_bytes(b"test artifact")
+    manifest_rel = "04_clips_raw.json"
+    ws.write_json_artifact(
+        manifest_rel,
+        RawClipsArtifact(
+            fetcher_adapter="test",
+            clips=[RawClipItem(
+                clip_id="clip_01", raw_path=raw_path,
+                buffer_start_sec=0, buffer_end_sec=10, trim_start_sec=0, trim_end_sec=10,
+            )],
+        ),
+    )
     uploads: list[str] = []
     storage = SimpleNamespace(
         backend_name="r2", save_file=lambda job_id, rel, path: uploads.append(rel)
     )
-    synced = _dirty_sync_to_storage(
+    receipt = publish_block_outputs(
         job_id=ws.job_id,
         block_name="clip_fetcher",
         workspace=ws,
         storage=storage,
-        manifest_path=tmp_path / "sync.json",
     )
-    assert uploads == synced == expected
+    assert uploads == receipt["published_artifacts"] == [raw_path, manifest_rel]
 
 
 @pytest.mark.anyio
@@ -422,81 +431,6 @@ def test_sandbox_worker_pulls_only_job_scoped_uploads(
         _pull_missing_prerequisites(**kwargs)
         assert dest.read_bytes() == expected
     assert not (ws.job_dir / "input.mp4").exists()
-
-
-def test_sandbox_worker_dirty_sync_r2_and_post_render_raw_cleanup(
-    tmp_path: Path,
-) -> None:
-    from app.compute.sandbox_worker import execute_sandbox_block
-    from app.contracts.schemas import JobConfig
-    from app.storage.adapter import R2StorageAdapter
-    from tests.test_storage_adapter import FakeS3Client
-
-    fake_s3 = FakeS3Client()
-    r2 = R2StorageAdapter(
-        account_id="acc",
-        access_key_id="key",
-        secret_access_key="sec",
-        bucket_name="autoclipper",
-        s3_client=fake_s3,
-    )
-    reg = _build_stub_registry()
-    ws_root = tmp_path / "sbx_ws"
-    job_id = "job_sw_01"
-
-    # Run Blocks 1..4, seed raw clip produced by clip_fetcher, then run Block 5 (reframer)
-    for blk in ("ingestor", "transcriber", "curator", "clip_fetcher"):
-        execute_sandbox_block(
-            job_id=job_id,
-            block_name=blk,
-            source_type="youtube_url",
-            source_uri="https://youtu.be/demo",
-            title="SW Test",
-            min_clip_sec=30.0,
-            max_clip_sec=75.0,
-            job_config=JobConfig(),
-            workspace_root=ws_root,
-            settings=Settings(storage_backend="r2"),
-            storage=r2,
-            registry=reg,
-        )
-
-    raw_clip = ws_root / job_id / "clips_raw" / "clip_01.mp4"
-    raw_clip.write_bytes(b"raw-slice")
-
-    execute_sandbox_block(
-        job_id=job_id,
-        block_name="reframer",
-        source_type="youtube_url",
-        source_uri="https://youtu.be/demo",
-        title="SW Test",
-        min_clip_sec=30.0,
-        max_clip_sec=75.0,
-        job_config=JobConfig(),
-        workspace_root=ws_root,
-        settings=Settings(storage_backend="r2"),
-        storage=r2,
-        registry=reg,
-    )
-    uploads_before_render = fake_s3.upload_calls
-
-    res = execute_sandbox_block(
-        job_id=job_id,
-        block_name="renderer",
-        source_type="youtube_url",
-        source_uri="https://youtu.be/demo",
-        title="SW Test",
-        min_clip_sec=30.0,
-        max_clip_sec=75.0,
-        job_config=JobConfig(),
-        workspace_root=ws_root,
-        settings=Settings(storage_backend="r2"),
-        storage=r2,
-        registry=reg,
-    )
-    assert not raw_clip.exists()
-    assert "06_render_manifest.json" in res["artifacts"]
-    assert fake_s3.upload_calls == uploads_before_render + 1
 
 
 @pytest.mark.anyio

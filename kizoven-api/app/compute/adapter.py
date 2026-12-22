@@ -8,6 +8,7 @@ import functools
 import io
 import json
 import logging
+import os
 import shutil
 import tarfile
 import tempfile
@@ -22,7 +23,13 @@ from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteErro
 from app.compute.sandbox_worker import RESULT_MARKER
 from app.config import Settings, get_settings
 from app.contracts.schemas import ClipsPlanArtifact
-from app.contracts.workspace import JobWorkspace
+from app.contracts.workspace import (
+    InvalidArtifactPathError,
+    JobWorkspace,
+    is_private_job_path,
+    validate_artifact_rel_path,
+    validate_attempt_token,
+)
 from app.storage.adapter import R2StorageAdapter, StorageAdapter
 
 if TYPE_CHECKING:
@@ -780,6 +787,11 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
         command_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
         envs = self._build_sandbox_envs(ctx, cfg, storage)
+        attempt_token = getattr(ctx, "attempt_token", None) or os.environ.get(
+            "AUTOCLIPPER_ATTEMPT_TOKEN", ""
+        ).strip()
+        if attempt_token:
+            envs["AUTOCLIPPER_ATTEMPT_TOKEN"] = validate_attempt_token(attempt_token)
         block_timeout = float(max(self.timeout_sec, int(command_timeout_sec or self.timeout_sec), 600))
         cmd = (
             f"python3 -m app.compute.sandbox_worker "
@@ -800,9 +812,26 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
                 f"E2B sandbox block '{block_name}' failed (exit {exit_code}): {err_detail[-600:]}"
             )
         parsed = _parse_worker_result(stdout) or {}
-        artifacts = parsed.get("artifacts")
-        if isinstance(artifacts, list) and isinstance(storage, R2StorageAdapter):
-            storage.update_artifact_cache(ctx.job_id, [str(a) for a in artifacts])
+        published = parsed.get("published_artifacts")
+        if published is None:
+            published = parsed.get("artifacts")
+        if (
+            isinstance(storage, R2StorageAdapter)
+            and not parsed.get("staged")
+            and isinstance(published, list)
+        ):
+            public_paths = []
+            for path in published:
+                if not isinstance(path, str):
+                    continue
+                try:
+                    rel = validate_artifact_rel_path(path)
+                except InvalidArtifactPathError:
+                    continue
+                if not is_private_job_path(rel):
+                    public_paths.append(rel)
+            if public_paths:
+                storage.update_artifact_cache(ctx.job_id, public_paths)
         return parsed
 
     async def execute_block(

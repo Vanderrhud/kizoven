@@ -62,6 +62,8 @@ The workspace retrieves video job data from the backend and reads saved browser-
 - Media files and processing artifacts are stored through the storage adapter on the local filesystem or in Cloudflare R2. Worker runs stage artifacts under attempt-scoped staging paths and fence publication against the active lease before updating canonical manifests. PostgreSQL tracks outstanding writers and commits job-scoped media cleanup records with job and account erasure. A background worker retries and verifies local and configured object storage cleanup after commit. Pending cleanup is tied to its original storage location. Outstanding R2 upload grants keep cleanup pending until write quiescence can be verified.
 - Browser local storage holds previously saved images under a user-scoped key. These images remain available for preview, download, and deletion only in the original browser and origin; new image creation is not available.
 
+E2B validates each block's typed output manifest and publishes only its declared media, scoped to the target clip for single-clip work. Media uploads precede the manifest. The sandbox can write to `attempts/<token>/` and read staged prerequisites before falling back to canonical storage. Staged receipts stay out of the parent job's R2 artifact cache. After successful publication, Renderer removes the rendered raw slices from sandbox disk and retains the R2 copies for clean playback.
+
 Database schemas and artifact contracts are defined in the code.
 
 ## External Integrations
