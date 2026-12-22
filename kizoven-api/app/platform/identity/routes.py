@@ -11,12 +11,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.auth.dependencies import (
+from app.platform.identity.dependencies import (
     enforce_cookie_csrf_origin,
     get_current_user,
     get_session_client_metadata,
 )
-from app.auth.google import (
+from app.platform.identity.google import (
     GoogleOAuthError,
     build_google_authorize_url,
     exchange_code_for_userinfo,
@@ -25,7 +25,7 @@ from app.auth.google import (
     resolve_google_redirect_uri,
     sanitize_next_path,
 )
-from app.auth.passwords import (
+from app.platform.identity.passwords import (
     DUMMY_PASSWORD_HASH,
     hash_password,
     normalize_email,
@@ -33,13 +33,13 @@ from app.auth.passwords import (
     validate_password,
     verify_password,
 )
-from app.auth.store import (
+from app.platform.identity.store import (
     AuthenticatedUser,
     AuthRepository,
     EmailAlreadyExistsError,
     UserInactiveError,
 )
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 OAUTH_STATE_COOKIE = "kizoven_oauth_state"

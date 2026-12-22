@@ -14,7 +14,7 @@ from typing import Callable
 
 from app.blocks.base import BlockAdapter, BlockContext
 from app.blocks.transcriber import interpolate_words
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import (
     ClipCropPlan,
     ClipSpan,

@@ -2,7 +2,7 @@
 
 import math
 
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import OutputResolution
 
 

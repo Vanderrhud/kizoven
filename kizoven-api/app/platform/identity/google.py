@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import Request
 
-from app.config import Settings
+from app.platform.config import Settings
 
 GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"

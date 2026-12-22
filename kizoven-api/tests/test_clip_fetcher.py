@@ -11,7 +11,7 @@ import pytest
 from app.blocks.base import BlockContext
 from app.blocks.clip_fetcher import LiveClipFetcherAdapter, compute_buffered_window
 from app.blocks.stubs import StubClipFetcherAdapter
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
@@ -21,7 +21,7 @@ from app.contracts.schemas import (
     RawClipsArtifact,
     SkippedClipItem,
 )
-from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
+from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
 
 
 def test_compute_buffered_window_frame_accurate_and_strict_eof() -> None:

@@ -16,7 +16,7 @@ from app.blocks.renderer import (
     has_ass_dialogue_events,
     sanitize_subtitle_word,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import (
     ClipCropPlan,
     ClipOverrides,
@@ -35,7 +35,7 @@ from app.contracts.schemas import (
     WordTimestamp,
     map_global_to_clip_time,
 )
-from app.contracts.workspace import JobWorkspace
+from app.platform.storage.workspace import JobWorkspace
 
 
 def test_map_global_to_clip_time_jump_cuts_and_noise_sanitization() -> None:

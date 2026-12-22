@@ -8,17 +8,16 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
 
-from app.auth.dependencies import SessionContext, get_erasure_session_context
-from app.auth.passwords import hash_password, validate_password, verify_password
-from app.auth.routes import _clear_auth_cookies, _get_auth_repo, _get_settings
-from app.auth.store import (
+from app.platform.identity.dependencies import SessionContext, get_erasure_session_context
+from app.platform.identity.passwords import hash_password, validate_password, verify_password
+from app.platform.identity.routes import _clear_auth_cookies, _get_auth_repo, _get_settings
+from app.platform.identity.store import (
     AuthenticatedUser,
     EmailPasswordUnavailableError,
     IncorrectCurrentPasswordError,
     UserInactiveError,
 )
-
-from app.storage.db import JobActiveError
+from app.platform.work.registry import UserDataLockedError
 
 router = APIRouter(prefix="/api/account", tags=["account"])
 
@@ -144,18 +143,16 @@ async def delete_account(
     ],
 ) -> dict[str, bool]:
     session, user = context
-    runner = request.app.state.runner
     try:
         job_ids = await run_in_threadpool(
             _get_auth_repo(request).erase_account,
-            runner.repo, user.user_id, session["session_id"],
-            is_live=runner.is_job_live,
-            cleanup_location=runner.storage.cleanup_location(runner.jobs_dir),
-            r2=runner.storage.backend_name == "r2",
+            user.user_id,
+            session["session_id"],
+            erase_tool_data=request.app.state.tools.erase_user_data,
         )
     except UserInactiveError as exc:
         raise HTTPException(status_code=401, detail="Authentication required.") from exc
-    except JobActiveError as exc:
+    except UserDataLockedError as exc:
         raise HTTPException(status_code=409, detail="account_has_active_jobs") from exc
 
     _clear_auth_cookies(response, _get_settings(request))

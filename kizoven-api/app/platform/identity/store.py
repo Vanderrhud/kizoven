@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -13,9 +13,10 @@ from typing import Any, Iterator
 
 import psycopg
 
-from app.auth.passwords import normalize_email
-from app.config import DEFAULT_POSTGRES_URL
-from app.storage.db import JobRepository, _PostgresConnectionPool
+from app.platform.billing.store import Connection
+from app.platform.config import DEFAULT_POSTGRES_URL
+from app.platform.identity.passwords import normalize_email
+from app.platform.work.postgres import PostgresConnectionPool
 
 
 class EmailAlreadyExistsError(RuntimeError):
@@ -90,7 +91,7 @@ class AuthRepository:
         self,
         database_url: str = DEFAULT_POSTGRES_URL,
         *,
-        pool: _PostgresConnectionPool | None = None,
+        pool: PostgresConnectionPool | None = None,
         pool_min: int = 1,
         pool_max: int = 10,
     ) -> None:
@@ -105,7 +106,7 @@ class AuthRepository:
                     f"AuthRepository requires a PostgreSQL connection URL (got '{resolved}')"
                 )
             self.database_url = resolved
-            self._pool = _PostgresConnectionPool(
+            self._pool = PostgresConnectionPool(
                 self.database_url,
                 min_size=max(1, int(pool_min)),
                 max_size=max(1, int(pool_max)),
@@ -653,17 +654,15 @@ class AuthRepository:
             return self._revoke_active_sessions(conn, user_id)
 
     def erase_account(
-        self, jobs: JobRepository, user_id: str, session_id: str, *,
-        is_live: Callable[[str], bool], cleanup_location: str, r2: bool,
-    ) -> list[str]:
-        """Erase the account and commit its job media inventory in one transaction."""
+        self, user_id: str, session_id: str, *,
+        erase_tool_data: Callable[[Connection, str], Sequence[str]],
+    ) -> Sequence[str]:
+        """Erase the account and its tool data in one transaction."""
         with self._connect() as conn:
             self._lock_active_user(conn, user_id, session_id)
-            job_ids = jobs.erase_owned_jobs(
-                conn, user_id, is_live=is_live, cleanup_location=cleanup_location, r2=r2
-            )
+            identifiers = erase_tool_data(conn, user_id)
             conn.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
-            return job_ids
+            return identifiers
 
     def revoke_session_by_token(self, raw_token: str) -> bool:
         """Revoke an active session matching `raw_token`."""

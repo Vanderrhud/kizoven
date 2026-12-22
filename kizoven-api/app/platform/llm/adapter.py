@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import httpx
 
-from app.config import Settings
+from app.platform.config import Settings
 
 RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 

@@ -11,9 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.billing import grant
-from app.billing.errors import InsufficientCreditsError
-from app.billing.pricing import analysis_cost, render_cost, rerender_cost
+from app.platform.billing import grant
+from app.platform.billing.errors import InsufficientCreditsError
+from app.tools.clipper.pricing import analysis_cost, render_cost, rerender_cost
 from app.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
@@ -22,7 +22,7 @@ from app.blocks.stubs import (
     StubRendererAdapter,
     StubTranscriberAdapter,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from tests.test_api import TEST_POSTGRES_URL, _issue_auth_cookies, _make_app, _render_manifest
 
 

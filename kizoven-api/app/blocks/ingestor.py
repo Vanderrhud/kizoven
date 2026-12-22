@@ -28,7 +28,7 @@ from app.contracts.schemas import (
     MetaArtifact,
     VideoChapter,
 )
-from app.contracts.workspace import extract_upload_filename
+from app.platform.storage.workspace import extract_upload_filename
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetter = Callable[[str, float], str]

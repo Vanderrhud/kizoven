@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.billing.errors import InsufficientCreditsError
-from app.billing.store import Charge
+from app.platform.billing.errors import InsufficientCreditsError
+from app.platform.billing.store import Charge
 from app.blocks.clip_fetcher import LiveClipFetcherAdapter
 from tests.test_billing import _accounting, _fund, billing_app, owner
 

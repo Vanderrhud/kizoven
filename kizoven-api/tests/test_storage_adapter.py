@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from app.config import Settings
-from app.contracts.workspace import InvalidArtifactPathError, InvalidJobIdError, JobWorkspace
-from app.storage.adapter import (
+from app.platform.config import Settings
+from app.platform.storage.workspace import InvalidArtifactPathError, InvalidJobIdError, JobWorkspace
+from app.platform.storage.adapter import (
     LocalStorageAdapter,
     R2StorageAdapter,
     StorageCleanupError,
@@ -294,7 +294,7 @@ def test_local_erasure_is_idempotent_and_does_not_follow_links(tmp_path, monkeyp
     jobs_root = tmp_path / "jobs"
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    monkeypatch.setattr("app.contracts.workspace.tempfile.gettempdir", lambda: str(scratch))
+    monkeypatch.setattr("app.platform.storage.workspace.tempfile.gettempdir", lambda: str(scratch))
     storage = LocalStorageAdapter(jobs_root)
     workspace = JobWorkspace(jobs_root, "job_1")
     workspace.ensure_dirs()

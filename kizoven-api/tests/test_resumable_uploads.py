@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 from botocore.exceptions import ClientError
 
-from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
-from app.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
+from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
+from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
 from tests.test_storage_adapter import FakeS3Client
 
 

@@ -34,7 +34,7 @@ from app.contracts.schemas import (
     compute_clip_trim_bounds,
     map_global_interval_to_clip_spans,
 )
-from app.contracts.workspace import (
+from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     InvalidJobIdError,
     JobWorkspace,

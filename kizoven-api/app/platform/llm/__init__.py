@@ -1,6 +1,6 @@
 """Provider-agnostic LLM client contracts and resilient routing for Auto-Clipper."""
 
-from app.llm.adapter import (
+from app.platform.llm.adapter import (
     RETRYABLE_HTTP_STATUSES,
     GeminiLLMClient,
     LLMConfigurationError,

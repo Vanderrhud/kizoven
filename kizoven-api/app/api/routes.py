@@ -32,9 +32,9 @@ from app.api.media_grants import (
     validate_media_path,
     verify_media_grant,
 )
-from app.auth.dependencies import SessionContext, get_current_user, session_is_current
-from app.auth.store import AuthenticatedUser, UserInactiveError
-from app.billing.store import Connection
+from app.platform.identity.dependencies import SessionContext, get_current_user, session_is_current
+from app.platform.identity.store import AuthenticatedUser, UserInactiveError
+from app.platform.billing.store import Connection
 
 from app.blocks.base import MissingPrerequisiteError
 from app.blocks.curator import compute_dynamic_clip_ranges
@@ -65,7 +65,7 @@ from app.contracts.schemas import (
     map_global_interval_to_clip_spans,
     total_spans_duration,
 )
-from app.contracts.workspace import (
+from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     InvalidJobIdError,
     JobWorkspace,
@@ -83,7 +83,7 @@ from app.orchestrator.runner import (
     UserActiveJobLimitError,
     WorkerBusyError,
 )
-from app.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
+from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
 from app.storage.db import (
     JOB_EVENTS_CHANNEL,
     ClipRecordNotFoundError,

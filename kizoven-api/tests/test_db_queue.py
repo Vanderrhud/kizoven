@@ -11,10 +11,10 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from app.auth.store import AuthRepository
-from app.billing.store import BillingStore
+from app.platform.identity.store import AuthRepository
+from app.platform.billing.store import BillingStore
 from app.blocks.stubs import create_default_registry
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import JobConfig
 from app.storage.db import (
     JOB_EVENTS_CHANNEL,

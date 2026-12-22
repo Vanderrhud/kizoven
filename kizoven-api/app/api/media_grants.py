@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.contracts.workspace import (
+from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     JobWorkspace,
     validate_artifact_rel_path,

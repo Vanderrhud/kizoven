@@ -9,8 +9,8 @@ from typing import Any, Callable
 import httpx
 
 from app.blocks.base import BlockAdapter, BlockContext
-from app.config import Settings, get_settings
-from app.llm.adapter import LLMTarget, ResilientLLMRouter, extract_json_dict
+from app.platform.config import Settings, get_settings
+from app.platform.llm.adapter import LLMTarget, ResilientLLMRouter, extract_json_dict
 from app.contracts.schemas import (
     ClipCandidate,
     ClipSpan,

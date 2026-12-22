@@ -10,17 +10,22 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | --- | --- | --- |
 | Public Website | `kizoven-web/` | Product discovery, public pages, and workspace handoff. |
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
-| Backend API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
-| Auth Module | `kizoven-api/app/auth/` | First-party sign-in and session cookies under `/api/auth/*`, plus profile preferences, password changes, session management, and permanent account deletion under `/api/account/*`. |
-| Billing Module | `kizoven-api/app/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, full-duration credit preflight when source duration is known, and balance and ledger reads under `/api/billing/*`. The job runner charges Video Clipper analysis and render work and refunds failed or cancelled work. |
+| Clipper API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
+| Platform Identity | `kizoven-api/app/platform/identity/` | First-party sign-in and sessions under `/api/auth/*`, plus profile preferences, password changes, session management, and account deletion under `/api/account/*`. |
+| Platform Billing | `kizoven-api/app/platform/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, and balance and ledger reads under `/api/billing/*`. |
+| Platform Work | `kizoven-api/app/platform/work/` | PostgreSQL pooling, notifications, pagination cursors, and the tool registry. |
+| Clipper Tool | `kizoven-api/app/tools/clipper/` | Clipper registration and pricing for analysis and render work. |
 | Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, PostgreSQL-leased queue dispatch with heartbeats, expiry-only crash recovery, attempt-fenced artifact publication, and job lifecycle management. |
 | Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing across six blocks: Ingestor (with audio track locking), Transcriber, Curator, Clip Fetcher, Reframer, and Renderer (with verified audio checks and per-clip publication). |
-| LLM Adapter | `kizoven-api/app/llm/` | Provider-agnostic language model execution and fallback routing. |
-| Data Contracts | `kizoven-api/app/contracts/` | Shared processing contracts and workspace validation. |
+| LLM Adapter | `kizoven-api/app/platform/llm/` | Provider-agnostic language model execution and fallback routing. |
+| Data Contracts | `kizoven-api/app/contracts/` | Clipper processing contracts. |
 | Compute Adapter | `kizoven-api/app/compute/` | Abstract execution of processing workloads. |
-| Storage Layer | `kizoven-api/app/storage/` | Database persistence and media artifact storage. |
+| Platform Storage | `kizoven-api/app/platform/storage/` | Media storage adapters and workspace validation. |
+| Clipper Job Repository | `kizoven-api/app/storage/db.py` | PostgreSQL persistence for jobs, clips, and the work queue. |
 
-`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Credit balances and charges are enforced by the Billing Module; purchasing credits is not yet available.
+`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Operators fund credit accounts manually. Platform Billing enforces credit balances and the Clipper runner charges for analysis and renders and refunds failed or cancelled work.
+
+The backend shares one settings class in `app/platform/config.py`. `app/main.py` registers Clipper with `ToolRegistry`, which supplies the tool's API routers, credit rates, and user-data erasure hook. Account deletion runs the hook inside the user deletion transaction and uses the identifiers it returns for media cleanup after commit. The boundary test at `kizoven-api/tests/test_architecture_boundaries.py` checks that imports under `app/platform/` stay within the platform or external libraries and that legacy module paths stay removed.
 
 ## Primary Flows
 
@@ -75,7 +80,7 @@ Database schemas and artifact contracts are defined in the code.
 
 ## Technical Constraints and Rules
 
-See D-002, D-006, D-007, and D-013 in [DECISIONS.md](../static/DECISIONS.md) for architectural requirements.
+See D-002, D-006, D-007, D-013, and D-014 for architectural requirements. [DECISIONS.md](../static/DECISIONS.md)
 
 Current integrations do not necessarily fulfill all provider independence requirements.
 

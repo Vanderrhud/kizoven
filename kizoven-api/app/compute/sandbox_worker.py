@@ -12,7 +12,7 @@ from typing import Any
 from app.blocks.base import BlockContext
 from app.blocks.ingestor import LiveIngestorAdapter
 from app.blocks.stubs import create_default_registry
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import (
     ClipOverrides,
     ClipsPlanArtifact,
@@ -23,7 +23,7 @@ from app.contracts.schemas import (
     RenderManifestArtifact,
     TranscriptArtifact,
 )
-from app.contracts.workspace import (
+from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     JobWorkspace,
     extract_upload_filename,
@@ -32,7 +32,7 @@ from app.contracts.workspace import (
     validate_attempt_token,
     validate_upload_filename,
 )
-from app.storage.adapter import (
+from app.platform.storage.adapter import (
     R2StorageAdapter,
     StorageAdapter,
     build_attempt_rel_path,

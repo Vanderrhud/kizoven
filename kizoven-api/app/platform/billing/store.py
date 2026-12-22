@@ -8,9 +8,9 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from app.auth.passwords import normalize_email
-from app.billing.errors import InsufficientCreditsError
-from app.config import DEFAULT_POSTGRES_URL
+from app.platform.identity.passwords import normalize_email
+from app.platform.billing.errors import InsufficientCreditsError
+from app.platform.config import DEFAULT_POSTGRES_URL
 
 Connection = psycopg.Connection[dict[str, Any]]
 
@@ -77,7 +77,7 @@ class BillingStore:
 
     @staticmethod
     def _lock_owner(conn: Connection, user_id: str, session_id: str | None = None) -> None:
-        from app.auth.store import AuthRepository
+        from app.platform.identity.store import AuthRepository
 
         AuthRepository._lock_active_user(conn, user_id, session_id)
 

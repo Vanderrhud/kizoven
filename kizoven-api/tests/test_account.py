@@ -12,11 +12,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.auth.google import GoogleUserInfo
-from app.auth.passwords import hash_password, verify_password
-from app.auth.store import UserInactiveError
+from app.platform.identity.google import GoogleUserInfo
+from app.platform.identity.passwords import hash_password, verify_password
+from app.platform.identity.store import UserInactiveError
 from app.main import _sweep_media_cleanup, create_app
-from app.storage.adapter import R2StorageAdapter
+from app.platform.storage.adapter import R2StorageAdapter
 from tests.test_storage_adapter import FakeS3Client
 from tests.test_auth import _make_auth_app, _signup_client
 
@@ -304,7 +304,7 @@ def _google_callback(app, client, monkeypatch, subject):
     async def fake_exchange(**kwargs):
         return GoogleUserInfo(sub=kwargs["code"], email=EMAIL, name="Google Creator", avatar_url=None)
 
-    monkeypatch.setattr("app.auth.routes.exchange_code_for_userinfo", fake_exchange)
+    monkeypatch.setattr("app.platform.identity.routes.exchange_code_for_userinfo", fake_exchange)
     state = app.state.auth_repo.create_oauth_state(code_verifier="test-verifier", next_path="/")
     client.cookies.set("kizoven_oauth_state", state)
     return client.get(

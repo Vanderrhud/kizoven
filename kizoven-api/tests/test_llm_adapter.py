@@ -6,8 +6,8 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from app.config import Settings
-from app.llm.adapter import (
+from app.platform.config import Settings
+from app.platform.llm.adapter import (
     GeminiLLMClient,
     LLMConfigurationError,
     LLMProviderClient,

@@ -24,8 +24,8 @@ from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from pydantic import BaseModel
 
-from app.config import Settings, get_settings
-from app.contracts.workspace import (
+from app.platform.config import Settings, get_settings
+from app.platform.storage.workspace import (
     JobWorkspace,
     UPLOAD_STAGING_PREFIX,
     cleanup_job_workspace,

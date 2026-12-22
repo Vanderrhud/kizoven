@@ -21,16 +21,16 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Literal, TypeVar
 
 from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
 from app.compute.sandbox_worker import RESULT_MARKER
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import ClipsPlanArtifact
-from app.contracts.workspace import (
+from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     JobWorkspace,
     is_private_job_path,
     validate_artifact_rel_path,
     validate_attempt_token,
 )
-from app.storage.adapter import R2StorageAdapter, StorageAdapter
+from app.platform.storage.adapter import R2StorageAdapter, StorageAdapter
 
 if TYPE_CHECKING:
     from app.storage.db import JobRepository

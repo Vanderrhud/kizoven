@@ -13,13 +13,13 @@ from typing import Callable
 
 import psycopg
 
-from app.auth.store import AuthRepository
-from app.billing.store import BillingStore
+from app.platform.identity.store import AuthRepository
+from app.platform.billing.store import BillingStore
 from app.blocks.stubs import create_default_registry
 from app.compute.adapter import create_compute_adapter
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.orchestrator.runner import JobRunner
-from app.storage.adapter import StorageAdapter, create_storage_adapter
+from app.platform.storage.adapter import StorageAdapter, create_storage_adapter
 from app.storage.db import JOB_QUEUE_CHANNEL, JobRepository
 
 

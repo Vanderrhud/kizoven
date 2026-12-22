@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.blocks.base import BlockAdapter, BlockContext
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
@@ -27,7 +27,7 @@ from app.contracts.schemas import (
     apply_clip_trim_overrides,
     total_spans_duration,
 )
-from app.contracts.workspace import extract_upload_filename
+from app.platform.storage.workspace import extract_upload_filename
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 SMART_CACHE_MIN_DURATION_SEC = 300.0

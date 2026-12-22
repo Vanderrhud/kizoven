@@ -7,7 +7,7 @@ from typing import Any, Callable
 from pydantic import BaseModel
 
 from app.contracts.schemas import AdapterMode, BLOCK_ORDER, ClipOverrides, JobConfig, SourceType
-from app.contracts.workspace import JobWorkspace
+from app.platform.storage.workspace import JobWorkspace
 
 
 class MissingPrerequisiteError(RuntimeError):

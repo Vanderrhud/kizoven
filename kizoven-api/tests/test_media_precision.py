@@ -23,7 +23,7 @@ from app.blocks.renderer import (
     resolve_pinned_fonts_dir,
 )
 from app.compute.adapter import build_app_code_bundle
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import (
     TIMELINE_TICKS_PER_SEC,
     ClipCandidate,
@@ -49,7 +49,7 @@ from app.contracts.schemas import (
     ticks_to_seconds,
     total_spans_duration,
 )
-from app.contracts.workspace import JobWorkspace
+from app.platform.storage.workspace import JobWorkspace
 from app.orchestrator.runner import AttemptStorage, JobRunner
 
 ROOT = Path(__file__).resolve().parents[2]

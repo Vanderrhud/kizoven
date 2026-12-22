@@ -8,9 +8,9 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request
 
-from app.auth.store import AuthenticatedUser, AuthRepository, hash_session_token, sanitize_session_metadata
-from app.billing.store import Connection
-from app.config import Settings
+from app.platform.identity.store import AuthenticatedUser, AuthRepository, hash_session_token, sanitize_session_metadata
+from app.platform.billing.store import Connection
+from app.platform.config import Settings
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 

@@ -24,7 +24,7 @@ from app.compute.adapter import (
     _parse_worker_result,
     drain_on_cancel,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.errors import classify_error, enrich_error_fields
 from app.contracts.schemas import (
     BLOCK_ORDER,
@@ -40,8 +40,8 @@ from app.contracts.schemas import (
     apply_clip_trim_overrides,
     total_spans_duration,
 )
-from app.contracts.workspace import JobWorkspace, extract_upload_filename
-from app.storage.adapter import (
+from app.platform.storage.workspace import JobWorkspace, extract_upload_filename
+from app.platform.storage.adapter import (
     LocalStorageAdapter,
     R2StorageAdapter,
     StorageAdapter,
@@ -51,9 +51,9 @@ from app.storage.adapter import (
 )
 # The sandbox entry point runs on the existing media-only image.
 if __name__ != "__main__":
-    from app.billing.errors import InsufficientCreditsError
-    from app.billing.pricing import analysis_cost, render_cost, rerender_cost
-    from app.billing.store import BillingStore, Connection
+    from app.platform.billing.errors import InsufficientCreditsError
+    from app.tools.clipper.pricing import analysis_cost, render_cost, rerender_cost
+    from app.platform.billing.store import BillingStore, Connection
     from app.storage.db import (
         JobLeaseLostError,
         JobRecordNotFoundError,
@@ -122,7 +122,7 @@ class AttemptStorage:
 def run_sandbox_attempt() -> None:
     """Execute a staged block using the existing sandbox worker."""
     from app.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_block
-    from app.config import get_settings
+    from app.platform.config import get_settings
 
     env = os.environ
     token = env["AUTOCLIPPER_EXPORT_LEASE"]

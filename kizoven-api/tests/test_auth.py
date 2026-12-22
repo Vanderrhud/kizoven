@@ -17,12 +17,12 @@ from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 from pydantic import ValidationError
 
-from app.auth.google import exchange_code_for_userinfo, sanitize_next_path
-from app.auth.passwords import hash_password, verify_password
-from app.auth.store import AuthRepository, hash_session_token
+from app.platform.identity.google import exchange_code_for_userinfo, sanitize_next_path
+from app.platform.identity.passwords import hash_password, verify_password
+from app.platform.identity.store import AuthRepository, hash_session_token
 from app.blocks.stubs import create_default_registry
-from app.config import Settings
-from app.contracts.workspace import JobWorkspace
+from app.platform.config import Settings
+from app.platform.storage.workspace import JobWorkspace
 from app.main import create_app
 
 TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper_test"
@@ -463,7 +463,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         async def _fake_exchange(**kwargs: Any):
             assert kwargs["code"] == "google-auth-code-1"
             assert kwargs["code_verifier"]
-            from app.auth.google import GoogleUserInfo
+            from app.platform.identity.google import GoogleUserInfo
 
             return GoogleUserInfo(
                 sub="google-sub-001",
@@ -472,7 +472,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
                 avatar_url="https://lh3.googleusercontent.com/avatar.png",
             )
 
-        monkeypatch.setattr("app.auth.routes.exchange_code_for_userinfo", _fake_exchange)
+        monkeypatch.setattr("app.platform.identity.routes.exchange_code_for_userinfo", _fake_exchange)
 
         # An unbound callback must leave the state available for the browser that started OAuth.
         mismatched_client = TestClient(app)
@@ -553,7 +553,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
         hybrid_state = parse_qs(urlsplit(start_hybrid.headers["location"]).query)["state"][0]
 
         async def _fake_hybrid_exchange(**kwargs: Any):
-            from app.auth.google import GoogleUserInfo
+            from app.platform.identity.google import GoogleUserInfo
 
             return GoogleUserInfo(
                 sub="google-sub-hybrid",
@@ -563,7 +563,7 @@ def test_google_oauth_pkce_flow_linking_and_replay_protection(
             )
 
         monkeypatch.setattr(
-            "app.auth.routes.exchange_code_for_userinfo", _fake_hybrid_exchange
+            "app.platform.identity.routes.exchange_code_for_userinfo", _fake_hybrid_exchange
         )
         cb_hybrid = hybrid_client.get(
             "/api/auth/google/callback",
@@ -641,7 +641,7 @@ async def test_google_oauth_callback_rejects_unverified_email_via_http_transport
         async def _exchange_with_mock(**kwargs: Any):
             return await exchange_code_for_userinfo(**kwargs, http_client=mock_http)
 
-        monkeypatch.setattr("app.auth.routes.exchange_code_for_userinfo", _exchange_with_mock)
+        monkeypatch.setattr("app.platform.identity.routes.exchange_code_for_userinfo", _exchange_with_mock)
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),

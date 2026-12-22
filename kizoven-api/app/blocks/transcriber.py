@@ -13,7 +13,7 @@ from urllib.parse import quote_plus
 import httpx
 
 from app.blocks.base import BlockAdapter, BlockContext
-from app.config import Settings, get_settings
+from app.platform.config import Settings, get_settings
 from app.contracts.schemas import (
     CoarseCaptionArtifact,
     MetaArtifact,
@@ -21,7 +21,7 @@ from app.contracts.schemas import (
     TranscriptSegment,
     WordTimestamp,
 )
-from app.storage.adapter import StorageAdapter, create_storage_adapter
+from app.platform.storage.adapter import StorageAdapter, create_storage_adapter
 
 # Official Deepgram Nova-3 multilingual ISO-639-1 base language allowlist
 NOVA3_MULTILINGUAL_LANGS: frozenset[str] = frozenset(

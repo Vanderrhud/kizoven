@@ -4,9 +4,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.auth.dependencies import SessionContext
-from app.auth.store import UserInactiveError
-from app.billing.pricing import render_cost
+from app.platform.identity.dependencies import SessionContext
+from app.platform.identity.store import UserInactiveError
 
 router = APIRouter(prefix="/api/billing", tags=["billing"])
 
@@ -21,10 +20,7 @@ def get_balance(request: Request, context: SessionContext) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Authentication required.") from exc
     return {
         "balance": balance,
-        "rates": {
-            "analysis_per_minute": cfg.credit_analysis_per_minute,
-            "render_per_clip": {"720p": render_cost("720p", cfg), "1080p": render_cost("1080p", cfg)},
-        },
+        "rates": request.app.state.tools.rates(cfg),
     }
 
 

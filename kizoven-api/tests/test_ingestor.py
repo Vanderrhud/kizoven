@@ -24,7 +24,7 @@ from app.blocks.ingestor import (
     validate_safe_external_url,
 )
 from app.contracts.schemas import CoarseCaptionArtifact, MetaArtifact
-from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
+from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
 
 
 def _fake_public_dns(host: str, port: Any = None) -> list[Any]:
@@ -491,7 +491,7 @@ def test_probe_external_url_honors_bounded_probe_timeout_sec(
 ) -> None:
     import sys
     import time
-    from app.config import Settings
+    from app.platform.config import Settings
 
     assert Settings().probe_timeout_sec == 25
     monkeypatch.setenv("PROBE_TIMEOUT_SEC", "12")

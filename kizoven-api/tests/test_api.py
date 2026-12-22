@@ -15,9 +15,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes import router
-from app.auth.dependencies import get_current_user
-from app.auth.passwords import hash_password
-from app.auth.store import AuthenticatedUser
+from app.platform.identity.dependencies import get_current_user
+from app.platform.identity.passwords import hash_password
+from app.platform.identity.store import AuthenticatedUser
 from app.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
@@ -27,7 +27,7 @@ from app.blocks.stubs import (
     StubTranscriberAdapter,
     create_default_registry,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.main import create_app
 from app.orchestrator.runner import (
     JobNotFoundError,
@@ -36,7 +36,7 @@ from app.orchestrator.runner import (
     UserActiveJobLimitError,
     WorkerBusyError,
 )
-from app.storage.adapter import R2StorageAdapter
+from app.platform.storage.adapter import R2StorageAdapter
 from app.storage.db import JobRepository
 from tests.test_storage_adapter import FakeS3Client
 
@@ -698,7 +698,7 @@ def test_heatmap_peak_and_reason_persisted_in_job_clips(tmp_path: Path) -> None:
         RenderedClipItem,
         RenderManifestArtifact,
     )
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
     try:
@@ -819,7 +819,7 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
         TranscriptSegment,
         WordTimestamp,
     )
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     async def _run() -> None:
         app = _make_app(tmp_path)
@@ -1200,7 +1200,7 @@ def test_public_job_endpoints_do_not_leak_skipped_clips_while_artifact_serves_th
     tmp_path: Path,
 ) -> None:
     from app.contracts.schemas import RawClipItem, RawClipsArtifact, SkippedClipItem
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
     try:
@@ -1497,7 +1497,7 @@ def test_clip_poster_key_and_editor_poster_url_with_legacy_fallback(
         TranscriptArtifact,
         TranscriptSegment,
     )
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
     try:
@@ -2446,7 +2446,7 @@ def test_account_erase_serializes_with_job_creation(tmp_path, monkeypatch, creat
 
         monkeypatch.setattr(runner.repo, "create_job", pause_create)
     else:
-        from app.auth.dependencies import get_current_session_context
+        from app.platform.identity.dependencies import get_current_session_context
         from fastapi import Request
 
         def pause_after_auth(request: Request):
@@ -2860,7 +2860,7 @@ def test_patch_plan_only_review_clip_persists_reloads_and_guards_revision(
         TranscriptSegment,
         WordTimestamp,
     )
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
     try:
@@ -3016,7 +3016,7 @@ def test_clip_editor_includes_boundary_crossing_words_matching_renderer(
         WordTimestamp,
         map_global_interval_to_clip_spans,
     )
-    from app.contracts.workspace import JobWorkspace
+    from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
     try:
@@ -3141,7 +3141,7 @@ def test_clip_editor_includes_boundary_crossing_words_matching_renderer(
 def test_enqueue_with_known_duration_enforces_full_duration_credit_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.billing.pricing import analysis_cost
+    from app.tools.clipper.pricing import analysis_cost
 
     app = _make_app(tmp_path)
     try:

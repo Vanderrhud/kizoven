@@ -2,8 +2,8 @@
 
 import argparse
 
-from app.billing.store import BillingStore
-from app.config import get_settings
+from app.platform.billing.store import BillingStore
+from app.platform.config import get_settings
 
 
 def main(argv: list[str] | None = None) -> None:

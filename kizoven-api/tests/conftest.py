@@ -14,8 +14,8 @@ from urllib.parse import urlparse
 
 import pytest
 
-import app.auth.passwords as auth_passwords
-from app.storage.db import _PostgresConnectionPool
+import app.platform.identity.passwords as auth_passwords
+from app.platform.work.postgres import PostgresConnectionPool
 
 
 def _is_disposable_test_db(dsn: str) -> bool:
@@ -29,20 +29,20 @@ def _is_disposable_test_db(dsn: str) -> bool:
 @pytest.fixture(scope="session", autouse=True)
 def _fast_disposable_postgres_session() -> Any:
     """Apply test-DB-only `synchronous_commit = off` on disposable `autoclipper_test` connections."""
-    orig_open_conn = _PostgresConnectionPool._open_conn
+    orig_open_conn = PostgresConnectionPool._open_conn
 
-    def _fast_open_conn(self: _PostgresConnectionPool) -> Any:
+    def _fast_open_conn(self: PostgresConnectionPool) -> Any:
         conn = orig_open_conn(self)
         if _is_disposable_test_db(self.dsn):
             conn.execute("SET synchronous_commit = off")
             conn.commit()
         return conn
 
-    _PostgresConnectionPool._open_conn = _fast_open_conn  # type: ignore[method-assign]
+    PostgresConnectionPool._open_conn = _fast_open_conn  # type: ignore[method-assign]
     try:
         yield
     finally:
-        _PostgresConnectionPool._open_conn = orig_open_conn  # type: ignore[method-assign]
+        PostgresConnectionPool._open_conn = orig_open_conn  # type: ignore[method-assign]
 
 
 @pytest.fixture(autouse=True)

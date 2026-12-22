@@ -14,10 +14,10 @@ from app.blocks.transcriber import (
     sanitize_keyterms,
     validate_nova3_language_hint,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import MetaArtifact
-from app.contracts.workspace import JobWorkspace
-from app.storage.adapter import R2StorageAdapter
+from app.platform.storage.workspace import JobWorkspace
+from app.platform.storage.adapter import R2StorageAdapter
 from tests.test_storage_adapter import FakeS3Client
 
 

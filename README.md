@@ -61,7 +61,7 @@ For local development without remote compute or object storage, select `local` f
 
 E2B and R2 configuration is required only when their respective adapters are selected.
 
-New accounts start with zero credits. An operator funds an account from `kizoven-api/` with `python -m app.billing.grant --email <email> --credits <amount> --reason "<reason>"`.
+New accounts start with zero credits. An operator funds an account from `kizoven-api/` with `python -m app.platform.billing.grant --email <email> --credits <amount> --reason "<reason>"`.
 
 Google OAuth login is enabled automatically when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. For cookie-authenticated local development across ports, keep the frontend and API on the same hostname (such as `localhost` or `10.7.0.1`) and list exact frontend origins in `CORS_ALLOW_ORIGINS` rather than `*`.
 

@@ -20,11 +20,11 @@ from app.blocks.stubs import (
 from app.compute import sandbox_worker
 from app.compute.adapter import E2BSandboxComputeAdapter
 from app.compute.sandbox_worker import RESULT_MARKER, publish_block_outputs
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import MetaArtifact, RawClipsArtifact, RenderManifestArtifact
-from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
+from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
 from app.orchestrator import runner
-from app.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
+from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
 from tests.test_storage_adapter import FakeS3Client
 
 
@@ -353,7 +353,7 @@ def test_run_sandbox_attempt_stages_and_reports_outputs(block_outputs, tmp_path,
     storage = LocalStorageAdapter(tmp_path / "storage")
     settings = Settings(storage_backend="local")
     monkeypatch.setattr(runner, "create_storage_adapter", lambda cfg: storage)
-    monkeypatch.setattr("app.config.get_settings", lambda: settings)
+    monkeypatch.setattr("app.platform.config.get_settings", lambda: settings)
     registry = BlockRegistry()
 
     class FixtureFetcher(StubClipFetcherAdapter):

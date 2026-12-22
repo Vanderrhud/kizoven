@@ -13,7 +13,7 @@ from pathlib import Path
 
 from e2b import Sandbox, Template, default_build_logger
 
-from app.config import get_settings
+from app.platform.config import get_settings
 
 DEFAULT_DOCKERFILE = Path(__file__).resolve().parent / "Dockerfile"
 

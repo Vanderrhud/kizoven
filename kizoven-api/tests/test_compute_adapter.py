@@ -35,10 +35,10 @@ from app.compute.sandbox_worker import (
     execute_sandbox_probe,
     publish_block_outputs,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import BLOCK_ORDER, RawClipItem, RawClipsArtifact
-from app.contracts.workspace import InvalidArtifactPathError, JobWorkspace
-from app.storage.adapter import LocalStorageAdapter
+from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
+from app.platform.storage.adapter import LocalStorageAdapter
 
 
 def _build_stub_registry():
@@ -58,7 +58,7 @@ def test_build_app_code_bundle_compact_and_clean() -> None:
     with tarfile.open(fileobj=BytesIO(bundle), mode="r:gz") as tar:
         names = tar.getnames()
     assert any(n.endswith("app/compute/sandbox_worker.py") for n in names)
-    assert any(n.endswith("app/llm/adapter.py") for n in names)
+    assert any(n.endswith("app/platform/llm/adapter.py") for n in names)
     assert not any("e2b_template" in n for n in names)
     assert not any("__pycache__" in n or n.endswith(".onnx") for n in names)
 
@@ -405,7 +405,7 @@ async def test_e2b_concurrency_limit_gates_simultaneous_jobs(tmp_path: Path) -> 
 def test_sandbox_worker_pulls_only_job_scoped_uploads(
     tmp_path: Path, block_name: str, source_uri: str, object_key: str, expected: bytes | None,
 ) -> None:
-    from app.storage.adapter import R2StorageAdapter
+    from app.platform.storage.adapter import R2StorageAdapter
     from tests.test_storage_adapter import FakeS3Client
 
     fake_s3 = FakeS3Client()

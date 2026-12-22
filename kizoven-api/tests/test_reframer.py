@@ -32,7 +32,7 @@ from app.contracts.schemas import (
     TranscriptArtifact,
     TranscriptSegment,
 )
-from app.contracts.workspace import JobWorkspace
+from app.platform.storage.workspace import JobWorkspace
 
 
 def test_partition_shot_intervals_enforces_hysteresis_and_splits_long_shots() -> None:

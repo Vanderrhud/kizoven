@@ -86,6 +86,14 @@
 - Considered alternatives: Retaining `D-012` with unapproved intake, Auto-Export, trim, and retention caps; performing a ground-up platform rewrite.
 - Boundaries: Parked and not active locked requirements — 72-hour automatic deletion scheduling, `no_matches` zero-clip free outcomes, V1 feature-exclusion removals, commercial credit rates (current environment rates remain development settings), and auto-retry versus fail-on-expiry policy (retain current fail-and-refund on expired lease). Rejected as active commitments — strict 60-minute / 1 GiB / daily discovery intake caps, Auto-Export `3 of 5` cap, Quick-Fix `±3s` per-edge trim cap, and hard `max_clips = 5` default forcing. Per-change behavioral contracts live in OpenSpec (`D-008`), not here.
 
+### D-014 — Platform and Tool Module Boundary
+
+- Date: 2026-12-22
+- Decision: Organize `kizoven-api` into `app/platform/*` (shared identity, credit ledger, storage, workspace, LLM adapter, and Postgres work primitives) and `app/tools/<tool>/*` (one package per tool, starting with `clipper`). Platform code never imports tool code. Tools plug into platform through a `ToolRegistry` that supplies routers, credit rate catalogs, and user-data erasure hooks that run inside the platform's account-deletion transaction. `Settings` stays one flat class in `app/platform/config.py` until a second tool exists. E2B compute and the `JobRepository` stay with the Clipper tool; generic versions are extracted only when a second tool needs them.
+- Rationale: Prepare for additional tools (`D-011`) without a rewrite, keep `D-006` six-block pipeline inside the Clipper tool, and have automated tests enforce the boundary instead of relying on convention. Preserves API URLs, JSON contracts, and PostgreSQL tables.
+- Considered alternatives: Event-based asynchronous account erasure (risks orphaned data); splitting `Settings` per tool now; designing generic compute and repository abstractions before a second consumer exists.
+- Boundaries: Building or releasing a second tool remains parked under `D-011`. Per-change behavior lives in OpenSpec (`D-008`).
+
 ## Inactive
 
 ### D-012 — Incremental Reconstruction and Single-Executor Pre-Launch Baseline

@@ -17,7 +17,7 @@ from app.blocks.curator import (
     format_compact_transcript,
     resolve_clips_from_llm_json,
 )
-from app.config import Settings
+from app.platform.config import Settings
 from app.contracts.schemas import (
     CaptionCue,
     ClipsPlanArtifact,
@@ -30,7 +30,7 @@ from app.contracts.schemas import (
     VideoChapter,
     WordTimestamp,
 )
-from app.contracts.workspace import JobWorkspace
+from app.platform.storage.workspace import JobWorkspace
 
 
 def _sample_transcript() -> TranscriptArtifact:

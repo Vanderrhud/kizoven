@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import base64
 import json
-import queue
-import threading
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
-from weakref import WeakValueDictionary
 
 import psycopg
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.billing.store import BillingStore, Charge, Connection
-from app.config import DEFAULT_POSTGRES_URL
 from app.contracts.schemas import (
     BLOCK_ORDER,
     BlockRunStatus,
@@ -28,7 +20,13 @@ from app.contracts.schemas import (
     OutputResolution,
     SourceType,
 )
-from app.contracts.workspace import validate_job_id
+from app.platform.billing.store import BillingStore, Charge, Connection
+from app.platform.config import DEFAULT_POSTGRES_URL
+from app.platform.storage.workspace import validate_job_id
+from app.platform.work.notifications import PostgresNotificationHub
+from app.platform.work.pagination import CursorCodec, InvalidCursorError
+from app.platform.work.postgres import PostgresConnectionPool
+from app.platform.work.registry import UserDataLockedError
 
 
 @dataclass(frozen=True)
@@ -52,7 +50,7 @@ class ClipRecordNotFoundError(KeyError):
     """The clip has no persisted row."""
 
 
-class JobActiveError(RuntimeError):
+class JobActiveError(UserDataLockedError):
     """The job has active work and cannot be deleted."""
 
 
@@ -68,69 +66,36 @@ class JobLeaseLostError(RuntimeError):
     """The worker no longer holds the active PostgreSQL lease for this job."""
 
 
-class InvalidPaginationCursorError(ValueError):
+class InvalidPaginationCursorError(InvalidCursorError):
     """The cursor is malformed or belongs to a different listing."""
 
 
-_PAGINATION_CURSOR_FIELDS = {
+_PAGINATION_CURSOR = CursorCodec({
     "jobs": ("created_at", "job_id"),
     "clips": ("created_at", "job_id", "clip_id"),
     "job_clips": ("job_id", "clip_id"),
-}
-
-
-def _validate_pagination_cursor(
-    payload: Any, expected_kind: str, job_id: str | None
-) -> None:
-    if (
-        not isinstance(payload, dict)
-        or type(payload.get("v")) is not int
-        or payload["v"] != 1
-        or expected_kind not in _PAGINATION_CURSOR_FIELDS
-        or payload.get("kind") != expected_kind
-    ):
-        raise InvalidPaginationCursorError("Invalid pagination cursor.")
-
-    for field in _PAGINATION_CURSOR_FIELDS[expected_kind]:
-        value = payload.get(field)
-        if not isinstance(value, str) or not value or "\x00" in value:
-            raise InvalidPaginationCursorError("Invalid pagination cursor.")
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise InvalidPaginationCursorError("Invalid pagination cursor.") from exc
-
-    if expected_kind == "job_clips" and payload["job_id"] != job_id:
-        raise InvalidPaginationCursorError("Invalid pagination cursor.")
+})
 
 
 def encode_pagination_cursor(
     kind: str, *, job_id: str, created_at: str | None = None, clip_id: str | None = None
 ) -> str:
     """Encode the sort keys of the last item on a page."""
-    fields = {"created_at": created_at, "job_id": job_id, "clip_id": clip_id}
-    payload = {"v": 1, "kind": kind}
-    payload.update({field: fields[field] for field in _PAGINATION_CURSOR_FIELDS.get(kind, ())})
-    _validate_pagination_cursor(payload, kind, job_id)
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    try:
+        return _PAGINATION_CURSOR.encode(kind, created_at=created_at, job_id=job_id, clip_id=clip_id)
+    except InvalidCursorError as exc:
+        raise InvalidPaginationCursorError(str(exc)) from exc.__cause__
 
 
 def decode_pagination_cursor(
     cursor: str, *, expected_kind: str, job_id: str | None = None
 ) -> dict[str, Any]:
     """Decode and validate a cursor before using its keys in a query."""
-    if not isinstance(cursor, str) or not cursor:
-        raise InvalidPaginationCursorError("Invalid pagination cursor.")
+    scope = {"job_id": job_id} if expected_kind == "job_clips" else None
     try:
-        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
-        if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
-            raise ValueError("Non-canonical cursor encoding.")
-        payload = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise InvalidPaginationCursorError("Invalid pagination cursor.") from exc
-    _validate_pagination_cursor(payload, expected_kind, job_id)
-    return payload
+        return _PAGINATION_CURSOR.decode(cursor, expected_kind, scope)
+    except InvalidCursorError as exc:
+        raise InvalidPaginationCursorError(str(exc)) from exc.__cause__
 
 
 def _parse_uuid_str(value: str | uuid.UUID | None) -> str | None:
@@ -197,193 +162,10 @@ JOB_EVENTS_CHANNEL = "kizoven_job_events"
 JOB_QUEUE_CHANNEL = "kizoven_job_queue"
 
 
-class PostgresNotificationHub:
-    """Share one dedicated LISTEN connection among active waiters for this database."""
-
-    _hubs: WeakValueDictionary[str, PostgresNotificationHub] = WeakValueDictionary()
-    _hubs_lock = threading.Lock()
-
-    @classmethod
-    def for_database(cls, dsn: str) -> PostgresNotificationHub:
-        with cls._hubs_lock:
-            hub = cls._hubs.get(dsn)
-            if hub is None:
-                hub = cls(dsn)
-                cls._hubs[dsn] = hub
-            return hub
-
-    def __init__(self, dsn: str) -> None:
-        self._dsn = dsn
-        self._condition = threading.Condition()
-        self._waiters: dict[asyncio.Event, tuple[asyncio.AbstractEventLoop, str, str | None]] = {}
-        self._thread: threading.Thread | None = None
-
-    @contextmanager
-    def watch(self, channel: str, job_id: str | None = None) -> Iterator[asyncio.Event]:
-        wake = asyncio.Event()
-        with self._condition:
-            self._waiters[wake] = (asyncio.get_running_loop(), channel, job_id)
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._listen, daemon=True)
-                self._thread.start()
-        try:
-            yield wake
-        finally:
-            with self._condition:
-                self._waiters.pop(wake)
-                self._condition.notify_all()
-
-    def _wake(self, channel: str | None = None, job_id: str | None = None) -> None:
-        with self._condition:
-            for wake, (loop, watched_channel, watched_job) in self._waiters.items():
-                if channel is not None and (
-                    watched_channel != channel or (watched_job is not None and watched_job != job_id)
-                ):
-                    continue
-                try:
-                    loop.call_soon_threadsafe(wake.set)
-                except RuntimeError:
-                    # The request's event loop may have closed during shutdown.
-                    pass
-
-    def _listen(self) -> None:
-        while True:
-            with self._condition:
-                if not self._waiters:
-                    self._thread = None
-                    return
-            try:
-                with psycopg.connect(self._dsn, autocommit=True, connect_timeout=3) as conn:
-                    conn.execute("LISTEN kizoven_job_events")
-                    conn.execute("LISTEN kizoven_job_queue")
-                    # Recheck committed data after connecting or reconnecting.
-                    self._wake()
-                    while True:
-                        with self._condition:
-                            if not self._waiters:
-                                break
-                        for notice in conn.notifies(timeout=0.5):
-                            job_id = notice.payload
-                            if notice.channel == JOB_EVENTS_CHANNEL:
-                                job_id = job_id.rpartition(":")[0]
-                            self._wake(notice.channel, job_id)
-            except psycopg.Error:
-                # Consumers poll independently while LISTEN is unavailable.
-                with self._condition:
-                    if self._waiters:
-                        self._condition.wait(timeout=0.5)
-
-
-class _PostgresConnectionPool:
-    """Thread-safe PostgreSQL connection pool bounded by `[min_size, max_size]`."""
-
-    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10) -> None:
-        self.dsn = dsn
-        self.min_size = max(1, int(min_size))
-        self.max_size = max(self.min_size, int(max_size))
-        self._idle: queue.LifoQueue[psycopg.Connection[dict[str, Any]]] = queue.LifoQueue()
-        self._slots = threading.BoundedSemaphore(self.max_size)
-        self._closed = False
-        self._lock = threading.Lock()
-        self._native_pool: Any | None = None
-
-        try:
-            from psycopg_pool import ConnectionPool  # type: ignore
-
-            self._native_pool = ConnectionPool(
-                conninfo=self.dsn,
-                min_size=self.min_size,
-                max_size=self.max_size,
-                kwargs={"row_factory": dict_row},
-            )
-        except ImportError:
-            self._native_pool = None
-
-    def _open_conn(self) -> psycopg.Connection[dict[str, Any]]:
-        return psycopg.connect(self.dsn, row_factory=dict_row)
-
-    @staticmethod
-    def _is_usable(conn: psycopg.Connection[dict[str, Any]]) -> bool:
-        return not (getattr(conn, "closed", False) or getattr(conn, "broken", False))
-
-    @contextmanager
-    def connection(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
-        if self._native_pool is not None:
-            with self._native_pool.connection() as conn:
-                try:
-                    yield conn
-                    if self._is_usable(conn):
-                        conn.commit()
-                except BaseException:
-                    if self._is_usable(conn):
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                    raise
-            return
-
-        self._slots.acquire()
-        conn: psycopg.Connection[dict[str, Any]] | None = None
-        discard = False
-        try:
-            while not self._idle.empty():
-                candidate = self._idle.get_nowait()
-                if self._is_usable(candidate):
-                    conn = candidate
-                    break
-                try:
-                    candidate.close()
-                except Exception:
-                    pass
-
-            if conn is None:
-                conn = self._open_conn()
-
-            try:
-                yield conn
-                if self._is_usable(conn):
-                    conn.commit()
-            except BaseException:
-                if self._is_usable(conn):
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        discard = True
-                else:
-                    discard = True
-                raise
-        except BaseException:
-            if conn is not None and (discard or self._closed or not self._is_usable(conn)):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-            raise
-        finally:
-            if conn is not None:
-                if not discard and not self._closed and self._is_usable(conn):
-                    self._idle.put(conn)
-                else:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            self._slots.release()
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            if self._native_pool is not None:
-                self._native_pool.close()
-                return
-            while not self._idle.empty():
-                try:
-                    conn = self._idle.get_nowait()
-                    conn.close()
-                except Exception:
-                    pass
+def _job_notification_key(channel: str, payload: str) -> str:
+    if channel == JOB_EVENTS_CHANNEL:
+        return payload.rpartition(":")[0]
+    return payload
 
 
 class JobRepository:
@@ -409,11 +191,15 @@ class JobRepository:
         self.pool_min = max(1, int(pool_min))
         self.pool_max = max(self.pool_min, int(pool_max))
         self.default_lease_ttl_sec = max(1, int(default_lease_ttl_sec))
-        self._pool = _PostgresConnectionPool(
+        self._pool = PostgresConnectionPool(
             self.database_url, min_size=self.pool_min, max_size=self.pool_max
         )
         self.billing: BillingStore | None = None
-        self.notifications = PostgresNotificationHub.for_database(self.database_url)
+        self.notifications = PostgresNotificationHub.for_database(
+            self.database_url,
+            channels=(JOB_EVENTS_CHANNEL, JOB_QUEUE_CHANNEL),
+            payload_key=_job_notification_key,
+        )
         self.init_db()
 
     def close(self) -> None:

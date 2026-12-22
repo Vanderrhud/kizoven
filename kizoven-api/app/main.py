@@ -13,12 +13,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.media_grants import MediaCORSMiddleware
-from app.api.routes import router as api_router
-from app.auth.account_routes import router as account_router
-from app.auth.routes import router as auth_router
-from app.billing.errors import InsufficientCreditsError
-from app.billing.routes import router as billing_router
-from app.config import Settings, get_settings
+from app.platform.billing.errors import InsufficientCreditsError
+from app.platform.billing.routes import router as billing_router
+from app.platform.config import Settings, get_settings
+from app.platform.identity.account_routes import router as account_router
+from app.platform.identity.routes import router as auth_router
+from app.platform.work.registry import ToolRegistry
+from app.tools.clipper.tool import ClipperTool
 from app.worker import _MEDIA_REQUEST_BUDGET, _sweep_media_cleanup, create_job_runtime, reconcile_loop
 
 
@@ -30,6 +31,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     runner, auth_repo = create_job_runtime(cfg, embedded_worker=cfg.embedded_worker)
     repo = runner.repo
+    tools = ToolRegistry(cfg)
+    tools.register(ClipperTool(runner))
     if cfg.embedded_worker:
         runner.startup_recover()
 
@@ -123,11 +126,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.storage = runner.storage
     app.state.compute = runner.compute
     app.state.runner = runner
+    app.state.tools = tools
     app.state.attempt_media_cleanup = attempt_media_cleanup
 
     app.include_router(auth_router)
     app.include_router(account_router)
-    app.include_router(api_router)
+    for router in tools.routers():
+        app.include_router(router)
     app.include_router(billing_router)
 
     @app.exception_handler(InsufficientCreditsError)
