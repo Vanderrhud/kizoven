@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from app.platform.billing import grant
 from app.platform.billing.errors import InsufficientCreditsError
 from app.tools.clipper.pricing import analysis_cost, render_cost, rerender_cost
-from app.blocks.stubs import (
+from app.tools.clipper.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
     StubIngestorAdapter,

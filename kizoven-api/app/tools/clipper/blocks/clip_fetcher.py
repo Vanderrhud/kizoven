@@ -14,9 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from app.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
     ClipsPlanArtifact,

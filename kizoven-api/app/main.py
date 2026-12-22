@@ -12,15 +12,20 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api.media_grants import MediaCORSMiddleware
 from app.platform.billing.errors import InsufficientCreditsError
 from app.platform.billing.routes import router as billing_router
 from app.platform.config import Settings, get_settings
 from app.platform.identity.account_routes import router as account_router
 from app.platform.identity.routes import router as auth_router
+from app.platform.storage.media_grants import MediaCORSMiddleware
 from app.platform.work.registry import ToolRegistry
 from app.tools.clipper.tool import ClipperTool
-from app.worker import _MEDIA_REQUEST_BUDGET, _sweep_media_cleanup, create_job_runtime, reconcile_loop
+from app.tools.clipper.worker import (
+    _MEDIA_REQUEST_BUDGET,
+    _sweep_media_cleanup,
+    create_job_runtime,
+    reconcile_loop,
+)
 
 
 logger = logging.getLogger(__name__)

@@ -8,10 +8,10 @@ from typing import Any, Callable
 
 import httpx
 
-from app.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
 from app.platform.config import Settings, get_settings
 from app.platform.llm.adapter import LLMTarget, ResilientLLMRouter, extract_json_dict
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
     ClipsPlanArtifact,

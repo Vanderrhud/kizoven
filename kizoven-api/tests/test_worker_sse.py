@@ -13,11 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from app.api.routes import job_events
+from app.tools.clipper.routes import job_events
 from app.platform.config import Settings
 from app.main import create_app
-from app.orchestrator.runner import JobRunner
-from app.storage.db import JOB_EVENTS_CHANNEL, JOB_QUEUE_CHANNEL, JobRepository
+from app.tools.clipper.runner import JobRunner
+from app.tools.clipper.db import JOB_EVENTS_CHANNEL, JOB_QUEUE_CHANNEL, JobRepository
 from tests.test_api import TEST_POSTGRES_URL, _create_sample_mp4, _issue_auth_cookies, _job_queue_rows
 
 

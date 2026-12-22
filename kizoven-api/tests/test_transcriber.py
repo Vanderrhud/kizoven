@@ -6,8 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.transcriber import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.transcriber import (
     LiveTranscriberAdapter,
     build_deepgram_listen_url,
     parse_deepgram_response,
@@ -15,7 +15,7 @@ from app.blocks.transcriber import (
     validate_nova3_language_hint,
 )
 from app.platform.config import Settings
-from app.contracts.schemas import MetaArtifact
+from app.tools.clipper.contracts.schemas import MetaArtifact
 from app.platform.storage.workspace import JobWorkspace
 from app.platform.storage.adapter import R2StorageAdapter
 from tests.test_storage_adapter import FakeS3Client
@@ -203,7 +203,7 @@ def test_missing_deepgram_api_key_raises_actionable_error(tmp_path: Path) -> Non
 def test_music_video_empty_deepgram_retries_multi_then_rescues_from_captions(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import CaptionCue, CoarseCaptionArtifact
+    from app.tools.clipper.contracts.schemas import CaptionCue, CoarseCaptionArtifact
 
     ws, ctx = _setup_audio_job(tmp_path, "job_dg_music", detected_language="en-np7-2puul7o")
     ws.write_json_artifact(
@@ -381,8 +381,8 @@ def test_sparse_nova3_on_heavy_bgm_triggers_whisper_large_upgrade(tmp_path: Path
 def test_silent_and_mute_video_builds_visual_timeline_with_zero_burned_subtitles(
     tmp_path: Path,
 ) -> None:
-    from app.blocks.renderer import generate_ass_subtitles, has_ass_dialogue_events
-    from app.contracts.schemas import HeatmapPeak, VideoChapter
+    from app.tools.clipper.blocks.renderer import generate_ass_subtitles, has_ass_dialogue_events
+    from app.tools.clipper.contracts.schemas import HeatmapPeak, VideoChapter
 
     ws = JobWorkspace(tmp_path, "job_mute_20s")
     ws.ensure_dirs()
@@ -426,7 +426,7 @@ def test_silent_and_mute_video_builds_visual_timeline_with_zero_burned_subtitles
 def test_whisper_confidence_guard_filters_hallucinations_and_respects_official_manual_captions(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import CaptionCue, CoarseCaptionArtifact
+    from app.tools.clipper.contracts.schemas import CaptionCue, CoarseCaptionArtifact
 
     # Case 1: Whisper returns hallucination + low-confidence gibberish (<0.55) -> dropped cleanly, falls back to visual_timeline
     ws1, ctx1 = _setup_audio_job(tmp_path, "job_dg_halluc")
@@ -507,8 +507,8 @@ def test_visual_timeline_ffmpeg_audio_energy_detects_quiet_and_peak_segments(
     tmp_path: Path,
 ) -> None:
     import subprocess
-    from app.blocks.renderer import generate_ass_subtitles, has_ass_dialogue_events
-    from app.blocks.transcriber import build_visual_timeline_transcript
+    from app.tools.clipper.blocks.renderer import generate_ass_subtitles, has_ass_dialogue_events
+    from app.tools.clipper.blocks.transcriber import build_visual_timeline_transcript
 
     # Generate 24s MP3: 0..12s silence, 12..18s soft hum (-24dB), 18..24s loud climax (-2dB)
     audio_mp3 = tmp_path / "dynamic_24s.mp3"
@@ -563,7 +563,7 @@ def test_transcriber_forwards_sanitized_job_config_keyterms(tmp_path: Path) -> N
             audio_path="01_audio.mp3",
         ),
     )
-    from app.contracts.schemas import JobConfig
+    from app.tools.clipper.contracts.schemas import JobConfig
 
     ctx = BlockContext(
         job_id="job_dg_keyterms",

@@ -10,22 +10,27 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | --- | --- | --- |
 | Public Website | `kizoven-web/` | Product discovery, public pages, and workspace handoff. |
 | Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
-| Clipper API | `kizoven-api/app/api/` | Job creation, execution requests, artifact access, and progress events. |
+| API Entrypoint | `kizoven-api/app/main.py` | FastAPI assembly, tool registration, and embedded worker lifecycle. |
+| Worker Entrypoint | `kizoven-api/app/worker.py` | Standalone CLI that delegates to the Clipper worker. |
 | Platform Identity | `kizoven-api/app/platform/identity/` | First-party sign-in and sessions under `/api/auth/*`, plus profile preferences, password changes, session management, and account deletion under `/api/account/*`. |
 | Platform Billing | `kizoven-api/app/platform/billing/` | Prepaid credit accounts and an append-only ledger (`D-010`), atomic debit, refund, and grant operations, and balance and ledger reads under `/api/billing/*`. |
 | Platform Work | `kizoven-api/app/platform/work/` | PostgreSQL pooling, notifications, pagination cursors, and the tool registry. |
-| Clipper Tool | `kizoven-api/app/tools/clipper/` | Clipper registration and pricing for analysis and render work. |
-| Job Orchestrator | `kizoven-api/app/orchestrator/` | Pipeline coordination, PostgreSQL-leased queue dispatch with heartbeats, expiry-only crash recovery, attempt-fenced artifact publication, and job lifecycle management. |
-| Processing Blocks | `kizoven-api/app/blocks/` | Modular video processing across six blocks: Ingestor (with audio track locking), Transcriber, Curator, Clip Fetcher, Reframer, and Renderer (with verified audio checks and per-clip publication). |
+| Platform Storage | `kizoven-api/app/platform/storage/` | Media storage adapters, workspace validation, and signed media grants with range streaming. |
 | LLM Adapter | `kizoven-api/app/platform/llm/` | Provider-agnostic language model execution and fallback routing. |
-| Data Contracts | `kizoven-api/app/contracts/` | Clipper processing contracts. |
-| Compute Adapter | `kizoven-api/app/compute/` | Abstract execution of processing workloads. |
-| Platform Storage | `kizoven-api/app/platform/storage/` | Media storage adapters and workspace validation. |
-| Clipper Job Repository | `kizoven-api/app/storage/db.py` | PostgreSQL persistence for jobs, clips, and the work queue. |
+| Clipper Tool | `kizoven-api/app/tools/clipper/` | Clipper registration and pricing for analysis and render work. |
+| Clipper API | `kizoven-api/app/tools/clipper/routes.py` | Job creation, execution requests, artifact access, and progress events. |
+| Clipper Worker | `kizoven-api/app/tools/clipper/worker.py` | Runtime construction, standalone queue polling, lease reconciliation, and media cleanup. |
+| Job Orchestrator | `kizoven-api/app/tools/clipper/runner.py` | Pipeline coordination, PostgreSQL-leased queue dispatch with heartbeats, expiry-only crash recovery, attempt-fenced artifact publication, and job lifecycle management. |
+| Processing Blocks | `kizoven-api/app/tools/clipper/blocks/` | Ingestor locks the audio track, then Transcriber, Curator, Clip Fetcher, Reframer, and Renderer process it. Renderer verifies audio and publishes each clip independently. |
+| Data Contracts | `kizoven-api/app/tools/clipper/contracts/` | Clipper processing contracts. |
+| Compute Adapter | `kizoven-api/app/tools/clipper/compute/` | Local and E2B execution of Clipper workloads. |
+| Clipper Job Repository | `kizoven-api/app/tools/clipper/db.py` | PostgreSQL persistence for jobs, clips, and the work queue. |
 
 `kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Operators fund credit accounts manually. Platform Billing enforces credit balances and the Clipper runner charges for analysis and renders and refunds failed or cancelled work.
 
-The backend shares one settings class in `app/platform/config.py`. `app/main.py` registers Clipper with `ToolRegistry`, which supplies the tool's API routers, credit rates, and user-data erasure hook. Account deletion runs the hook inside the user deletion transaction and uses the identifiers it returns for media cleanup after commit. The boundary test at `kizoven-api/tests/test_architecture_boundaries.py` checks that imports under `app/platform/` stay within the platform or external libraries and that legacy module paths stay removed.
+The backend shares one settings class in `app/platform/config.py`. `app/main.py` registers Clipper with `ToolRegistry`, which supplies the tool's API routers, credit rates, and user-data erasure hook. Account deletion runs the hook inside the user deletion transaction and uses the identifiers it returns for media cleanup after commit.
+
+The AST guard in `kizoven-api/tests/test_architecture_boundaries.py` limits platform application imports to `app/platform/` and limits each tool's application imports to the platform and its own package. It resolves relative imports and checks for legacy module paths in application code and tests.
 
 ## Primary Flows
 

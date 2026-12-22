@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from app.contracts.schemas import AdapterMode, BLOCK_ORDER, ClipOverrides, JobConfig, SourceType
+from app.tools.clipper.contracts.schemas import AdapterMode, BLOCK_ORDER, ClipOverrides, JobConfig, SourceType
 from app.platform.storage.workspace import JobWorkspace
 
 

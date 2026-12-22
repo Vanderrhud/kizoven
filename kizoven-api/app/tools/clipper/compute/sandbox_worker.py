@@ -1,4 +1,4 @@
-"""In-sandbox execution worker invoked inside E2B VM (`python3 -m app.compute.sandbox_worker`)."""
+"""In-sandbox execution worker invoked inside E2B VM (`python3 -m app.tools.clipper.compute.sandbox_worker`)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from app.blocks.base import BlockContext
-from app.blocks.ingestor import LiveIngestorAdapter
-from app.blocks.stubs import create_default_registry
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.ingestor import LiveIngestorAdapter
+from app.tools.clipper.blocks.stubs import create_default_registry
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipOverrides,
     ClipsPlanArtifact,
     CropPlanArtifact,

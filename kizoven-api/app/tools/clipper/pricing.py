@@ -3,7 +3,7 @@
 import math
 
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import OutputResolution
+from app.tools.clipper.contracts.schemas import OutputResolution
 
 
 def analysis_cost(duration_sec: float, settings: Settings | None = None) -> int:

@@ -15,7 +15,8 @@ from fastapi.testclient import TestClient
 from app.platform.identity.google import GoogleUserInfo
 from app.platform.identity.passwords import hash_password, verify_password
 from app.platform.identity.store import UserInactiveError
-from app.main import _sweep_media_cleanup, create_app
+from app.main import create_app
+from app.tools.clipper.worker import _sweep_media_cleanup
 from app.platform.storage.adapter import R2StorageAdapter
 from tests.test_storage_adapter import FakeS3Client
 from tests.test_auth import _make_auth_app, _signup_client

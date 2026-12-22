@@ -10,8 +10,8 @@ from typing import Any
 import httpx
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.ingestor import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.ingestor import (
     LiveIngestorAdapter,
     _default_http_get,
     clean_description_summary,
@@ -23,7 +23,7 @@ from app.blocks.ingestor import (
     select_original_audio_format,
     validate_safe_external_url,
 )
-from app.contracts.schemas import CoarseCaptionArtifact, MetaArtifact
+from app.tools.clipper.contracts.schemas import CoarseCaptionArtifact, MetaArtifact
 from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
 
 
@@ -544,7 +544,7 @@ def test_cancellable_ingestor_terminates_sleeping_subprocess_within_5s(
     import sys
     import threading
     import time
-    from app.blocks.ingestor import JobCancelledError
+    from app.tools.clipper.blocks.ingestor import JobCancelledError
 
     pid_file = tmp_path / "child.pid"
     sleeper = tmp_path / "sleep_ytdlp.sh"
@@ -670,7 +670,7 @@ def test_try_fetch_captions_degrades_gracefully_on_parse_error_during_ingest(
     def boom_parse(*args: Any, **kwargs: Any) -> Any:
         raise TypeError("unexpected json3 structure")
 
-    monkeypatch.setattr("app.blocks.ingestor.parse_json3_captions", boom_parse)
+    monkeypatch.setattr("app.tools.clipper.blocks.ingestor.parse_json3_captions", boom_parse)
     adapter = LiveIngestorAdapter(
         cmd_runner=fake_cmd,
         http_get=lambda url, timeout: json.dumps({"events": []}),

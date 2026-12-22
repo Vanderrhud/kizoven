@@ -8,11 +8,11 @@ from typing import Any
 
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.clip_fetcher import LiveClipFetcherAdapter, compute_buffered_window
-from app.blocks.stubs import StubClipFetcherAdapter
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.clip_fetcher import LiveClipFetcherAdapter, compute_buffered_window
+from app.tools.clipper.blocks.stubs import StubClipFetcherAdapter
 from app.platform.config import Settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCandidate,
     ClipSpan,
     ClipsPlanArtifact,
@@ -454,7 +454,7 @@ def test_external_url_resolves_stream_urls_once_and_uses_ultrafast_ffmpeg(
     assert len(out.clips) == 2
 
     # Targeted single-clip trim re-fetch merges in place without removing clip_01
-    from app.contracts.schemas import ClipOverrides
+    from app.tools.clipper.contracts.schemas import ClipOverrides
 
     ctx_single = BlockContext(
         job_id="job_fetch_fast",
@@ -1233,7 +1233,7 @@ def test_multi_span_validates_per_part_physical_duration_and_triggers_recovery_o
 def test_clip_fetcher_audio_lock_override_1080p_honesty_dimensions_and_inward_trim(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import ClipOverrides
+    from app.tools.clipper.contracts.schemas import ClipOverrides
 
     ws = JobWorkspace(tmp_path, "job_fetch_lock_1080")
     ws.ensure_dirs()

@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.blocks.base import BlockContext, MissingPrerequisiteError
-from app.blocks.stubs import (
+from app.tools.clipper.blocks.base import BlockContext, MissingPrerequisiteError
+from app.tools.clipper.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
     StubIngestorAdapter,
@@ -15,8 +15,8 @@ from app.blocks.stubs import (
     StubTranscriberAdapter,
     create_default_registry,
 )
-from app.contracts.errors import classify_error
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.errors import classify_error
+from app.tools.clipper.contracts.schemas import (
     BLOCK_ORDER,
     CaptionCue,
     ClipCandidate,
@@ -427,7 +427,7 @@ def test_clips_plan_target_max_clips_optional_and_bounded() -> None:
 
 
 def test_render_manifest_supports_optional_poster_path() -> None:
-    from app.contracts.schemas import RenderManifestArtifact, RenderedClipItem
+    from app.tools.clipper.contracts.schemas import RenderManifestArtifact, RenderedClipItem
 
     with_poster = RenderManifestArtifact.model_validate(
         {

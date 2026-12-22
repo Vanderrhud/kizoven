@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from app.platform.identity.google import exchange_code_for_userinfo, sanitize_next_path
 from app.platform.identity.passwords import hash_password, verify_password
 from app.platform.identity.store import AuthRepository, hash_session_token
-from app.blocks.stubs import create_default_registry
+from app.tools.clipper.blocks.stubs import create_default_registry
 from app.platform.config import Settings
 from app.platform.storage.workspace import JobWorkspace
 from app.main import create_app

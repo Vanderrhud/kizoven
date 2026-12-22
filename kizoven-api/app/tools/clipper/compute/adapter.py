@@ -19,10 +19,10 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Literal, TypeVar
 
-from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
-from app.compute.sandbox_worker import RESULT_MARKER
+from app.tools.clipper.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
+from app.tools.clipper.compute.sandbox_worker import RESULT_MARKER
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import ClipsPlanArtifact
+from app.tools.clipper.contracts.schemas import ClipsPlanArtifact
 from app.platform.storage.workspace import (
     InvalidArtifactPathError,
     JobWorkspace,
@@ -33,7 +33,7 @@ from app.platform.storage.workspace import (
 from app.platform.storage.adapter import R2StorageAdapter, StorageAdapter
 
 if TYPE_CHECKING:
-    from app.storage.db import JobRepository
+    from app.tools.clipper.db import JobRepository
 
 T = TypeVar("T")
 
@@ -57,7 +57,7 @@ async def drain_on_cancel(work: Coroutine[Any, Any, T]) -> T:
 
 # Blocks that process downstream media batches on resume
 SANDBOX_MEDIA_BATCH_BLOCKS: tuple[str, ...] = ("clip_fetcher", "reframer", "renderer")
-APP_ROOT_DIR = Path(__file__).resolve().parent.parent
+APP_ROOT_DIR = Path(__file__).resolve().parents[3]
 SANDBOX_APP_DIR = "/tmp/autoclipper"
 SANDBOX_BUNDLE_PATH = "/tmp/autoclipper_app.tar.gz"
 SANDBOX_COOKIES_PATH = "/tmp/autoclipper/cookies.txt"
@@ -611,7 +611,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
             1, int(timeout_sec if timeout_sec is not None else cfg.probe_timeout_sec)
         )
         envs = self._build_probe_envs(raw_url, cfg, timeout_sec=effective_timeout)
-        cmd = "python3 -m app.compute.sandbox_worker --probe"
+        cmd = "python3 -m app.tools.clipper.compute.sandbox_worker --probe"
         try:
             res = sbx.commands.run(
                 cmd,
@@ -794,7 +794,7 @@ class E2BSandboxComputeAdapter(ComputeAdapter):
             envs["AUTOCLIPPER_ATTEMPT_TOKEN"] = validate_attempt_token(attempt_token)
         block_timeout = float(max(self.timeout_sec, int(command_timeout_sec or self.timeout_sec), 600))
         cmd = (
-            f"python3 -m app.compute.sandbox_worker "
+            f"python3 -m app.tools.clipper.compute.sandbox_worker "
             f"--job-id {ctx.job_id} --block {block_name}"
         )
         res = sbx.commands.run(

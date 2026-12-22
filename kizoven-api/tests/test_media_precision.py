@@ -13,18 +13,18 @@ import cv2
 import numpy as np
 import pytest
 
-from app.blocks.base import BlockContext, BlockRegistry
-from app.blocks.reframer import LiveReframerAdapter
-from app.blocks.renderer import (
+from app.tools.clipper.blocks.base import BlockContext, BlockRegistry
+from app.tools.clipper.blocks.reframer import LiveReframerAdapter
+from app.tools.clipper.blocks.renderer import (
     _crop_box_for_aspect,
     build_ffmpeg_filtergraph,
     format_ass_timestamp,
     generate_ass_subtitles,
     resolve_pinned_fonts_dir,
 )
-from app.compute.adapter import build_app_code_bundle
+from app.tools.clipper.compute.adapter import build_app_code_bundle
 from app.platform.config import Settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     TIMELINE_TICKS_PER_SEC,
     ClipCandidate,
     ClipCropPlan,
@@ -50,7 +50,7 @@ from app.contracts.schemas import (
     total_spans_duration,
 )
 from app.platform.storage.workspace import JobWorkspace
-from app.orchestrator.runner import AttemptStorage, JobRunner
+from app.tools.clipper.runner import AttemptStorage, JobRunner
 
 ROOT = Path(__file__).resolve().parents[2]
 API_FONTS = ROOT / "kizoven-api/app/assets/fonts"
@@ -160,7 +160,7 @@ def test_pinned_fonts_match_the_manifest_and_worker_bundle(tmp_path: Path) -> No
         "NotoSans-Regular.ttf": ("Noto Sans", "Regular"),
     }
     assert (API_FONTS / "OFL.txt").read_bytes() == (BROWSER_FONTS / "OFL.txt").read_bytes()
-    dockerfile_text = (ROOT / "kizoven-api/app/compute/e2b_template/Dockerfile").read_text(encoding="utf-8")
+    dockerfile_text = (ROOT / "kizoven-api/app/tools/clipper/compute/e2b_template/Dockerfile").read_text(encoding="utf-8")
     with tarfile.open(fileobj=io.BytesIO(build_app_code_bundle()), mode="r:gz") as bundle:
         assert bundle.extractfile("app/assets/fonts/manifest.json").read() == manifest
         names = bundle.getnames()
@@ -236,7 +236,7 @@ def test_proxy_focal_samples_keep_100ms_pairs_and_clamp_to_shot(monkeypatch: pyt
         return 0.5
 
     monkeypatch.setattr(adapter, "_detect_faces_360p", lambda frame: None)
-    monkeypatch.setattr("app.blocks.reframer.select_active_speaker_face_center", track_pair)
+    monkeypatch.setattr("app.tools.clipper.blocks.reframer.select_active_speaker_face_center", track_pair)
     assert adapter._sample_shot_focal_center_from_proxy(
         frames, shot_start=0.51, shot_end=1.99, active_speaker=None, speaker_x_memory={},
     ) == [0.5]

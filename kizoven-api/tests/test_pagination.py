@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.storage.db import (
+from app.tools.clipper.db import (
     InvalidPaginationCursorError,
     decode_pagination_cursor,
     encode_pagination_cursor,

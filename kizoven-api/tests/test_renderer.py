@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.renderer import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.renderer import (
     LiveRendererAdapter,
     build_ffmpeg_filtergraph,
     format_ass_timestamp,
@@ -17,7 +17,7 @@ from app.blocks.renderer import (
     sanitize_subtitle_word,
 )
 from app.platform.config import Settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCropPlan,
     ClipOverrides,
     SubtitleStyleOverrides,
@@ -366,7 +366,7 @@ def test_live_renderer_renders_with_loudnorm_44100_and_silent_clip_safety(
     assert str(a_stream["sample_rate"]) == "44100"
 
     # Targeted single-clip re-render applies word_edits (timestamp-anchored) and merges in place
-    from app.contracts.schemas import WordEdit, ClipOverrides
+    from app.tools.clipper.contracts.schemas import WordEdit, ClipOverrides
 
     t_data = ws.read_json_artifact("02_transcript.json", TranscriptArtifact)
     w0 = t_data.segments[0].words[0]
@@ -824,7 +824,7 @@ def test_has_audio_stream_raises_on_missing_ffprobe_error_or_bad_json(tmp_path: 
 def test_live_renderer_independent_per_clip_publication_and_audio_loss_and_1080p_guards(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import ClipOverrides
+    from app.tools.clipper.contracts.schemas import ClipOverrides
 
     ws = JobWorkspace(tmp_path, "job_render_per_clip")
     ws.ensure_dirs()

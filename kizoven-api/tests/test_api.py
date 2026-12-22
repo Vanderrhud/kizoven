@@ -14,11 +14,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.routes import router
+from app.tools.clipper.routes import router
 from app.platform.identity.dependencies import get_current_user
 from app.platform.identity.passwords import hash_password
 from app.platform.identity.store import AuthenticatedUser
-from app.blocks.stubs import (
+from app.tools.clipper.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
     StubIngestorAdapter,
@@ -29,7 +29,7 @@ from app.blocks.stubs import (
 )
 from app.platform.config import Settings
 from app.main import create_app
-from app.orchestrator.runner import (
+from app.tools.clipper.runner import (
     JobNotFoundError,
     JobRunner,
     UnknownBlockError,
@@ -37,7 +37,7 @@ from app.orchestrator.runner import (
     WorkerBusyError,
 )
 from app.platform.storage.adapter import R2StorageAdapter
-from app.storage.db import JobRepository
+from app.tools.clipper.db import JobRepository
 from tests.test_storage_adapter import FakeS3Client
 
 TEST_POSTGRES_URL = "postgresql://autoclipper:autoclipper@127.0.0.1:5432/autoclipper_test"
@@ -689,7 +689,7 @@ def test_cancel_invokes_compute_cancel_and_delete_rejects_active_async_job(
 
 
 def test_heatmap_peak_and_reason_persisted_in_job_clips(tmp_path: Path) -> None:
-    from app.contracts.schemas import (
+    from app.tools.clipper.contracts.schemas import (
         ClipCandidate,
         ClipSpan,
         ClipsPlanArtifact,
@@ -800,8 +800,8 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
     import asyncio
     import httpx
 
-    from app.api.routes import _has_rendering_clips
-    from app.contracts.schemas import (
+    from app.tools.clipper.routes import _has_rendering_clips
+    from app.tools.clipper.contracts.schemas import (
         ClipCandidate,
         ClipCropPlan,
         ClipSpan,
@@ -1199,7 +1199,7 @@ def test_clip_polish_editor_patch_rerender_sse_and_failure_isolation(
 def test_public_job_endpoints_do_not_leak_skipped_clips_while_artifact_serves_them(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import RawClipItem, RawClipsArtifact, SkippedClipItem
+    from app.tools.clipper.contracts.schemas import RawClipItem, RawClipsArtifact, SkippedClipItem
     from app.platform.storage.workspace import JobWorkspace
 
     app = _make_app(tmp_path)
@@ -1271,13 +1271,13 @@ def test_probe_endpoint_classifies_failures_without_infra_leakage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
-    from app.blocks.ingestor import LiveIngestorAdapter
+    from app.tools.clipper.blocks.ingestor import LiveIngestorAdapter
 
     app = _make_app(tmp_path)
     try:
         # Bypass real DNS resolution during unit test
         monkeypatch.setattr(
-            "app.api.routes.validate_safe_external_url",
+            "app.tools.clipper.routes.validate_safe_external_url",
             lambda url, **kw: url,
         )
         client, _ = _make_authed_client(app)
@@ -1487,7 +1487,7 @@ def test_created_job_never_enqueued_excluded_from_health_metrics_and_deletable(
 def test_clip_poster_key_and_editor_poster_url_with_legacy_fallback(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import (
+    from app.tools.clipper.contracts.schemas import (
         ClipCandidate,
         ClipSpan,
         ClipsPlanArtifact,
@@ -2231,7 +2231,7 @@ def test_sync_execution_wakes_dispatcher_after_unlock(atomic_api_job, monkeypatc
                 if fail:
                     raise RuntimeError("sync compute failed")
                 if method == "run_all":
-                    from app.blocks.stubs import StubIngestorAdapter, StubTranscriberAdapter
+                    from app.tools.clipper.blocks.stubs import StubIngestorAdapter, StubTranscriberAdapter
 
                     StubIngestorAdapter().run(ctx)
                     StubTranscriberAdapter().run(ctx)
@@ -2664,7 +2664,7 @@ def test_completed_rerender_remains_live_during_attempt_cleanup(atomic_api_job, 
 def test_single_job_handoff_survives_overlapping_account_erasure(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
-    from app.main import _sweep_media_cleanup
+    from app.tools.clipper.worker import _sweep_media_cleanup
 
     app = _make_app(tmp_path)
     client, user = _make_authed_client(app)
@@ -2714,7 +2714,7 @@ def test_single_job_handoff_survives_overlapping_account_erasure(tmp_path, monke
 def test_open_sse_discards_buffered_events_after_erasure(tmp_path):
     from starlette.requests import Request
 
-    from app.api.routes import job_events
+    from app.tools.clipper.routes import job_events
 
     app = _make_app(tmp_path)
     client, user = _make_authed_client(app)
@@ -2851,7 +2851,7 @@ def test_uploaded_media_anti_collision_and_fingerprint_dedup(tmp_path: Path) -> 
 def test_patch_plan_only_review_clip_persists_reloads_and_guards_revision(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import (
+    from app.tools.clipper.contracts.schemas import (
         ClipCandidate,
         ClipSpan,
         ClipsPlanArtifact,
@@ -3006,7 +3006,7 @@ def test_patch_plan_only_review_clip_persists_reloads_and_guards_revision(
 def test_clip_editor_includes_boundary_crossing_words_matching_renderer(
     tmp_path: Path,
 ) -> None:
-    from app.contracts.schemas import (
+    from app.tools.clipper.contracts.schemas import (
         ClipCandidate,
         ClipSpan,
         ClipsPlanArtifact,

@@ -10,7 +10,7 @@ import pytest
 
 from app.platform.billing.errors import InsufficientCreditsError
 from app.platform.billing.store import Charge
-from app.blocks.clip_fetcher import LiveClipFetcherAdapter
+from app.tools.clipper.blocks.clip_fetcher import LiveClipFetcherAdapter
 from tests.test_billing import _accounting, _fund, billing_app, owner
 
 

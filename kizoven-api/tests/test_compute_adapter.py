@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.clip_fetcher import LiveClipFetcherAdapter
-from app.blocks.stubs import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.clip_fetcher import LiveClipFetcherAdapter
+from app.tools.clipper.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
     StubIngestorAdapter,
@@ -22,21 +22,22 @@ from app.blocks.stubs import (
     StubTranscriberAdapter,
     create_default_registry,
 )
-from app.compute.adapter import (
+from app.tools.clipper.compute.adapter import (
+    APP_ROOT_DIR,
     ComputeConfigurationError,
     E2BSandboxComputeAdapter,
     LocalComputeAdapter,
     build_app_code_bundle,
     create_compute_adapter,
 )
-from app.compute.sandbox_worker import (
+from app.tools.clipper.compute.sandbox_worker import (
     RESULT_MARKER,
     _pull_missing_prerequisites,
     execute_sandbox_probe,
     publish_block_outputs,
 )
 from app.platform.config import Settings
-from app.contracts.schemas import BLOCK_ORDER, RawClipItem, RawClipsArtifact
+from app.tools.clipper.contracts.schemas import BLOCK_ORDER, RawClipItem, RawClipsArtifact
 from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
 from app.platform.storage.adapter import LocalStorageAdapter
 
@@ -53,14 +54,15 @@ def _build_stub_registry():
 
 
 def test_build_app_code_bundle_compact_and_clean() -> None:
+    assert APP_ROOT_DIR == Path(__file__).resolve().parents[1] / "app"
     bundle = build_app_code_bundle()
     assert len(bundle) < 256 * 1024
     with tarfile.open(fileobj=BytesIO(bundle), mode="r:gz") as tar:
         names = tar.getnames()
-    assert any(n.endswith("app/compute/sandbox_worker.py") for n in names)
-    assert any(n.endswith("app/platform/llm/adapter.py") for n in names)
+    assert "app/tools/clipper/compute/sandbox_worker.py" in names
+    assert "app/platform/llm/adapter.py" in names
     assert not any("e2b_template" in n for n in names)
-    assert not any("__pycache__" in n or n.endswith(".onnx") for n in names)
+    assert not any("__pycache__" in n or n.endswith((".onnx", ".ttf")) for n in names)
 
 
 def test_e2b_compute_fails_fast_without_api_key() -> None:
@@ -159,6 +161,10 @@ async def test_e2b_executes_all_6_blocks_in_single_sandbox_via_commands_run(
     assert "/tmp/autoclipper_app.tar.gz" in sbx.files.written
     # 1 tar extract + 6 block worker calls
     assert len(sbx.commands.calls) == 7
+    assert [call["cmd"] for call in sbx.commands.calls[1:]] == [
+        f"python3 -m app.tools.clipper.compute.sandbox_worker --job-id {ctx.job_id} --block {block}"
+        for block in BLOCK_ORDER
+    ]
     assert any(t >= 300 + 8 * 45 for t in sbx.timeouts)
     assert ws.has_artifact("06_render_manifest.json")
 
@@ -491,8 +497,8 @@ async def test_e2b_cancel_job_immediately_kills_active_sandbox(tmp_path: Path) -
 async def test_e2b_requested_format_error_vps_lock_sandbox_mode_and_dynamic_block_timeout(
     tmp_path: Path,
 ) -> None:
-    from app.blocks.base import BlockAdapter
-    from app.contracts.schemas import ClipCandidate, ClipsPlanArtifact, MetaArtifact
+    from app.tools.clipper.blocks.base import BlockAdapter
+    from app.tools.clipper.contracts.schemas import ClipCandidate, ClipsPlanArtifact, MetaArtifact
 
     reg = _build_stub_registry()
     storage = LocalStorageAdapter(tmp_path / "jobs")
@@ -825,7 +831,7 @@ async def test_e2b_probe_external_url_runs_inside_sandbox_and_forwards_proxy() -
     assert "/tmp/autoclipper_app.tar.gz" in spawned[0].files.written
 
     probe_call = spawned[0].commands.calls[1]
-    assert probe_call["cmd"] == "python3 -m app.compute.sandbox_worker --probe"
+    assert probe_call["cmd"] == "python3 -m app.tools.clipper.compute.sandbox_worker --probe"
     assert probe_url not in probe_call["cmd"]
     assert probe_call["envs"]["AUTOCLIPPER_PROBE_URL"] == probe_url
     assert probe_call["envs"]["YTDLP_PROXY"] == "http://proxy.example:8080"
@@ -1071,8 +1077,8 @@ async def test_local_compute_adapter_retains_semaphore_until_worker_thread_exits
     tmp_path: Path, method: str
 ) -> None:
     import threading
-    from app.blocks.base import BlockAdapter
-    from app.contracts.schemas import MetaArtifact
+    from app.tools.clipper.blocks.base import BlockAdapter
+    from app.tools.clipper.contracts.schemas import MetaArtifact
 
     t1_entered = threading.Event()
     t1_release = threading.Event()
@@ -1217,7 +1223,7 @@ async def test_e2b_cancel_job_surfaces_kill_failure_and_allows_retry(
     task = asyncio.create_task(adapter.execute_block("ingestor", ctx, reg, storage))
     assert await asyncio.to_thread(started.wait, 2.0)
 
-    with caplog.at_level(logging.WARNING, logger="app.compute.adapter"):
+    with caplog.at_level(logging.WARNING, logger="app.tools.clipper.compute.adapter"):
         with pytest.raises(RuntimeError, match="e2b api 503 during kill"):
             adapter.cancel_job("job_e2b_cancel_fail")
 

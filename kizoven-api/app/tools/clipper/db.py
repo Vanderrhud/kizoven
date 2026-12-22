@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterator
 import psycopg
 from psycopg.types.json import Jsonb
 
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     BLOCK_ORDER,
     BlockRunStatus,
     ClipOverrides,

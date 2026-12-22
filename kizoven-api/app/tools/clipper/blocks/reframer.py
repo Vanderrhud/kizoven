@@ -11,9 +11,9 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from app.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCropPlan,
     ClipSpan,
     ClipsPlanArtifact,
@@ -454,7 +454,7 @@ class LiveReframerAdapter(BlockAdapter):
         self.settings_provider = settings_provider
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
-        default_model = Path(__file__).resolve().parent.parent / "models" / "face_detection_yunet_2023mar.onnx"
+        default_model = Path(__file__).resolve().parents[3] / "models" / "face_detection_yunet_2023mar.onnx"
         e2b_model = Path("/opt/autoclipper/models/face_detection_yunet_2023mar.onnx")
         if yunet_model_path is not None:
             self.yunet_model_path = yunet_model_path

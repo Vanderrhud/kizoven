@@ -20,8 +20,8 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
-from app.blocks.base import BlockAdapter, BlockContext
-from app.contracts.schemas import (
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.contracts.schemas import (
     CaptionCue,
     CoarseCaptionArtifact,
     HeatmapPeak,

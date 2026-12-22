@@ -12,9 +12,9 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from app.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     CoarseCaptionArtifact,
     MetaArtifact,
     TranscriptArtifact,

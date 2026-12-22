@@ -1,9 +1,9 @@
 """Modular CLI to list, build, or delete E2B Sandbox templates for Auto-Clipper.
 
 Usage examples:
-  .venv/bin/python -m app.compute.e2b_template.manage_template list
-  .venv/bin/python -m app.compute.e2b_template.manage_template build --alias auto-clipper-worker
-  .venv/bin/python -m app.compute.e2b_template.manage_template delete auto-clipper-worker
+  .venv/bin/python -m app.tools.clipper.compute.e2b_template.manage_template list
+  .venv/bin/python -m app.tools.clipper.compute.e2b_template.manage_template build --alias auto-clipper-worker
+  .venv/bin/python -m app.tools.clipper.compute.e2b_template.manage_template delete auto-clipper-worker
 """
 
 from __future__ import annotations

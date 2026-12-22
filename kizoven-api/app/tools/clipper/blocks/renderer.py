@@ -12,10 +12,10 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from app.blocks.base import BlockAdapter, BlockContext
-from app.blocks.transcriber import interpolate_words
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext
+from app.tools.clipper.blocks.transcriber import interpolate_words
 from app.platform.config import Settings, get_settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCropPlan,
     ClipSpan,
     CropPlanArtifact,
@@ -349,7 +349,7 @@ def resolve_pinned_fonts_dir(configured: str = "") -> Path | None:
         candidates = (Path(configured).expanduser(),)
     else:
         candidates = (
-            Path(__file__).resolve().parents[1] / "assets" / "fonts",
+            Path(__file__).resolve().parents[3] / "assets" / "fonts",
             Path("/opt/autoclipper/fonts"),
         )
     for path in candidates:

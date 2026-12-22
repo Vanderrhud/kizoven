@@ -1,7 +1,7 @@
 """Deterministic dry-run stub adapters for all 6 Lego blocks."""
 
-from app.blocks.base import BlockAdapter, BlockContext, BlockRegistry
-from app.contracts.schemas import (
+from app.tools.clipper.blocks.base import BlockAdapter, BlockContext, BlockRegistry
+from app.tools.clipper.contracts.schemas import (
     ClipCandidate,
     ClipCropPlan,
     ClipsPlanArtifact,
@@ -228,12 +228,12 @@ class StubRendererAdapter(BlockAdapter):
 
 def create_default_registry(settings: object | None = None) -> BlockRegistry:
     """Create the default BlockRegistry with all 6 Lego blocks in Live mode."""
-    from app.blocks.clip_fetcher import LiveClipFetcherAdapter
-    from app.blocks.curator import LiveCuratorAdapter
-    from app.blocks.ingestor import LiveIngestorAdapter
-    from app.blocks.reframer import LiveReframerAdapter
-    from app.blocks.renderer import LiveRendererAdapter
-    from app.blocks.transcriber import LiveTranscriberAdapter
+    from app.tools.clipper.blocks.clip_fetcher import LiveClipFetcherAdapter
+    from app.tools.clipper.blocks.curator import LiveCuratorAdapter
+    from app.tools.clipper.blocks.ingestor import LiveIngestorAdapter
+    from app.tools.clipper.blocks.reframer import LiveReframerAdapter
+    from app.tools.clipper.blocks.renderer import LiveRendererAdapter
+    from app.tools.clipper.blocks.transcriber import LiveTranscriberAdapter
 
     cookies_path = getattr(settings, "ytdlp_cookies_path", None) if settings else None
     proxy = str(getattr(settings, "ytdlp_proxy", "") or "") if settings else ""

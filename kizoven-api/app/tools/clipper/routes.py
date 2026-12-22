@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
-from app.api.media_grants import (
+from app.platform.storage.media_grants import (
     STREAM_PREFIX,
     MediaGrant,
     content_disposition,
@@ -36,15 +36,15 @@ from app.platform.identity.dependencies import SessionContext, get_current_user,
 from app.platform.identity.store import AuthenticatedUser, UserInactiveError
 from app.platform.billing.store import Connection
 
-from app.blocks.base import MissingPrerequisiteError
-from app.blocks.curator import compute_dynamic_clip_ranges
-from app.blocks.ingestor import (
+from app.tools.clipper.blocks.base import MissingPrerequisiteError
+from app.tools.clipper.blocks.curator import compute_dynamic_clip_ranges
+from app.tools.clipper.blocks.ingestor import (
     LiveIngestorAdapter,
     normalize_external_url,
     validate_safe_external_url,
 )
-from app.contracts.errors import classify_probe_error
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.errors import classify_probe_error
+from app.tools.clipper.contracts.schemas import (
     BLOCK_ORDER,
     MAX_UPLOAD_PARTS,
     AcknowledgeUploadPartRequest,
@@ -76,7 +76,7 @@ from app.platform.storage.workspace import (
     validate_job_id,
     validate_upload_filename,
 )
-from app.orchestrator.runner import (
+from app.tools.clipper.runner import (
     JobNotFoundError,
     JobRunner,
     UnknownBlockError,
@@ -84,7 +84,7 @@ from app.orchestrator.runner import (
     WorkerBusyError,
 )
 from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
-from app.storage.db import (
+from app.tools.clipper.db import (
     JOB_EVENTS_CHANNEL,
     ClipRecordNotFoundError,
     InvalidPaginationCursorError,

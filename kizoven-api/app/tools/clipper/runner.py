@@ -13,9 +13,9 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator
 
-from app.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
-from app.blocks.ingestor import JobCancelledError as IngestCancelledError
-from app.compute.adapter import (
+from app.tools.clipper.blocks.base import BlockContext, BlockRegistry, MissingPrerequisiteError
+from app.tools.clipper.blocks.ingestor import JobCancelledError as IngestCancelledError
+from app.tools.clipper.compute.adapter import (
     ComputeAdapter,
     E2BSandboxComputeAdapter,
     LocalComputeAdapter,
@@ -25,8 +25,8 @@ from app.compute.adapter import (
     drain_on_cancel,
 )
 from app.platform.config import Settings
-from app.contracts.errors import classify_error, enrich_error_fields
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.errors import classify_error, enrich_error_fields
+from app.tools.clipper.contracts.schemas import (
     BLOCK_ORDER,
     ClipOverrides,
     ClipsPlanArtifact,
@@ -54,7 +54,7 @@ if __name__ != "__main__":
     from app.platform.billing.errors import InsufficientCreditsError
     from app.tools.clipper.pricing import analysis_cost, render_cost, rerender_cost
     from app.platform.billing.store import BillingStore, Connection
-    from app.storage.db import (
+    from app.tools.clipper.db import (
         JobLeaseLostError,
         JobRecordNotFoundError,
         JobRepository,
@@ -121,7 +121,7 @@ class AttemptStorage:
 
 def run_sandbox_attempt() -> None:
     """Execute a staged block using the existing sandbox worker."""
-    from app.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_block
+    from app.tools.clipper.compute.sandbox_worker import RESULT_MARKER, execute_sandbox_block
     from app.platform.config import get_settings
 
     env = os.environ
@@ -189,7 +189,7 @@ class StagedSandboxComputeAdapter(E2BSandboxComputeAdapter):
             self._export_sandboxes[storage.token] = (ctx.job_id, sbx)
         try:
             result = sbx.commands.run(
-                "python3 -m app.orchestrator.runner",
+                "python3 -m app.tools.clipper.runner",
                 cwd=SANDBOX_APP_DIR, envs=envs,
                 timeout=float(max(self.timeout_sec, command_timeout_sec or 0, 600)),
             )

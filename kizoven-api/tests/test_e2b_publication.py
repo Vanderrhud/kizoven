@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.blocks.base import BlockContext, BlockRegistry
-from app.blocks.stubs import (
+from app.tools.clipper.blocks.base import BlockContext, BlockRegistry
+from app.tools.clipper.blocks.stubs import (
     StubClipFetcherAdapter,
     StubCuratorAdapter,
     StubIngestorAdapter,
@@ -17,13 +17,13 @@ from app.blocks.stubs import (
     StubRendererAdapter,
     StubTranscriberAdapter,
 )
-from app.compute import sandbox_worker
-from app.compute.adapter import E2BSandboxComputeAdapter
-from app.compute.sandbox_worker import RESULT_MARKER, publish_block_outputs
+from app.tools.clipper.compute import sandbox_worker
+from app.tools.clipper.compute.adapter import E2BSandboxComputeAdapter
+from app.tools.clipper.compute.sandbox_worker import RESULT_MARKER, publish_block_outputs
 from app.platform.config import Settings
-from app.contracts.schemas import MetaArtifact, RawClipsArtifact, RenderManifestArtifact
+from app.tools.clipper.contracts.schemas import MetaArtifact, RawClipsArtifact, RenderManifestArtifact
 from app.platform.storage.workspace import InvalidArtifactPathError, JobWorkspace
-from app.orchestrator import runner
+from app.tools.clipper import runner
 from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter, build_object_key
 from tests.test_storage_adapter import FakeS3Client
 

@@ -458,7 +458,7 @@ def test_upload_owner_source_and_size_validation(upload_api):
 
 
 def test_repository_session_transitions_and_job_cascade(upload_api):
-    from app.storage.db import JobStateConflictError
+    from app.tools.clipper.db import JobStateConflictError
 
     app, client, user = upload_api
     repo = app.state.repo
@@ -575,7 +575,7 @@ def test_r2_abort_and_job_delete_abort_tracked_multipart_without_listing(r2_api,
 
 
 def test_r2_completion_retries_after_seal_transaction_rolls_back(r2_api, monkeypatch):
-    from app.storage.db import JobStateConflictError
+    from app.tools.clipper.db import JobStateConflictError
 
     app, client, _, s3 = r2_api
     job_id = _create_job(client)

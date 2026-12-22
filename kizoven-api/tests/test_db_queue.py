@@ -13,10 +13,10 @@ from psycopg import sql
 
 from app.platform.identity.store import AuthRepository
 from app.platform.billing.store import BillingStore
-from app.blocks.stubs import create_default_registry
+from app.tools.clipper.blocks.stubs import create_default_registry
 from app.platform.config import Settings
-from app.contracts.schemas import JobConfig
-from app.storage.db import (
+from app.tools.clipper.contracts.schemas import JobConfig
+from app.tools.clipper.db import (
     JOB_EVENTS_CHANNEL,
     JOB_QUEUE_CHANNEL,
     ClipRecordNotFoundError,

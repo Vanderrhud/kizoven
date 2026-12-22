@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from app.compute.adapter import LocalComputeAdapter
+from app.tools.clipper.compute.adapter import LocalComputeAdapter
 from tests.test_billing import _accounting, _fund, _new_job, billing_app, owner
 
 

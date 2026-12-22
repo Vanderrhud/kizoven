@@ -5,11 +5,11 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app.api.routes import router
-from app.orchestrator.runner import JobRunner
 from app.platform.billing.store import Connection
 from app.platform.config import Settings
 from app.tools.clipper.pricing import render_cost
+from app.tools.clipper.routes import router
+from app.tools.clipper.runner import JobRunner
 
 
 class ClipperTool:

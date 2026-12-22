@@ -22,15 +22,15 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import worker
+from app.tools.clipper import worker
 from app.platform import config
-from app.api.media_grants import MediaCORSMiddleware, MediaGrant, sign_media_grant
-from app.api.routes import router
+from app.platform.storage.media_grants import MediaCORSMiddleware, MediaGrant, sign_media_grant
+from app.tools.clipper.routes import router
 from app.platform.identity.store import AuthenticatedUser, hash_session_token
 from app.platform.config import Settings
-from app.orchestrator.runner import JobRunner
+from app.tools.clipper.runner import JobRunner
 from app.platform.storage.adapter import LocalStorageAdapter, R2StorageAdapter
-from app.storage.db import JobRecordNotFoundError
+from app.tools.clipper.db import JobRecordNotFoundError
 
 PLAYBACK = "/api/jobs/job/clips/clip-1/playback-grant"
 DOWNLOAD = "/api/jobs/job/clips/clip-1/download-grant"

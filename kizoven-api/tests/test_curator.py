@@ -6,8 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.blocks.base import BlockContext
-from app.blocks.curator import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.curator import (
     LiveCuratorAdapter,
     _inspect_duration_compliance,
     build_overlapping_transcript_chunks,
@@ -18,7 +18,7 @@ from app.blocks.curator import (
     resolve_clips_from_llm_json,
 )
 from app.platform.config import Settings
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     CaptionCue,
     ClipsPlanArtifact,
     CoarseCaptionArtifact,
@@ -1073,7 +1073,7 @@ def test_overlapping_and_duplicate_candidate_spans_merge_before_duration_checks(
 def test_curator_dynamic_clip_range_survives_job_config_model_dump_roundtrip(
     tmp_path: Path,
 ) -> None:
-    from app.blocks.curator import default_dynamic_clip_range
+    from app.tools.clipper.blocks.curator import default_dynamic_clip_range
 
     # 1. Default JobConfig round-tripped via model_dump() (simulating DB JSONB reload)
     #    has explicit_clip_range=False -> MUST scale dynamically with duration_sec=3600s!

@@ -6,8 +6,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from app.blocks.base import BlockContext
-from app.blocks.reframer import (
+from app.tools.clipper.blocks.base import BlockContext
+from app.tools.clipper.blocks.reframer import (
     LiveReframerAdapter,
     _extract_clip_local_speaker_boundaries,
     build_shot_from_faces,
@@ -17,7 +17,7 @@ from app.blocks.reframer import (
     select_active_speaker_face_center,
     select_dominant_face_center,
 )
-from app.contracts.schemas import (
+from app.tools.clipper.contracts.schemas import (
     ClipCandidate,
     ClipCropPlan,
     ClipOverrides,
