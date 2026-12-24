@@ -10,13 +10,11 @@
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "spell:check": "cspell --no-progress \"messages/en.json\"",
+    "spell:check": "cspell --no-progress \"messages/**/*.json\"",
     "copy:check": "node scripts/check-copy.mjs",
     "prose:check": "node scripts/vale-copy.mjs",
     "legacy:check": "node scripts/check-no-legacy-ui.mjs",
-    "css:parity": "node scripts/check-css-parity.mjs",
-    "i18n:parity": "node scripts/check-i18n-parity.mjs",
-    "check": "npm run typecheck && npm run lint && npm run legacy:check && npm run css:parity && npm run i18n:parity && npm run copy:check"
+    "check": "npm run typecheck && npm run lint && npm run legacy:check && npm run format:check && npm run spell:check && npm run copy:check && npm run prose:check"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
