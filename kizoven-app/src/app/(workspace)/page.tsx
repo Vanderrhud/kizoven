@@ -1,3 +1,5 @@
+import { redirect } from "next/navigation";
+
 export default function WorkspaceHomePage() {
-  return <section>Workspace home — clean-slate placeholder</section>;
+  redirect("/clipper");
 }
