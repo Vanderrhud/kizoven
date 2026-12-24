@@ -1,5 +1,3 @@
-import { AccountWorkspace } from "@/components/account/AccountWorkspace";
-
 export default function AccountPage() {
-  return <AccountWorkspace />;
+  return <section>Account — clean-slate placeholder</section>;
 }

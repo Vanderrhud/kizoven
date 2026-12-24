@@ -1,5 +1,3 @@
-import { AssetsLibraryWorkspace } from "@/components/assets/AssetsLibraryWorkspace";
-
 export default function AssetsPage() {
-  return <AssetsLibraryWorkspace />;
+  return <section>Assets — clean-slate placeholder</section>;
 }

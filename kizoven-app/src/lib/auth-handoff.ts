@@ -1,5 +1,4 @@
 const REDIRECT_ORIGIN = "http://localhost";
-// eslint-disable-next-line no-control-regex -- Reject ASCII control characters in redirect targets.
 const ASCII_CONTROL_CHARACTERS = /[\x00-\x1f\x7f]/;
 
 /**

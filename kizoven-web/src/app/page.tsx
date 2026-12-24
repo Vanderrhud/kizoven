@@ -1,13 +1,3 @@
-import { PublicShell } from "@/components/layout/PublicShell";
-import { HomeShowcase } from "@/components/public/HomeShowcase";
-import { getAppUrl } from "@/lib/env";
-
 export default function HomePage() {
-  const appUrl = getAppUrl();
-
-  return (
-    <PublicShell>
-      <HomeShowcase appUrl={appUrl} />
-    </PublicShell>
-  );
+  return <main className="p-6">Kizoven Home — clean-slate placeholder</main>;
 }

@@ -1,46 +1,24 @@
 import type { Metadata } from "next";
-import { JetBrains_Mono, Poppins, Syne } from "next/font/google";
 import { NextIntlClientProvider } from "next-intl";
-import { getLocale, getMessages, getTranslations } from "next-intl/server";
+import { getLocale, getMessages } from "next-intl/server";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { getWebUrl } from "@/lib/env";
-import { cn } from "@/lib/utils";
 import "./globals.css";
 
-const syne = Syne({
-  subsets: ["latin"],
-  weight: ["500", "600", "700"],
-  variable: "--font-syne",
-});
-
-const poppins = Poppins({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-poppins",
-});
-
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500", "600"],
-  variable: "--font-jetbrains-mono",
-});
-
-export async function generateMetadata(): Promise<Metadata> {
-  const t = await getTranslations("meta");
-  return {
-    metadataBase: new URL(getWebUrl()),
-    title: {
-      default: t("title"),
-      template: `%s — ${t("title")}`,
-    },
-    description: t("description"),
-    robots: {
-      index: true,
-      follow: true,
-    },
-  };
-}
+export const metadata: Metadata = {
+  metadataBase: new URL(getWebUrl()),
+  title: {
+    default: "Kizoven",
+    template: "%s | Kizoven",
+  },
+  description: "Precision video production tools.",
+  robots: {
+    index: true,
+    follow: true,
+  },
+};
 
 export default async function RootLayout({
   children,
@@ -51,17 +29,8 @@ export default async function RootLayout({
   const messages = await getMessages();
 
   return (
-    <html
-      lang={locale}
-      suppressHydrationWarning
-      className={cn(
-        "h-full antialiased",
-        syne.variable,
-        poppins.variable,
-        jetbrainsMono.variable
-      )}
-    >
-      <body className="min-h-full overflow-x-clip bg-background font-sans text-foreground selection:bg-primary/20 selection:text-foreground">
+    <html lang={locale} suppressHydrationWarning className="h-full antialiased">
+      <body className="min-h-full overflow-x-clip bg-[var(--background)] text-[var(--foreground)]">
         <NextIntlClientProvider messages={messages}>
           <ThemeProvider
             attribute="class"
@@ -69,8 +38,10 @@ export default async function RootLayout({
             enableSystem={false}
             disableTransitionOnChange
           >
-            {children}
-            <Toaster />
+            <TooltipProvider>
+              {children}
+              <Toaster />
+            </TooltipProvider>
           </ThemeProvider>
         </NextIntlClientProvider>
       </body>

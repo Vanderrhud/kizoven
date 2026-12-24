@@ -1,5 +1,3 @@
-import { WorkspaceHomeStage } from "@/components/home/WorkspaceHomeStage";
-
 export default function WorkspaceHomePage() {
-  return <WorkspaceHomeStage />;
+  return <section>Workspace home — clean-slate placeholder</section>;
 }

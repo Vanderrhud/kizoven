@@ -1,12 +1,17 @@
 "use client";
 
-import { AccessGuardState } from "@/components/guards/AccessGuardState";
-
-export default function GlobalErrorPage({
+export default function AppError({
   reset,
 }: {
   error: Error & { digest?: string };
   reset: () => void;
 }) {
-  return <AccessGuardState variant="error" onRetry={reset} />;
+  return (
+    <main className="p-6">
+      <p>Something went wrong.</p>
+      <button type="button" onClick={reset}>
+        Try again
+      </button>
+    </main>
+  );
 }
