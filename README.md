@@ -4,7 +4,6 @@ A creator and content workspace focused on making content creation more affordab
 
 ## Stack
 
-- Frontend: Next.js, React, TypeScript, Tailwind CSS
 - Backend: Python, FastAPI, Pydantic
 - Database: PostgreSQL
 - External integrations: Deepgram, Gemini, E2B, Cloudflare R2
@@ -16,27 +15,17 @@ A creator and content workspace focused on making content creation more affordab
 ### 1. Prerequisites
 
 - Python 3.10 or later and pip
-- Node.js 22.18.0 or later and npm for `npm run check` (`cspell`)
 - PostgreSQL
 - FFmpeg and FFprobe for local media processing
-- Vale CLI for frontend prose checks
 
 ### 2. Installation
 
-Install dependencies from each component's directory.
-
-**API (`kizoven-api/`):**
+Install dependencies from `kizoven-api/`:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-```
-
-**App (`kizoven-app/`) and Web (`kizoven-web/`):**
-
-```bash
-npm ci
 ```
 
 ### 3. Configuration
@@ -65,36 +54,21 @@ New accounts start with zero credits. An operator funds an account from `kizoven
 
 Google OAuth login is enabled automatically when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. For cookie-authenticated local development across ports, keep the frontend and API on the same hostname (such as `localhost` or `10.7.0.1`) and list exact frontend origins in `CORS_ALLOW_ORIGINS` rather than `*`.
 
-**App — `kizoven-app/.env.local`**
-
-- `NEXT_PUBLIC_API_URL`
-- `NEXT_PUBLIC_APP_URL`
-- `NEXT_PUBLIC_WEB_URL`
-
-**Web — `kizoven-web/.env.local`**
-
-- `NEXT_PUBLIC_WEB_URL`
-- `NEXT_PUBLIC_APP_URL`
-
 Refer to the component configuration files for additional settings. Never commit credentials.
 
 ### 4. Run
 
-Ensure PostgreSQL is available and the configured database exists. Run each component from its respective directory. For `kizoven-api/`, run Python commands with the virtual environment active (or via `.venv/bin/python`).
+Ensure PostgreSQL is available and the configured database exists. Run `kizoven-api/` with the virtual environment active (or via `.venv/bin/python`).
 
 | Component | Command | Default port |
 | --- | --- | --- |
 | API | `python -m uvicorn app.main:app --reload` | 8000 |
-| App | `npm run dev` | 3011 |
-| Web | `npm run dev` | 3012 |
 
 The API runs the queue worker by default. For a split deployment, start the API with
 `EMBEDDED_WORKER=false` and run `python -m app.worker` from `kizoven-api/` with the same
 PostgreSQL and storage settings. For local storage, use the same jobs directory in both
 processes. Use `python -m app.worker --once` to run recovery, dispatch one pass, and wait
 for the dispatched jobs to finish.
-
-Run `npm run build` from each of `kizoven-app/` and `kizoven-web/` to create its production build.
 
 ## Testing
 
@@ -113,28 +87,8 @@ The local test run requires no R2 or E2B credentials. Tests can clear database t
 
 During iterative changes, run only the affected test file(s) for fast feedback; run the full test suite before completing a wave or merging.
 
-**Frontend unit tests**
-
-Run the TypeScript `node:test` suites through `tsx` using `npx`.
-
-```bash
-# From kizoven-app/
-npx --yes tsx --test src/lib/__tests__/*.test.ts src/components/clipper/__tests__/*.test.ts
-
-# From kizoven-web/
-npx --yes tsx --test src/lib/__tests__/*.test.ts
-```
-
-**Frontend quality checks (`kizoven-app/` and `kizoven-web/`):**
-
-```bash
-npm run check
-```
-
 ## Project Structure
 
-- `kizoven-web/`: Public website and product discovery.
-- `kizoven-app/`: Creator and content workspace.
 - `kizoven-api/`: Backend API and video processing engine.
 
 ## Documentation

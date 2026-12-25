@@ -2,14 +2,12 @@
 
 ## System Overview
 
-Kizoven is organized as a monorepo containing a public website, a creator workspace, and a backend API. The workspace communicates with the backend for video processing and provides read-only access to previously saved browser-local images. The video processing backend coordinates modular processing blocks through a job orchestrator, with separate compute and storage adapters.
+Kizoven currently consists of the backend API (`kizoven-api/`). The previous frontend applications (`kizoven-app/` and `kizoven-web/`) were removed under `D-015` pending a clean-slate rebuild. The video processing backend coordinates modular processing blocks through a job orchestrator, with separate compute and storage adapters.
 
 ## Components
 
 | Component | Location | Responsibility |
 | --- | --- | --- |
-| Public Website | `kizoven-web/` | Product discovery, public pages, and workspace handoff. |
-| Creator Workspace | `kizoven-app/` | User-facing content tools and asset management. |
 | API Entrypoint | `kizoven-api/app/main.py` | FastAPI assembly, tool registration, and embedded worker lifecycle. |
 | Worker Entrypoint | `kizoven-api/app/worker.py` | Standalone CLI that delegates to the Clipper worker. |
 | Platform Identity | `kizoven-api/app/platform/identity/` | First-party sign-in and sessions under `/api/auth/*`, plus profile preferences, password changes, session management, and account deletion under `/api/account/*`. |
@@ -26,7 +24,7 @@ Kizoven is organized as a monorepo containing a public website, a creator worksp
 | Compute Adapter | `kizoven-api/app/tools/clipper/compute/` | Local and E2B execution of Clipper workloads. |
 | Clipper Job Repository | `kizoven-api/app/tools/clipper/db.py` | PostgreSQL persistence for jobs, clips, and the work queue. |
 
-`kizoven-api`, `kizoven-app`, and `kizoven-web` implement end-to-end first-party session authentication and per-user job ownership (`D-009`). Operators fund credit accounts manually. Platform Billing enforces credit balances and the Clipper runner charges for analysis and renders and refunds failed or cancelled work.
+`kizoven-api` implements first-party session authentication and per-user job ownership (`D-009`). Operators fund credit accounts manually. Platform Billing enforces credit balances and the Clipper runner charges for analysis and renders and refunds failed or cancelled work.
 
 The backend shares one settings class in `app/platform/config.py`. `app/main.py` registers Clipper with `ToolRegistry`, which supplies the tool's API routers, credit rates, and user-data erasure hook. Account deletion runs the hook inside the user deletion transaction and uses the identifiers it returns for media cleanup after commit.
 
@@ -36,11 +34,10 @@ The AST guard in `kizoven-api/tests/test_architecture_boundaries.py` limits plat
 
 ### Authentication and Session Flow
 
-1. Unauthenticated visitors to `kizoven-app` workspace routes are redirected to `/login?next=<encoded_path>` by `WorkspaceAuthGuard`.
-2. Users sign up or sign in through `/api/auth/*` (Email + Password, plus env-configured Google OAuth PKCE), establishing an `HttpOnly` `kizoven_session` cookie and a companion non-sensitive `kizoven_auth_hint` cookie read by `kizoven-web`.
-3. `AuthSessionProvider` hydrates user identity via `GET /api/auth/me` and wires `UserAvatarMenu` logout to `POST /api/auth/logout`.
-4. `kizoven-app` sends browser credentials on `fetch` (`credentials: "include"`), SSE (`withCredentials: true`), and `kizoven-api` media artifact elements (`crossOrigin="use-credentials"`), while omitting credentials on direct external presigned object-storage uploads.
-5. The account API uses the same session cookie and CSRF origin checks. Password rotation preserves the requesting session and revokes other active sessions. Confirmed account deletion rejects active owned work and erases the account, all sessions and identities, owned jobs, and the user’s credit history in one transaction. On success, the workspace clears the requesting user’s saved browser images and returns to sign-in, with a separate message if server media cleanup is pending.
+1. Clients sign up or sign in through `/api/auth/*` (Email + Password, plus env-configured Google OAuth PKCE), establishing an `HttpOnly` `kizoven_session` cookie and a companion non-sensitive `kizoven_auth_hint` cookie.
+2. Clients hydrate user identity via `GET /api/auth/me` and terminate sessions via `POST /api/auth/logout`.
+3. Browser clients send credentials on `fetch` (`credentials: "include"`), SSE (`withCredentials: true`), and `kizoven-api` media artifact elements (`crossOrigin="use-credentials"`), while omitting credentials on direct external presigned object-storage uploads.
+4. The account API uses the same session cookie and CSRF origin checks. Password rotation preserves the requesting session and revokes other active sessions. Confirmed account deletion rejects active owned work and erases the account, all sessions and identities, owned jobs, and the user’s credit history in one transaction.
 
 ### Video Clipper
 
@@ -50,7 +47,7 @@ The AST guard in `kizoven-api/tests/test_architecture_boundaries.py` limits plat
 4. Engine 2 runs Clip Fetcher, Reframer, and Renderer for each confirmed clip. Each export binds a frozen revision and writes a receipt with its outcome. Parallel sibling clips hold separate queue leases and merge shared manifests under a per-job lock. Edits advance the draft head while an export runs, and a failed or expired export is refunded and can be retried independently.
 5. The API streams authorized job snapshots from PostgreSQL `job_events`. SSE clients resume with `Last-Event-ID` or `after_event_id` and retrieve generated clips and artifacts through the API.
 
-Span mapping and trim validation use a 90,000 ticks/s integer timebase and expose seconds in JSON. Renderer derives ASS centiseconds from the same ticks and aligns crop dimensions and offsets to even pixels. FFmpeg loads the pinned SIL OFL fonts through `fontsdir`. Local workers (`app/assets/fonts`), the E2B template image (`/opt/autoclipper/fonts`), and browser public assets (`public/fonts`) share byte-identical binaries verified against the same SHA-256 manifest.
+Span mapping and trim validation use a 90,000 ticks/s integer timebase and expose seconds in JSON. Renderer derives ASS centiseconds from the same ticks and aligns crop dimensions and offsets to even pixels. FFmpeg loads the pinned SIL OFL fonts through `fontsdir`. Local workers (`app/assets/fonts`) and the E2B template image (`/opt/autoclipper/fonts`) share byte-identical binaries verified against the same SHA-256 manifest.
 
 For landscape smart framing, Reframer decodes the clip window in one sequential FFmpeg pass at up to 360p. It detects scene cuts from half-second anchors and keeps JPEG pairs at each anchor and 100 ms later for focal tracking. OpenCV handles decoding if the proxy fails. Subtitle-only rerenders with compatible media and framing reuse `clips_raw` and `04_crop_plan.json` and run only Renderer.
 
@@ -85,7 +82,7 @@ Database schemas and artifact contracts are defined in the code.
 
 ## Technical Constraints and Rules
 
-See D-002, D-006, D-007, D-013, and D-014 for architectural requirements. [DECISIONS.md](../static/DECISIONS.md)
+See D-006, D-007, D-013, D-014, and D-015 for architectural requirements. [DECISIONS.md](../static/DECISIONS.md)
 
 Current integrations do not necessarily fulfill all provider independence requirements.
 

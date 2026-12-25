@@ -54,7 +54,6 @@ from app.tools.clipper.runner import AttemptStorage, JobRunner
 
 ROOT = Path(__file__).resolve().parents[2]
 API_FONTS = ROOT / "kizoven-api/app/assets/fonts"
-BROWSER_FONTS = ROOT / "kizoven-app/public/fonts"
 
 
 def test_tick_mapping_stitches_fractional_spans_exactly() -> None:
@@ -149,7 +148,6 @@ def test_ass_locks_word_and_gap_durations_at_half_centiseconds() -> None:
 
 def test_pinned_fonts_match_the_manifest_and_worker_bundle(tmp_path: Path) -> None:
     manifest = (API_FONTS / "manifest.json").read_bytes()
-    assert manifest == (BROWSER_FONTS / "manifest.json").read_bytes()
     parsed = json.loads(manifest)
     assert parsed["presets"] == {
         "viral_pop": "Lato Black", "boxed_highlight": "Lato Black", "clean_karaoke": "Noto Sans",
@@ -159,7 +157,7 @@ def test_pinned_fonts_match_the_manifest_and_worker_bundle(tmp_path: Path) -> No
         "NotoSans-Bold.ttf": ("Noto Sans", "Bold"),
         "NotoSans-Regular.ttf": ("Noto Sans", "Regular"),
     }
-    assert (API_FONTS / "OFL.txt").read_bytes() == (BROWSER_FONTS / "OFL.txt").read_bytes()
+    assert (API_FONTS / "OFL.txt").is_file()
     dockerfile_text = (ROOT / "kizoven-api/app/tools/clipper/compute/e2b_template/Dockerfile").read_text(encoding="utf-8")
     with tarfile.open(fileobj=io.BytesIO(build_app_code_bundle()), mode="r:gz") as bundle:
         assert bundle.extractfile("app/assets/fonts/manifest.json").read() == manifest
@@ -167,12 +165,10 @@ def test_pinned_fonts_match_the_manifest_and_worker_bundle(tmp_path: Path) -> No
         for font in parsed["fonts"]:
             assert font["license"] == "OFL.txt"
             data = (API_FONTS / font["filename"]).read_bytes()
-            assert data == (BROWSER_FONTS / font["filename"]).read_bytes()
             assert hashlib.sha256(data).hexdigest() == font["sha256"]
             assert f"app/assets/fonts/{font['filename']}" not in names
             assert f"{font['sha256']}  /opt/autoclipper/fonts/{font['filename']}" in dockerfile_text
     assert resolve_pinned_fonts_dir() == API_FONTS
-    assert resolve_pinned_fonts_dir(str(BROWSER_FONTS)) == BROWSER_FONTS
     assert resolve_pinned_fonts_dir(str(tmp_path)) is None
 
 

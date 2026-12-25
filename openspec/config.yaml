@@ -5,7 +5,7 @@ context: |
   All artifacts must be written in English.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
-  Project: Kizoven monorepo (`kizoven-web/`, `kizoven-app/`, `kizoven-api/`).
+  Project: Kizoven (`kizoven-api/`, backend-only pending clean-slate frontend rebuild under `D-015`).
   Authoritative project context and rules live in:
   - `AGENTS.md` (agent rules, source of truth, documentation triggers)
   - `README.md` (stack, setup, run, and testing commands)

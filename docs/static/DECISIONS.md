@@ -10,18 +10,6 @@
 - Decision: Adopt Project Blueprint as Kizoven's documentation system, following the adapted `docs/living/GUIDE.md`.
 - Rationale: Keep project documentation minimal, current, and free of duplication while maintaining consistent context for AI-assisted development.
 
-### D-002 — Monorepo with Separate Applications
-
-- Date: Unknown
-- Decision: Maintain a monorepo with three separate applications: `kizoven-web`, `kizoven-app`, and `kizoven-api`.
-- Rationale: Keep the project organized through a clear separation of responsibilities.
-
-### D-003 — Frontend Technology Stack
-
-- Date: Unknown
-- Decision: Use Next.js, React, TypeScript, and Tailwind CSS for both frontend applications.
-- Rationale: Unknown.
-
 ### D-004 — Backend Technology Stack
 
 - Date: Unknown
@@ -94,7 +82,28 @@
 - Considered alternatives: Event-based asynchronous account erasure (risks orphaned data); splitting `Settings` per tool now; designing generic compute and repository abstractions before a second consumer exists.
 - Boundaries: Building or releasing a second tool remains parked under `D-011`. Per-change behavior lives in OpenSpec (`D-008`).
 
+### D-015 — Backend-Only Reset Pending Clean-Slate Frontend Rebuild
+
+- Date: 2026-12-25
+- Decision: Remove `kizoven-app/`, `kizoven-web/`, and all legacy frontend design documents from the repository, leaving `kizoven-api/` as the sole active application until a new frontend is designed and built from scratch.
+- Rationale: Eliminates accumulated frontend complexity and stale design artifacts so the next frontend can start from a completely clean slate on top of the stabilized backend.
+- Boundaries: Frontend stack, application topology, and visual design are intentionally undecided until the new frontend build begins.
+
 ## Inactive
+
+### D-002 — Monorepo with Separate Applications
+
+- Date: Unknown
+- Decision: Maintain a monorepo with three separate applications: `kizoven-web`, `kizoven-app`, and `kizoven-api`.
+- Rationale: Keep the project organized through a clear separation of responsibilities.
+- Superseded by D-015.
+
+### D-003 — Frontend Technology Stack
+
+- Date: Unknown
+- Decision: Use Next.js, React, TypeScript, and Tailwind CSS for both frontend applications.
+- Rationale: Unknown.
+- Superseded by D-015.
 
 ### D-012 — Incremental Reconstruction and Single-Executor Pre-Launch Baseline
 
